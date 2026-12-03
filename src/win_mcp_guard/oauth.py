@@ -1,0 +1,807 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html as html_lib
+import json
+import math
+import secrets
+import threading
+import time
+from collections import OrderedDict, deque
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+import jwt
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from .config import GuardConfig
+from .event_bus import EventBus
+from .redactor import SecretRedactor
+
+OAUTH_SCOPES = (
+    "mcp:read",
+    "mcp:write",
+    "mcp:execute",
+    "mcp:gui",
+    "mcp:browser",
+)
+
+_PIN_FAIL_LIMIT = 5
+_PIN_FAIL_WINDOW_S = 300
+_MAX_CLIENTS = 256
+_MAX_CODES = 512
+
+
+@dataclass
+class OAuthClient:
+    client_id: str
+    redirect_uris: list[str] = field(default_factory=list)
+    client_name: str = "MCP Client"
+    created_at: int = field(default_factory=lambda: int(time.time()))
+    approved: bool = False
+
+
+@dataclass
+class AuthCodeRecord:
+    code: str
+    client_id: str
+    redirect_uri: str
+    scope: str
+    resource: str
+    code_challenge: str
+    code_challenge_method: str
+    created_at: int = field(default_factory=lambda: int(time.time()))
+    used: bool = False
+
+
+@dataclass
+class RefreshTokenRecord:
+    token: str
+    client_id: str
+    scope: str
+    resource: str
+    created_at: int = field(default_factory=lambda: int(time.time()))
+    expires_at: int = 0
+
+
+def _validate_redirect_uri(uri: str) -> str | None:
+    if not uri or len(uri) > 2048:
+        return "redirect_uri is empty or too long"
+    parsed = urlsplit(uri)
+    if not parsed.scheme or parsed.fragment:
+        return "redirect_uri must be absolute and must not contain a fragment"
+    if parsed.scheme in {"http", "https"} and not parsed.netloc:
+        return "HTTP redirect_uri must include a host"
+    return None
+
+
+def _verify_pkce_s256(code_challenge: str, code_verifier: str) -> bool:
+    if not code_verifier or len(code_verifier) < 43 or len(code_verifier) > 128:
+        return False
+    digest = hashlib.sha256(code_verifier.encode("ascii", errors="ignore")).digest()
+    expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return hmac.compare_digest(expected, code_challenge)
+
+
+def _no_store_json(data: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(data, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+class OAuthServer:
+    """Standalone RFC 9728 / 8414 / 7591 / 7636 OAuth 2.1 provider for Gemini Web & MCP clients."""
+
+    def __init__(
+        self,
+        config: GuardConfig,
+        *,
+        event_bus: EventBus,
+        redactor: SecretRedactor,
+    ):
+        self._config = config
+        self._oauth_cfg = config.oauth
+        self._event_bus = event_bus
+        self._redactor = redactor
+
+        self._state_dir = config.resolve_local_path(self._oauth_cfg.state_dir)
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        self._clients_file = self._state_dir / "oauth_clients.json"
+        self._refresh_file = self._state_dir / "oauth_refresh.json"
+
+        self._lock = threading.RLock()
+        self._clients: dict[str, OAuthClient] = {}
+        self._codes: dict[str, AuthCodeRecord] = {}
+        self._refresh_tokens: dict[str, RefreshTokenRecord] = {}
+        self._pin_failures: OrderedDict[str, deque[float]] = OrderedDict()
+
+        self._dynamic_public_base_url: str | None = (
+            config.server.public_base_url.rstrip("/") if config.server.public_base_url else None
+        )
+        self._admin_pin, self._jwt_secret = self._load_or_create_secrets()
+        self._load_state()
+
+    @property
+    def admin_pin(self) -> str:
+        return self._admin_pin
+
+    @property
+    def secrets_path(self) -> Path:
+        return self._config.resolve_local_path(self._oauth_cfg.secrets_file)
+
+    def set_public_base_url(self, url: str | None) -> None:
+        with self._lock:
+            self._dynamic_public_base_url = url.rstrip("/") if url else None
+
+    def public_base_url(self, request: Request | None = None) -> str:
+        with self._lock:
+            configured = self._dynamic_public_base_url
+        if configured:
+            return configured
+        if request is not None:
+            proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+            host = (
+                request.headers.get("x-forwarded-host")
+                or request.headers.get("host")
+                or request.url.netloc
+            )
+            return f"{proto}://{host}".rstrip("/")
+        return f"http://{self._config.server.listen_host}:{self._config.server.listen_port}"
+
+    def _load_or_create_secrets(self) -> tuple[str, str]:
+        path = self.secrets_path
+        pin = ""
+        jwt_secret = ""
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                pin = str(raw.get("oauth_admin_pin") or raw.get("admin_pin") or "").strip()
+                jwt_secret = str(raw.get("oauth_jwt_secret") or raw.get("jwt_secret") or "").strip()
+            except Exception:
+                pass
+
+        changed = False
+        if len(pin) < 6:
+            pin = secrets.token_urlsafe(12)
+            changed = True
+        if len(jwt_secret.encode("utf-8")) < 32:
+            jwt_secret = secrets.token_hex(32)
+            changed = True
+
+        if changed or not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "oauth_admin_pin": pin,
+                        "oauth_jwt_secret": jwt_secret,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        # Register into outbound redaction vault so these values can NEVER leave the PC!
+        self._redactor.add_exact_secret(pin)
+        self._redactor.add_exact_secret(jwt_secret)
+        return pin, jwt_secret
+
+    def _load_state(self) -> None:
+        with self._lock:
+            if self._clients_file.exists():
+                try:
+                    data = json.loads(self._clients_file.read_text(encoding="utf-8"))
+                    for cid, item in (data.get("clients") or {}).items():
+                        self._clients[cid] = OAuthClient(
+                            client_id=cid,
+                            redirect_uris=list(item.get("redirect_uris") or []),
+                            client_name=str(item.get("client_name") or "MCP Client"),
+                            created_at=int(item.get("created_at") or time.time()),
+                            approved=bool(item.get("approved", False)),
+                        )
+                except Exception:
+                    pass
+
+            if self._refresh_file.exists():
+                try:
+                    data = json.loads(self._refresh_file.read_text(encoding="utf-8"))
+                    now = int(time.time())
+                    for tok, item in (data.get("tokens") or {}).items():
+                        exp = int(item.get("expires_at") or 0)
+                        if exp == 0 or exp > now:
+                            self._refresh_tokens[tok] = RefreshTokenRecord(
+                                token=tok,
+                                client_id=str(item.get("client_id") or ""),
+                                scope=str(item.get("scope") or " ".join(OAUTH_SCOPES)),
+                                resource=str(item.get("resource") or ""),
+                                created_at=int(item.get("created_at") or now),
+                                expires_at=exp,
+                            )
+                except Exception:
+                    pass
+
+    def _save_clients_locked(self) -> None:
+        payload = {"clients": {cid: asdict(c) for cid, c in self._clients.items()}}
+        tmp = self._clients_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._clients_file)
+
+    def _save_refresh_locked(self) -> None:
+        payload = {"tokens": {t: asdict(r) for t, r in self._refresh_tokens.items()}}
+        tmp = self._refresh_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._refresh_file)
+
+    def _prune_locked(self) -> None:
+        now = int(time.time())
+        for code, rec in list(self._codes.items()):
+            if rec.used or now - rec.created_at > self._oauth_cfg.code_ttl_s:
+                self._codes.pop(code, None)
+        for tok, rec in list(self._refresh_tokens.items()):
+            if rec.expires_at and now > rec.expires_at:
+                self._refresh_tokens.pop(tok, None)
+
+    def _pin_retry_after(self, source_ip: str) -> int:
+        now = time.monotonic()
+        cutoff = now - _PIN_FAIL_WINDOW_S
+        with self._lock:
+            q = self._pin_failures.get(source_ip)
+            if not q:
+                return 0
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) < _PIN_FAIL_LIMIT:
+                return 0
+            return max(1, math.ceil(q[0] + _PIN_FAIL_WINDOW_S - now))
+
+    def _record_pin_failure(self, source_ip: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            q = self._pin_failures.setdefault(source_ip, deque())
+            q.append(now)
+            while len(self._pin_failures) > 1024:
+                self._pin_failures.popitem(last=False)
+        return self._pin_retry_after(source_ip)
+
+    def _clear_pin_failures(self, source_ip: str) -> None:
+        with self._lock:
+            self._pin_failures.pop(source_ip, None)
+
+    def _protected_resource_metadata(self, request: Request, suffix: str = "") -> dict[str, Any]:
+        base = self.public_base_url(request)
+        resource = f"{base}/{suffix.lstrip('/')}" if suffix.strip("/") else base
+        return {
+            "resource": resource,
+            "authorization_servers": [base],
+            "scopes_supported": list(OAUTH_SCOPES),
+            "bearer_methods_supported": ["header"],
+        }
+
+    def _authorization_server_metadata(self, request: Request) -> dict[str, Any]:
+        base = self.public_base_url(request)
+        return {
+            "issuer": base,
+            "authorization_endpoint": f"{base}/oauth/authorize",
+            "token_endpoint": f"{base}/oauth/token",
+            "registration_endpoint": f"{base}/oauth/register",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "scopes_supported": list(OAUTH_SCOPES),
+            "authorization_response_iss_parameter_supported": True,
+            "resource_parameter_supported": True,
+        }
+
+    def _render_consent_page(
+        self,
+        params: dict[str, str],
+        *,
+        client_name: str,
+        error: str | None = None,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> HTMLResponse:
+        hidden = "\n".join(
+            f'<input type="hidden" name="{html_lib.escape(k, quote=True)}" '
+            f'value="{html_lib.escape(v, quote=True)}" />'
+            for k, v in params.items()
+        )
+        err_block = (
+            f'<div class="err" role="alert">{html_lib.escape(error)}</div>' if error else ""
+        )
+        safe_client = html_lib.escape(client_name)
+        safe_redirect = html_lib.escape(params.get("redirect_uri", ""))
+
+        page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WinMCP Guard — OAuth 授权确认</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at top, #132238 0%, #0b0f17 65%);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #e2e8f0;
+  }}
+  .card {{
+    width: min(440px, 92vw); background: rgba(17, 24, 39, 0.94);
+    border: 1px solid #26344a; border-radius: 14px; padding: 28px 26px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }}
+  .badge {{
+    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
+    background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.35);
+    margin-bottom: 12px; font-weight: 600;
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 20px; color: #f8fafc; }}
+  p {{ margin: 0 0 16px; font-size: 13px; line-height: 1.6; color: #94a3b8; }}
+  .meta {{
+    background: #0b0f17; border: 1px solid #1e293b; border-radius: 10px; padding: 12px 14px;
+    font-size: 12px; color: #cbd5e1; margin-bottom: 16px; word-break: break-all;
+  }}
+  .meta b {{ color: #38bdf8; }}
+  .err {{
+    background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #fca5a5; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
+  }}
+  label {{ display: block; font-size: 12px; color: #94a3b8; margin-bottom: 6px; font-weight: 600; }}
+  input[type=password] {{
+    width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 9px;
+    border: 1px solid #334155; background: #090d14; color: #f8fafc; font-size: 14px;
+    outline: none; margin-bottom: 16px;
+  }}
+  input[type=password]:focus {{ border-color: #34d399; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.2); }}
+  button {{
+    width: 100%; padding: 11px 16px; border: 0; border-radius: 9px; cursor: pointer;
+    background: linear-gradient(135deg, #10b981, #059669); color: #fff; font-size: 14px; font-weight: 700;
+  }}
+  button:hover {{ filter: brightness(1.08); }}
+  .foot {{ margin-top: 14px; font-size: 11px; color: #64748b; text-align: center; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">🛡️ WinMCP Guard OAuth 2.1</div>
+    <h1>授权远程 AI 接入你的 Windows 电脑</h1>
+    <p>验证本地管理员 PIN 后，客户端将通过 WinMCP Guard 策略防火墙与桌面弹窗审批通道访问受控 MCP 工具。</p>
+    <div class="meta">
+      <div><b>客户端：</b>{safe_client}</div>
+      <div style="margin-top:4px;"><b>回调地址：</b>{safe_redirect}</div>
+    </div>
+    {err_block}
+    <form method="post" action="/oauth/authorize">
+      {hidden}
+      <label for="pin">管理员 PIN（保存在本地 secrets.local.json）</label>
+      <input id="pin" name="pin" type="password" autocomplete="current-password" placeholder="输入 Admin PIN" required autofocus />
+      <button type="submit">批准授权并连接</button>
+    </form>
+    <div class="foot">高危操作、删除文件与越界写入仍会触发本地桌面弹窗确认</div>
+  </div>
+</body>
+</html>"""
+        return HTMLResponse(
+            content=page,
+            status_code=status_code,
+            headers={"Cache-Control": "no-store", **(headers or {})},
+        )
+
+    def _validate_authorize(self, params: dict[str, str]) -> tuple[OAuthClient | None, str | None]:
+        if params.get("response_type") != "code":
+            return None, "Only response_type=code is supported"
+        cid = params.get("client_id", "")
+        redirect_uri = params.get("redirect_uri", "")
+        if not cid or not redirect_uri:
+            return None, "Missing client_id or redirect_uri"
+        with self._lock:
+            client = self._clients.get(cid)
+        if client is None:
+            return None, "Unknown client_id (re-register via /oauth/register)"
+        if redirect_uri not in client.redirect_uris:
+            return client, "redirect_uri is not registered for this client"
+        if not params.get("code_challenge"):
+            return client, "Missing PKCE code_challenge"
+        if params.get("code_challenge_method", "S256") != "S256":
+            return client, "Only code_challenge_method=S256 is supported"
+        return client, None
+
+    def issue_access_token(
+        self,
+        *,
+        client_id: str,
+        scope: str,
+        resource: str,
+        issuer: str,
+        subject: str = "win-mcp-owner",
+    ) -> str:
+        now = int(time.time())
+        payload: dict[str, Any] = {
+            "iss": issuer.rstrip("/"),
+            "sub": subject,
+            "aud": resource.rstrip("/"),
+            "iat": now,
+            "client_id": client_id,
+            "scope": scope,
+        }
+        if self._oauth_cfg.access_token_ttl_s > 0:
+            payload["exp"] = now + self._oauth_cfg.access_token_ttl_s
+        return jwt.encode(payload, self._jwt_secret, algorithm="HS256")
+
+    def verify_request(self, request: Request) -> dict[str, Any]:
+        if not self._oauth_cfg.enabled:
+            return {"sub": "anonymous", "scope": " ".join(OAUTH_SCOPES), "auth": "disabled"}
+
+        if self._oauth_cfg.allow_localhost_no_auth:
+            client_host = request.client.host if request.client else ""
+            has_fwd = any(
+                request.headers.get(h)
+                for h in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
+            )
+            if client_host in {"127.0.0.1", "::1"} and not has_fwd:
+                return {"sub": "localhost", "scope": " ".join(OAUTH_SCOPES), "auth": "localhost"}
+
+        auth_hdr = request.headers.get("authorization") or ""
+        token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        base = self.public_base_url(request)
+        www_auth = (
+            f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource", '
+            f'scope="{" ".join(OAUTH_SCOPES)}"'
+        )
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing OAuth bearer token",
+                headers={"WWW-Authenticate": www_auth},
+            )
+
+        valid_audiences = list({
+            base,
+            f"{base}/",
+            f"{base}/mcp",
+            f"{base}/mcp/",
+        })
+        try:
+            claims = jwt.decode(
+                token,
+                self._jwt_secret,
+                algorithms=["HS256"],
+                audience=valid_audiences,
+                issuer=base,
+                options={"require": ["iat", "aud", "iss"]},
+            )
+        except jwt.PyJWTError as exc:
+            self._event_bus.emit(
+                kind="system",
+                tool="oauth",
+                outcome="denied",
+                risk="medium",
+                summary="Rejected invalid OAuth bearer token",
+                detail=str(exc),
+            )
+            raise HTTPException(
+                status_code=401,
+                detail=f"Invalid or expired OAuth bearer token: {exc}",
+                headers={"WWW-Authenticate": www_auth},
+            ) from exc
+        return claims
+
+    def mount_routes(self, app: FastAPI) -> None:
+        @app.get("/.well-known/oauth-protected-resource")
+        async def well_known_resource_root(request: Request):
+            return _no_store_json(self._protected_resource_metadata(request))
+
+        @app.get("/.well-known/oauth-protected-resource/{resource_path:path}")
+        async def well_known_resource_path(resource_path: str, request: Request):
+            return _no_store_json(self._protected_resource_metadata(request, suffix=resource_path))
+
+        @app.get("/.well-known/oauth-authorization-server")
+        async def well_known_auth_server(request: Request):
+            return _no_store_json(self._authorization_server_metadata(request))
+
+        @app.get("/.well-known/openid-configuration")
+        async def well_known_oidc(request: Request):
+            return _no_store_json(self._authorization_server_metadata(request))
+
+        @app.post("/oauth/register")
+        async def oauth_register(request: Request):
+            try:
+                body = await request.json()
+            except Exception:
+                return _no_store_json(
+                    {"error": "invalid_client_metadata", "error_description": "Body must be JSON"},
+                    status_code=400,
+                )
+            raw_redirects = body.get("redirect_uris")
+            if not isinstance(raw_redirects, list) or not raw_redirects or len(raw_redirects) > 10:
+                return _no_store_json(
+                    {"error": "invalid_redirect_uri", "error_description": "Provide 1-10 redirect_uris"},
+                    status_code=400,
+                )
+            redirect_uris: list[str] = []
+            for item in raw_redirects:
+                if not isinstance(item, str):
+                    return _no_store_json(
+                        {"error": "invalid_redirect_uri", "error_description": "redirect_uris must be strings"},
+                        status_code=400,
+                    )
+                err = _validate_redirect_uri(item)
+                if err:
+                    return _no_store_json(
+                        {"error": "invalid_redirect_uri", "error_description": err}, status_code=400
+                    )
+                redirect_uris.append(item)
+
+            client_name = str(body.get("client_name") or "MCP Client")[:160]
+            reg_key = (client_name, tuple(sorted(set(redirect_uris))))
+
+            with self._lock:
+                self._prune_locked()
+                for existing in self._clients.values():
+                    if (existing.client_name, tuple(sorted(set(existing.redirect_uris)))) == reg_key:
+                        return _no_store_json(
+                            {
+                                "client_id": existing.client_id,
+                                "client_id_issued_at": existing.created_at,
+                                "client_name": existing.client_name,
+                                "redirect_uris": existing.redirect_uris,
+                                "grant_types": ["authorization_code", "refresh_token"],
+                                "response_types": ["code"],
+                                "token_endpoint_auth_method": "none",
+                            },
+                            status_code=200,
+                        )
+
+                if len(self._clients) >= _MAX_CLIENTS:
+                    return _no_store_json(
+                        {"error": "temporarily_unavailable", "error_description": "Client registry full"},
+                        status_code=503,
+                    )
+
+                client_id = "wmg-" + secrets.token_urlsafe(20)
+                client = OAuthClient(
+                    client_id=client_id,
+                    redirect_uris=redirect_uris,
+                    client_name=client_name,
+                )
+                self._clients[client_id] = client
+                self._save_clients_locked()
+
+            self._event_bus.emit(
+                kind="system",
+                tool="oauth",
+                outcome="info",
+                risk="low",
+                summary=f"Registered OAuth client '{client_name}'",
+                detail=client_id,
+            )
+            return _no_store_json(
+                {
+                    "client_id": client.client_id,
+                    "client_id_issued_at": client.created_at,
+                    "client_name": client.client_name,
+                    "redirect_uris": client.redirect_uris,
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+                status_code=201,
+            )
+
+        @app.get("/oauth/authorize")
+        async def oauth_authorize_get(request: Request) -> Response:
+            params = {k: v for k, v in request.query_params.items()}
+            client, err = self._validate_authorize(params)
+            cname = client.client_name if client else "Unknown Client"
+            return self._render_consent_page(params, client_name=cname, error=err)
+
+        @app.post("/oauth/authorize")
+        async def oauth_authorize_post(request: Request) -> Response:
+            form = await request.form()
+            params = {k: str(v) for k, v in form.items() if k != "pin"}
+            client, err = self._validate_authorize(params)
+            cname = client.client_name if client else "Unknown Client"
+            if err or client is None:
+                return self._render_consent_page(params, client_name=cname, error=err or "Invalid client")
+
+            source_ip = request.headers.get("cf-connecting-ip") or (
+                request.client.host if request.client else "unknown"
+            )
+            retry_after = self._pin_retry_after(source_ip)
+            if retry_after:
+                return self._render_consent_page(
+                    params,
+                    client_name=cname,
+                    error=f"PIN 错误次数过多，请 {retry_after} 秒后重试。",
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            submitted_pin = str(form.get("pin") or "")
+            if not hmac.compare_digest(submitted_pin, self._admin_pin):
+                retry = self._record_pin_failure(source_ip)
+                self._event_bus.emit(
+                    kind="system",
+                    tool="oauth",
+                    outcome="denied",
+                    risk="high",
+                    summary=f"Failed OAuth PIN attempt from {source_ip}",
+                    detail=cname,
+                )
+                if retry:
+                    return self._render_consent_page(
+                        params,
+                        client_name=cname,
+                        error=f"PIN 错误次数过多，请 {retry} 秒后重试。",
+                        status_code=429,
+                        headers={"Retry-After": str(retry)},
+                    )
+                return self._render_consent_page(params, client_name=cname, error="管理员 PIN 不正确，请重试。")
+
+            self._clear_pin_failures(source_ip)
+
+            code = secrets.token_urlsafe(32)
+            base = self.public_base_url(request)
+            resource = (params.get("resource") or base).rstrip("/")
+            scope = " ".join(OAUTH_SCOPES)
+
+            with self._lock:
+                self._prune_locked()
+                if len(self._codes) >= _MAX_CODES:
+                    return self._render_consent_page(
+                        params, client_name=cname, error="Too many pending authorization requests"
+                    )
+                client.approved = True
+                self._save_clients_locked()
+                self._codes[code] = AuthCodeRecord(
+                    code=code,
+                    client_id=client.client_id,
+                    redirect_uri=params["redirect_uri"],
+                    scope=scope,
+                    resource=resource,
+                    code_challenge=params["code_challenge"],
+                    code_challenge_method=params.get("code_challenge_method", "S256"),
+                )
+
+            self._event_bus.emit(
+                kind="system",
+                tool="oauth",
+                outcome="approved",
+                risk="low",
+                summary=f"Issued OAuth auth code for '{cname}'",
+                detail=resource,
+            )
+
+            query = {"code": code, "iss": base}
+            if params.get("state"):
+                query["state"] = params["state"]
+            sep = "&" if "?" in params["redirect_uri"] else "?"
+            return RedirectResponse(f"{params['redirect_uri']}{sep}{urlencode(query)}", status_code=302)
+
+        @app.post("/oauth/token")
+        async def oauth_token(request: Request) -> JSONResponse:
+            form = await request.form()
+            grant_type = str(form.get("grant_type") or "")
+            base = self.public_base_url(request)
+
+            # Support optional HTTP Basic client_id fallback per RFC 6749
+            basic_client_id = ""
+            auth_hdr = request.headers.get("authorization") or ""
+            if auth_hdr.lower().startswith("basic "):
+                try:
+                    decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="ignore")
+                    basic_client_id = decoded.split(":", 1)[0]
+                except Exception:
+                    pass
+
+            if grant_type == "authorization_code":
+                code = str(form.get("code") or "")
+                client_id = str(form.get("client_id") or basic_client_id)
+                redirect_uri = str(form.get("redirect_uri") or "")
+                verifier = str(form.get("code_verifier") or "")
+
+                with self._lock:
+                    self._prune_locked()
+                    rec = self._codes.get(code)
+                    if not rec or rec.used:
+                        return _no_store_json(
+                            {"error": "invalid_grant", "error_description": "Unknown or used code"},
+                            status_code=400,
+                        )
+                    if rec.client_id != client_id or rec.redirect_uri != redirect_uri:
+                        return _no_store_json(
+                            {"error": "invalid_grant", "error_description": "Client or redirect_uri mismatch"},
+                            status_code=400,
+                        )
+                    if not _verify_pkce_s256(rec.code_challenge, verifier):
+                        return _no_store_json(
+                            {"error": "invalid_grant", "error_description": "PKCE S256 verification failed"},
+                            status_code=400,
+                        )
+                    rec.used = True
+                    self._codes.pop(code, None)
+
+                    refresh_tok = "wmg_rt_" + secrets.token_urlsafe(32)
+                    now = int(time.time())
+                    exp = now + self._oauth_cfg.refresh_token_ttl_s if self._oauth_cfg.refresh_token_ttl_s > 0 else 0
+                    self._refresh_tokens[refresh_tok] = RefreshTokenRecord(
+                        token=refresh_tok,
+                        client_id=client_id,
+                        scope=rec.scope,
+                        resource=rec.resource or base,
+                        created_at=now,
+                        expires_at=exp,
+                    )
+                    self._save_refresh_locked()
+
+                access_tok = self.issue_access_token(
+                    client_id=client_id,
+                    scope=rec.scope,
+                    resource=rec.resource or base,
+                    issuer=base,
+                )
+                self._event_bus.emit(
+                    kind="system",
+                    tool="oauth",
+                    outcome="approved",
+                    risk="low",
+                    summary=f"OAuth access token issued to {client_id}",
+                )
+                body: dict[str, Any] = {
+                    "access_token": access_tok,
+                    "token_type": "Bearer",
+                    "scope": rec.scope,
+                    "refresh_token": refresh_tok,
+                }
+                if self._oauth_cfg.access_token_ttl_s > 0:
+                    body["expires_in"] = self._oauth_cfg.access_token_ttl_s
+                return _no_store_json(body)
+
+            if grant_type == "refresh_token":
+                raw_rt = str(form.get("refresh_token") or "")
+                client_id = str(form.get("client_id") or basic_client_id)
+                with self._lock:
+                    self._prune_locked()
+                    old = self._refresh_tokens.get(raw_rt)
+                    if not old or (client_id and old.client_id != client_id):
+                        return _no_store_json(
+                            {"error": "invalid_grant", "error_description": "Invalid or expired refresh_token"},
+                            status_code=400,
+                        )
+                    # Rotate refresh token
+                    self._refresh_tokens.pop(raw_rt, None)
+                    new_rt = "wmg_rt_" + secrets.token_urlsafe(32)
+                    now = int(time.time())
+                    exp = now + self._oauth_cfg.refresh_token_ttl_s if self._oauth_cfg.refresh_token_ttl_s > 0 else 0
+                    self._refresh_tokens[new_rt] = RefreshTokenRecord(
+                        token=new_rt,
+                        client_id=old.client_id,
+                        scope=old.scope,
+                        resource=old.resource or base,
+                        created_at=now,
+                        expires_at=exp,
+                    )
+                    self._save_refresh_locked()
+
+                access_tok = self.issue_access_token(
+                    client_id=old.client_id,
+                    scope=old.scope,
+                    resource=old.resource or base,
+                    issuer=base,
+                )
+                body = {
+                    "access_token": access_tok,
+                    "token_type": "Bearer",
+                    "scope": old.scope,
+                    "refresh_token": new_rt,
+                }
+                if self._oauth_cfg.access_token_ttl_s > 0:
+                    body["expires_in"] = self._oauth_cfg.access_token_ttl_s
+                return _no_store_json(body)
+
+            return _no_store_json({"error": "unsupported_grant_type"}, status_code=400)

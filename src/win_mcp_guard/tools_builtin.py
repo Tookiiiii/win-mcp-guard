@@ -1,0 +1,2189 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import ctypes
+import difflib
+import io
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import GuardConfig
+from .native_tools import NativeToolsRegistry
+from .policy import PolicyEngine
+
+_BLOCKED_ENV_EXACT = frozenset({"CLOUDFLARE_TUNNEL_TOKEN"})
+_BLOCKED_ENV_PREFIXES = ("WIN_MCP_GUARD_", "LOCAL_SHELL_MCP_", "DOCKER_")
+_SKIP_TREE_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"})
+_BINARY_SAMPLE_BYTES = 8192
+_MAX_STREAM_CAPTURE_BYTES = 2 * 1024 * 1024  # 2 MB cap per stream prevents OOM
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+_DPI_INITIALIZED = False
+
+
+@dataclass
+class ToolOutput:
+    data: dict[str, Any]
+    images: list[tuple[bytes, str]] = field(default_factory=list)
+    is_error: bool = False
+
+
+@dataclass
+class TrackedJob:
+    job_id: str
+    name: str
+    command: str
+    cwd: str
+    started_at: float
+    process: subprocess.Popen[bytes]
+    lines: deque[str] = field(default_factory=lambda: deque(maxlen=2000))
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    exit_code: int | None = None
+    finished_at: float | None = None
+
+
+class _CappedTailBuffer:
+    """Keep up to `max_bytes` of recent stream output without unbounded memory growth."""
+
+    def __init__(self, max_bytes: int = _MAX_STREAM_CAPTURE_BYTES):
+        self._max = max(4096, max_bytes)
+        self._buf = bytearray()
+        self.total_bytes = 0
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        self._buf.extend(chunk)
+        overflow = len(self._buf) - self._max
+        if overflow > 0:
+            del self._buf[:overflow]
+
+    @property
+    def truncated(self) -> bool:
+        return self.total_bytes > len(self._buf)
+
+    def getvalue(self) -> bytes:
+        return bytes(self._buf)
+
+
+def _hidden_subprocess_kwargs() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    if si_cls is not None:
+        si = si_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def _ensure_dpi_aware() -> None:
+    global _DPI_INITIALIZED
+    if _DPI_INITIALIZED or sys.platform != "win32":
+        return
+    _DPI_INITIALIZED = True
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-Monitor DPI Aware
+        return
+    except Exception:
+        pass
+    with contextlib.suppress(Exception):
+        ctypes.windll.user32.SetProcessDPIAware()
+
+
+def _resolve_host_python(configured: str | None = None) -> str:
+    """Prefer the host's primary Python installation over WinMCP Guard's own isolated .venv."""
+    if configured and Path(configured).exists():
+        return configured
+
+    venv_prefix = os.path.normcase(os.path.normpath(sys.prefix))
+    for directory in os.get_exec_path():
+        if not directory:
+            continue
+        dir_norm = os.path.normcase(os.path.normpath(directory))
+        if dir_norm.startswith(venv_prefix):
+            continue
+        if "windowsapps" in dir_norm:
+            continue
+        candidate = Path(directory) / ("python.exe" if sys.platform == "win32" else "python3")
+        if candidate.is_file():
+            return str(candidate)
+
+    # Fallback: base_prefix Python if running inside venv
+    if sys.base_prefix and os.path.normcase(sys.base_prefix) != venv_prefix:
+        base_py = Path(sys.base_prefix) / ("python.exe" if sys.platform == "win32" else "bin/python3")
+        if base_py.is_file():
+            return str(base_py)
+    return sys.executable
+
+
+# ---------- Win32 Unicode Clipboard Helpers (for IME-safe Chinese GUI typing) ----------
+
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+
+
+def _win32_get_clipboard_text() -> str | None:
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return None
+    try:
+        handle = user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _win32_set_clipboard_text(text: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.EmptyClipboard.argtypes = []
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+
+    encoded = (text + "\x00").encode("utf-16-le")
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return False
+
+    hmem = None
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            kernel32.GlobalFree(hmem)
+            return False
+        try:
+            ctypes.memmove(ptr, encoded, len(encoded))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            return False
+        hmem = None  # Ownership transferred to OS
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def _paste_text_preserving_clipboard(auto_mod: Any, text: str) -> bool:
+    """Paste UTF-8/Chinese text via Ctrl+V while preserving and restoring the user's clipboard."""
+    previous = _win32_get_clipboard_text()
+    if not _win32_set_clipboard_text(text):
+        return False
+    try:
+        time.sleep(0.04)
+        auto_mod.SendKeys("{Ctrl}v", waitTime=0.04)
+        time.sleep(0.14)
+        return True
+    finally:
+        if previous is not None:
+            _win32_set_clipboard_text(previous)
+
+
+# ---------- Zero-Dependency Excel (.xlsx) & PowerPoint (.pptx) Readers ----------
+
+
+def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 600) -> dict[str, Any]:
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+    with zipfile.ZipFile(path, "r") as zf:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root.findall(f"{ns}si"):
+                pieces = [t.text or "" for t in si.iter(f"{ns}t")]
+                shared_strings.append("".join(pieces))
+
+        # Map relationship IDs -> worksheet paths
+        rid_to_target: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in zf.namelist():
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root:
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target", "").lstrip("/")
+                if rid and target:
+                    if not target.startswith("xl/"):
+                        target = f"xl/{target}"
+                    rid_to_target[rid] = target
+
+        sheet_entries: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in zf.namelist():
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for sheet in wb_root.iter(f"{ns}sheet"):
+                name = sheet.attrib.get("name", "Sheet")
+                rid = sheet.attrib.get(f"{rel_ns}id", "")
+                target = rid_to_target.get(rid, "")
+                if target and target in zf.namelist():
+                    sheet_entries.append((name, target))
+
+        if not sheet_entries:
+            for item in sorted(zf.namelist()):
+                if item.startswith("xl/worksheets/sheet") and item.endswith(".xml"):
+                    sheet_entries.append((Path(item).stem, item))
+
+        sections: list[str] = []
+        sheet_names: list[str] = []
+        for s_name, s_path in sheet_entries[:max_sheets]:
+            sheet_names.append(s_name)
+            s_root = ET.fromstring(zf.read(s_path))
+            rows_out: list[str] = []
+            for row_idx, row in enumerate(s_root.iter(f"{ns}row")):
+                if row_idx >= max_rows_per_sheet:
+                    rows_out.append(f"... (truncated after {max_rows_per_sheet} rows)")
+                    break
+                cells: list[str] = []
+                for c in row.findall(f"{ns}c"):
+                    ctype = c.attrib.get("t", "")
+                    val = ""
+                    if ctype == "s":
+                        v_el = c.find(f"{ns}v")
+                        if v_el is not None and v_el.text and v_el.text.isdigit():
+                            idx = int(v_el.text)
+                            if 0 <= idx < len(shared_strings):
+                                val = shared_strings[idx]
+                    elif ctype == "inlineStr":
+                        val = "".join(t.text or "" for t in c.iter(f"{ns}t"))
+                    else:
+                        v_el = c.find(f"{ns}v")
+                        if v_el is not None and v_el.text is not None:
+                            val = v_el.text
+                    cells.append(val.replace("\t", " ").replace("\r", " ").replace("\n", " "))
+                if any(cells):
+                    rows_out.append("\t".join(cells))
+            sections.append(f"=== Sheet: {s_name} ===\n" + "\n".join(rows_out))
+
+    return {
+        "ok": True,
+        "path": str(path),
+        "format": "xlsx",
+        "sheets": sheet_names,
+        "content": "\n\n".join(sections),
+    }
+
+
+def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
+    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+
+    with zipfile.ZipFile(path, "r") as zf:
+        slides: list[tuple[int, str]] = []
+        for name in zf.namelist():
+            m = slide_re.match(name)
+            if m:
+                slides.append((int(m.group(1)), name))
+        slides.sort(key=lambda pair: pair[0])
+
+        sections: list[str] = []
+        for num, slide_path in slides[:max_slides]:
+            root = ET.fromstring(zf.read(slide_path))
+            paragraphs: list[str] = []
+            for p in root.iter(f"{a_ns}p"):
+                runs = [t.text or "" for t in p.iter(f"{a_ns}t")]
+                line = "".join(runs).strip()
+                if line:
+                    paragraphs.append(line)
+            sections.append(f"--- Slide {num} ---\n" + "\n".join(paragraphs))
+
+    return {
+        "ok": True,
+        "path": str(path),
+        "format": "pptx",
+        "slide_count": len(slides),
+        "content": "\n\n".join(sections),
+    }
+
+
+# ---------- Process & File Helpers ----------
+
+
+def _kill_pid_tree(pid: int) -> None:
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            **_hidden_subprocess_kwargs(),
+        )
+    else:
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+
+
+def _run_captured_process(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout_s: int,
+) -> tuple[int | None, bytes, bytes, bool, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=_clean_subprocess_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **_hidden_subprocess_kwargs(),
+    )
+
+    out_tail = _CappedTailBuffer()
+    err_tail = _CappedTailBuffer()
+
+    def _drain(pipe: Any, target: _CappedTailBuffer) -> None:
+        try:
+            while True:
+                chunk = pipe.read(8192)
+                if not chunk:
+                    break
+                target.append(chunk)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_tail), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_tail), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_pid_tree(proc.pid)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=3)
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    truncated = out_tail.truncated or err_tail.truncated
+    return proc.returncode, out_tail.getvalue(), err_tail.getvalue(), timed_out, truncated
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".wmg.tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        last_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                tmp.replace(path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def _clean_subprocess_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        uk = k.upper()
+        if uk in _BLOCKED_ENV_EXACT or any(uk.startswith(p) for p in _BLOCKED_ENV_PREFIXES):
+            continue
+        env[k] = v
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _looks_binary(sample: bytes, continuation: bytes = b"") -> bool:
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    try:
+        sample.decode("utf-8")
+        is_utf8 = True
+    except UnicodeDecodeError as exc:
+        if exc.reason == "unexpected end of data" and exc.end == len(sample) and continuation:
+            lead = sample[exc.start]
+            width = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+            missing = width - (len(sample) - exc.start)
+            try:
+                (sample[exc.start :] + continuation[:missing]).decode("utf-8")
+                is_utf8 = True
+            except UnicodeDecodeError:
+                is_utf8 = False
+        else:
+            is_utf8 = False
+    if is_utf8:
+        ctrl = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
+        return (ctrl / len(sample)) > 0.25
+    try:
+        sample.decode("gb18030")
+        ctrl = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
+        return (ctrl / len(sample)) > 0.25
+    except UnicodeDecodeError:
+        return True
+
+
+def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _has_module(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except Exception:
+        return False
+
+
+def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]) -> list[str]:
+    result = list(original_lines)
+    offset = 0
+    for hunk in hunks:
+        if not hunk:
+            continue
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", hunk[0])
+        if not m:
+            raise ValueError(f"Invalid hunk header: {hunk[0]}")
+        old_start = int(m.group(1))
+        idx = max(0, old_start - 1 + offset)
+
+        body = hunk[1:]
+        expected_old = [ln[1:] for ln in body if ln.startswith((" ", "-"))]
+        replacement = [ln[1:] for ln in body if ln.startswith((" ", "+"))]
+
+        match_pos = None
+        if expected_old:
+            for delta in [0, *range(1, 12), *range(-1, -12, -1)]:
+                cand = idx + delta
+                if cand < 0 or cand + len(expected_old) > len(result):
+                    continue
+                if [x.rstrip("\r\n") for x in result[cand : cand + len(expected_old)]] == [
+                    x.rstrip("\r\n") for x in expected_old
+                ]:
+                    match_pos = cand
+                    break
+            if match_pos is None:
+                raise ValueError(f"Patch hunk context mismatch near line {old_start}")
+        else:
+            match_pos = min(idx, len(result))
+
+        eol = "\r\n" if any(x.endswith("\r\n") for x in original_lines) else "\n"
+        new_slice = [ln.rstrip("\r\n") + eol for ln in replacement]
+        result[match_pos : match_pos + len(expected_old)] = new_slice
+        offset += len(new_slice) - len(expected_old)
+    return result
+
+
+class BuiltinToolset:
+    """100% original, self-contained Windows Agent tool executor for standalone WinMCP Guard v0.3."""
+
+    def __init__(self, config: GuardConfig, policy: PolicyEngine, native_tools: NativeToolsRegistry):
+        self._config = config
+        self._policy = policy
+        self._native = native_tools
+        self._tcfg = config.native_tools
+        self._host_python = _resolve_host_python(self._tcfg.python_executable)
+
+        self._jobs_lock = threading.RLock()
+        self._jobs: dict[str, TrackedJob] = {}
+
+        # Lazy Playwright browser state (separate ephemeral handles + isolated persistent profiles)
+        self._pw_lock = asyncio.Lock()
+        self._pw_manager: Any = None
+        self._pw_browsers: dict[bool, Any] = {}
+        self._pw_persistent_contexts: dict[str, Any] = {}
+        self._pw_pages: dict[str, Any] = {}
+
+        self._gui_available = (
+            sys.platform == "win32" and self._tcfg.enable_gui_tools and _has_module("uiautomation")
+        )
+        self._browser_available = self._tcfg.enable_browser_tools and _has_module("playwright")
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        schemas: list[dict[str, Any]] = [
+            {
+                "name": "file_read",
+                "description": (
+                    "Read a local file (or list of files) anywhere on the PC outside forbidden zones. "
+                    "Natively supports UTF-8/GB18030 text (including large-file line ranges), PDF (.pdf), "
+                    "Word (.docx), Excel (.xlsx), and PowerPoint (.pptx)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute or workspace-relative file path."},
+                        "start_line": {"type": "integer", "description": "Optional 1-based start line."},
+                        "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line."},
+                    },
+                    "required": ["path"],
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "file_write",
+                "description": "Atomically write or overwrite a file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "overwrite": {"type": "boolean", "default": True},
+                        "encoding": {"type": "string", "enum": ["utf-8", "base64"], "default": "utf-8"},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "file_edit",
+                "description": "Apply exact search-and-replace edits (CRLF-safe on Windows) and return a unified diff preview.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {"type": "string"},
+                                    "new_text": {"type": "string"},
+                                    "replace_all": {"type": "boolean", "default": False},
+                                },
+                                "required": ["old_text", "new_text"],
+                            },
+                        },
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["path", "edits"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "file_patch",
+                "description": "Apply a standard unified diff patch across one or more files relative to cwd.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "patch": {"type": "string"},
+                        "cwd": {"type": "string", "default": "."},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["patch"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "file_delete",
+                "description": "Delete a file or directory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "recursive": {"type": "boolean", "default": False},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["path"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": True},
+            },
+            {
+                "name": "file_list",
+                "description": "List entries in a directory (forbidden zones are automatically excluded).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "default": "."},
+                        "recursive": {"type": "boolean", "default": False},
+                        "max_entries": {"type": "integer", "default": 200},
+                    },
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "file_tree",
+                "description": "Render an indented directory tree (skips .git, node_modules, venv, and forbidden zones).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": {"type": "string", "default": "."},
+                        "depth": {"type": "integer", "default": 3},
+                        "max_entries": {"type": "integer", "default": 300},
+                    },
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "file_grep",
+                "description": "Search text or regex inside files under a directory (uses ripgrep when available).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "cwd": {"type": "string", "default": "."},
+                        "glob": {"type": "string"},
+                        "regex": {"type": "boolean", "default": True},
+                        "case_sensitive": {"type": "boolean", "default": False},
+                        "max_results": {"type": "integer", "default": 100},
+                    },
+                    "required": ["query"],
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "image_view",
+                "description": "View a local image file (PNG/JPEG/WebP/GIF) directly as visual image content.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "git_checkpoint",
+                "description": (
+                    "Create a non-destructive Git safety checkpoint snapshot (`git stash create`) before large "
+                    "multi-file refactors. Does NOT alter working tree, index, or commit history; returns a "
+                    "snapshot SHA and one-line restore command."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": {"type": "string", "default": "."},
+                        "label": {"type": "string", "description": "Optional note describing the refactor."},
+                    },
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "run_shell",
+                "description": (
+                    "Execute a Windows PowerShell command with UTF-8 output, stdin=DEVNULL, bounded capture, "
+                    "and filtered environment."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string", "default": "."},
+                        "timeout_s": {"type": "integer", "default": 30},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["command"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "run_python",
+                "description": (
+                    "Execute a Python snippet using the host's primary Python installation (with all installed "
+                    "packages) and UTF-8 output. Optionally specify python_bin for a specific virtualenv."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "cwd": {"type": "string", "default": "."},
+                        "timeout_s": {"type": "integer", "default": 60},
+                        "python_bin": {"type": "string", "description": "Optional path to a specific python.exe."},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["code"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "job_start",
+                "description": "Start a long-running background PowerShell job (returns job_id for job_tail / job_stop).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string", "default": "."},
+                        "name": {"type": "string"},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["command"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False},
+            },
+            {
+                "name": "job_list",
+                "description": "List all tracked background jobs and their status.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "job_tail",
+                "description": "Read recent combined stdout/stderr lines from a background job.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string"},
+                        "lines": {"type": "integer", "default": 120},
+                    },
+                    "required": ["job_id"],
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
+                "name": "job_stop",
+                "description": "Terminate a tracked background job and its child process tree.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": True},
+            },
+        ]
+
+        schemas.extend(self._native.enabled_tool_schemas())
+
+        if self._gui_available:
+            schemas.extend([
+                {
+                    "name": "gui_list",
+                    "description": "List visible Windows desktop windows (title, hwnd, class, DPI-aligned bounding box).",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                },
+                {
+                    "name": "gui_state",
+                    "description": (
+                        "Inspect UI Automation controls (including center coordinates & control names) "
+                        "and capture a PNG screenshot of a desktop window or full screen."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "hwnd": {"type": "integer"},
+                            "title_contains": {"type": "string"},
+                            "screenshot": {"type": "boolean", "default": True},
+                            "max_elements": {"type": "integer", "default": 120},
+                        },
+                    },
+                    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                },
+                {
+                    "name": "gui_action",
+                    "description": (
+                        "Perform mouse/keyboard/control action on Windows desktop. Supports IME-safe Chinese "
+                        "input (auto clipboard-paste with restore for non-ASCII text or action='paste_text') "
+                        "and targeting UI elements directly by control_name / control_type!"
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "click", "double_click", "right_click",
+                                    "click_control", "type_text", "paste_text",
+                                    "set_value", "hotkey", "scroll", "focus",
+                                ],
+                            },
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "text": {"type": "string"},
+                            "paste": {"type": "boolean", "description": "Force IME-safe clipboard paste (auto-enabled for Chinese/non-ASCII)."},
+                            "keys": {"type": "string", "description": "e.g. '{Ctrl}c' or '{Enter}'"},
+                            "delta": {"type": "integer", "default": -3},
+                            "hwnd": {"type": "integer"},
+                            "control_name": {"type": "string", "description": "Target UI control name substring (avoids brittle pixel coords)."},
+                            "control_type": {"type": "string", "description": "Optional UIA ControlTypeName, e.g. 'ButtonControl', 'EditControl'."},
+                        },
+                        "required": ["action"],
+                    },
+                    "annotations": {"readOnlyHint": False, "destructiveHint": False},
+                },
+            ])
+
+        if self._browser_available:
+            schemas.extend([
+                {
+                    "name": "browser_open",
+                    "description": (
+                        "Open or navigate a local Playwright Chromium browser session to an http/https URL. "
+                        "Pass `profile` (e.g. 'work') to use an isolated persistent AI profile that remembers "
+                        "logins separately from your daily Chrome/Edge."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "session_id": {"type": "string", "default": "default"},
+                            "profile": {"type": "string", "description": "Optional isolated persistent profile name (e.g. 'work')."},
+                            "headless": {"type": "boolean", "default": True},
+                            "wait_until": {"type": "string", "default": "domcontentloaded"},
+                        },
+                        "required": ["url"],
+                    },
+                    "annotations": {"readOnlyHint": False, "destructiveHint": False},
+                },
+                {
+                    "name": "browser_snapshot",
+                    "description": "Capture visible page text, interactive elements with CSS selectors, and a live PNG screenshot.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string", "default": "default"},
+                            "include_text": {"type": "boolean", "default": True},
+                            "include_elements": {"type": "boolean", "default": True},
+                            "screenshot": {"type": "boolean", "default": True},
+                            "full_page": {"type": "boolean", "default": False},
+                        },
+                    },
+                    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                },
+                {
+                    "name": "browser_act",
+                    "description": "Interact with an open Playwright browser session (click, fill, press, goto, wait, scroll).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string", "default": "default"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["click", "fill", "press", "goto", "wait", "scroll"],
+                            },
+                            "selector": {"type": "string"},
+                            "text": {"type": "string"},
+                            "key": {"type": "string"},
+                            "url": {"type": "string"},
+                            "ms": {"type": "integer", "default": 1000},
+                            "delta_y": {"type": "integer", "default": 500},
+                        },
+                        "required": ["action"],
+                    },
+                    "annotations": {"readOnlyHint": False, "destructiveHint": False},
+                },
+                {
+                    "name": "browser_close",
+                    "description": "Close a Playwright browser session (or all sessions if session_id='*').",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"session_id": {"type": "string", "default": "default"}},
+                    },
+                    "annotations": {"readOnlyHint": False, "destructiveHint": False},
+                },
+            ])
+
+        return schemas
+
+    def _resolve(self, raw_path: str) -> Path:
+        _, resolved = self._policy.resolve_tool_paths(raw_path)
+        return resolved
+
+    # ---------- Filesystem implementations ----------
+
+    def _read_single_file(self, raw_path: str, start_line: int | None, end_line: int | None) -> dict[str, Any]:
+        path = self._resolve(raw_path)
+        if not path.exists():
+            return {"ok": False, "path": str(path), "error": f"File not found: {path}"}
+        if path.is_dir():
+            return {"ok": False, "path": str(path), "error": f"Path is a directory (use file_list): {path}"}
+
+        size = path.stat().st_size
+        suffix = path.suffix.lower()
+
+        if suffix == ".pdf":
+            try:
+                from pypdf import PdfReader
+
+                reader = PdfReader(str(path))
+                pages_text = [
+                    f"--- Page {idx} ---\n{page.extract_text() or ''}"
+                    for idx, page in enumerate(reader.pages[:60], 1)
+                ]
+                return {
+                    "ok": True,
+                    "path": str(path),
+                    "format": "pdf",
+                    "pages": len(reader.pages),
+                    "content": "\n\n".join(pages_text),
+                }
+            except Exception as exc:
+                return {"ok": False, "path": str(path), "error": f"Failed to read PDF: {exc}"}
+
+        if suffix == ".docx":
+            try:
+                import docx
+
+                doc = docx.Document(str(path))
+                text = "\n".join(p.text for p in doc.paragraphs)
+                return {"ok": True, "path": str(path), "format": "docx", "content": text}
+            except Exception as exc:
+                return {"ok": False, "path": str(path), "error": f"Failed to read DOCX: {exc}"}
+
+        if suffix == ".xlsx":
+            try:
+                return _read_xlsx_text(path)
+            except Exception as exc:
+                return {"ok": False, "path": str(path), "error": f"Failed to read XLSX: {exc}"}
+
+        if suffix == ".pptx":
+            try:
+                return _read_pptx_text(path)
+            except Exception as exc:
+                return {"ok": False, "path": str(path), "error": f"Failed to read PPTX: {exc}"}
+
+        with path.open("rb") as fh:
+            probe = fh.read(_BINARY_SAMPLE_BYTES + 3)
+            sample = probe[:_BINARY_SAMPLE_BYTES]
+            continuation = probe[_BINARY_SAMPLE_BYTES:]
+            if _looks_binary(sample, continuation=continuation):
+                return {
+                    "ok": False,
+                    "path": str(path),
+                    "binary": True,
+                    "size": size,
+                    "error": "Binary file cannot be read as text (use image_view for images).",
+                }
+
+        if size > self._tcfg.max_file_read_bytes and (start_line is not None or end_line is not None):
+            start = max(1, start_line or 1)
+            end = max(start, end_line or (start + 400))
+            selected: list[str] = []
+            bytes_acc = 0
+            with path.open("r", encoding="utf-8", errors="replace") as tf:
+                for idx, line in enumerate(tf, 1):
+                    if idx < start:
+                        continue
+                    if idx > end:
+                        break
+                    chunk = f"{idx}: {line.rstrip()}"
+                    bytes_acc += len(chunk.encode("utf-8"))
+                    if bytes_acc > self._tcfg.max_file_read_bytes:
+                        break
+                    selected.append(chunk)
+            return {
+                "ok": True,
+                "path": str(path),
+                "size": size,
+                "range": [start, start + len(selected) - 1] if selected else [start, start - 1],
+                "streamed_large_file": True,
+                "content": "\n".join(selected),
+            }
+
+        with path.open("rb") as fh:
+            raw = fh.read(self._tcfg.max_file_read_bytes + 1)
+
+        truncated = len(raw) > self._tcfg.max_file_read_bytes
+        if truncated:
+            raw = raw[: self._tcfg.max_file_read_bytes]
+        truncated_bytes = max(0, size - len(raw))
+
+        text, enc = _decode_text_bytes(raw)
+        lines = text.splitlines()
+        total_lines = len(lines)
+        start = max(1, start_line or 1)
+        end = min(total_lines, max(start, end_line or total_lines)) if total_lines > 0 else 0
+        numbered = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1)) if total_lines else ""
+
+        return {
+            "ok": True,
+            "path": str(path),
+            "encoding": enc,
+            "size": size,
+            "total_lines": total_lines,
+            "range": [start, end],
+            "truncated": truncated,
+            "truncated_bytes": truncated_bytes,
+            "content": numbered,
+        }
+
+    def _file_read(self, args: dict[str, Any]) -> ToolOutput:
+        raw_path = args.get("path")
+        start_line = int(args["start_line"]) if args.get("start_line") is not None else None
+        end_line = int(args["end_line"]) if args.get("end_line") is not None else None
+
+        if isinstance(raw_path, list):
+            items = [self._read_single_file(str(p), start_line, end_line) for p in raw_path[:20]]
+            all_ok = all(item.get("ok") for item in items)
+            return ToolOutput({"ok": all_ok, "files": items}, is_error=not all_ok)
+
+        res = self._read_single_file(str(raw_path or ""), start_line, end_line)
+        return ToolOutput(res, is_error=not bool(res.get("ok")))
+
+    def _file_write(self, args: dict[str, Any]) -> ToolOutput:
+        path = self._resolve(str(args.get("path") or ""))
+        overwrite = bool(args.get("overwrite", True))
+        if path.exists() and not overwrite:
+            return ToolOutput({"ok": False, "error": f"File already exists and overwrite=False: {path}"}, is_error=True)
+
+        content = str(args.get("content") or "")
+        encoding = str(args.get("encoding") or "utf-8")
+        if encoding == "base64":
+            data = base64.b64decode(content, validate=True)
+        else:
+            data = content.encode("utf-8")
+
+        if len(data) > self._tcfg.max_file_write_bytes:
+            return ToolOutput({"ok": False, "error": f"Write payload too large ({len(data)} bytes)"}, is_error=True)
+
+        _atomic_write_bytes(path, data)
+        return ToolOutput({"ok": True, "path": str(path), "bytes_written": len(data)})
+
+    def _file_edit(self, args: dict[str, Any]) -> ToolOutput:
+        path = self._resolve(str(args.get("path") or ""))
+        if not path.exists() or not path.is_file():
+            return ToolOutput({"ok": False, "error": f"File not found: {path}"}, is_error=True)
+
+        raw = path.read_bytes()
+        original, _ = _decode_text_bytes(raw)
+        has_crlf = "\r\n" in original
+        edits = args.get("edits") or []
+        if not isinstance(edits, list) or not edits:
+            return ToolOutput({"ok": False, "error": "edits list is required"}, is_error=True)
+
+        working = original
+        used_lf_normalization = False
+        applied = 0
+
+        for item in edits:
+            old_text = str(item.get("old_text") if "old_text" in item else item.get("old") or "")
+            new_text = str(item.get("new_text") if "new_text" in item else item.get("new") or "")
+            replace_all = bool(item.get("replace_all", False))
+            if not old_text:
+                return ToolOutput({"ok": False, "error": "old_text cannot be empty"}, is_error=True)
+
+            occurrences = working.count(old_text)
+            if occurrences == 0 and has_crlf and not used_lf_normalization:
+                lf_working = working.replace("\r\n", "\n")
+                lf_old = old_text.replace("\r\n", "\n")
+                if lf_working.count(lf_old) > 0:
+                    working = lf_working
+                    old_text = lf_old
+                    new_text = new_text.replace("\r\n", "\n")
+                    used_lf_normalization = True
+                    occurrences = working.count(old_text)
+            elif used_lf_normalization:
+                old_text = old_text.replace("\r\n", "\n")
+                new_text = new_text.replace("\r\n", "\n")
+                occurrences = working.count(old_text)
+
+            if occurrences == 0:
+                return ToolOutput({"ok": False, "error": f"old_text not found in {path}: {old_text[:80]!r}"}, is_error=True)
+            if occurrences > 1 and not replace_all:
+                return ToolOutput(
+                    {"ok": False, "error": f"old_text matched {occurrences} times; set replace_all=true or add more context."},
+                    is_error=True,
+                )
+            working = working.replace(old_text, new_text) if replace_all else working.replace(old_text, new_text, 1)
+            applied += occurrences if replace_all else 1
+
+        final_text = working.replace("\n", "\r\n") if (has_crlf and used_lf_normalization) else working
+        _atomic_write_bytes(path, final_text.encode("utf-8"))
+
+        diff = "".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                final_text.splitlines(keepends=True),
+                fromfile=f"a/{path.name}",
+                tofile=f"b/{path.name}",
+                n=2,
+            )
+        )
+        return ToolOutput({"ok": True, "path": str(path), "replacements": applied, "diff": diff[:8000]})
+
+    def _file_patch(self, args: dict[str, Any]) -> ToolOutput:
+        cwd = self._resolve(str(args.get("cwd") or "."))
+        patch_text = str(args.get("patch") or "")
+        if not patch_text.strip():
+            return ToolOutput({"ok": False, "error": "patch text is empty"}, is_error=True)
+
+        lines = patch_text.splitlines(keepends=True)
+        files_hunks: list[tuple[str, list[list[str]]]] = []
+        current_target: str | None = None
+        current_hunks: list[list[str]] = []
+        active_hunk: list[str] | None = None
+
+        for line in lines:
+            if line.startswith("--- "):
+                if current_target is not None:
+                    if active_hunk:
+                        current_hunks.append(active_hunk)
+                    files_hunks.append((current_target, current_hunks))
+                current_target = None
+                current_hunks = []
+                active_hunk = None
+            elif line.startswith("+++ "):
+                raw_t = line[4:].strip().split("\t")[0].strip().strip('"')
+                if raw_t.startswith(("b/", "a/")):
+                    raw_t = raw_t[2:]
+                current_target = raw_t
+            elif line.startswith("@@ "):
+                if active_hunk:
+                    current_hunks.append(active_hunk)
+                active_hunk = [line]
+            elif active_hunk is not None and line.startswith((" ", "+", "-", "\\")):
+                if not line.startswith("\\"):
+                    active_hunk.append(line)
+
+        if current_target is not None:
+            if active_hunk:
+                current_hunks.append(active_hunk)
+            files_hunks.append((current_target, current_hunks))
+
+        if not files_hunks:
+            return ToolOutput({"ok": False, "error": "No valid unified diff file headers found"}, is_error=True)
+
+        touched: list[str] = []
+        for rel_target, hunks in files_hunks:
+            if rel_target in {"/dev/null", "dev/null"}:
+                continue
+            _, target_path = self._policy.resolve_tool_paths(rel_target, base=cwd)
+            orig_lines = (
+                _decode_text_bytes(target_path.read_bytes())[0].splitlines(keepends=True)
+                if target_path.exists()
+                else []
+            )
+            new_lines = _apply_unified_diff_single(orig_lines, hunks)
+            _atomic_write_bytes(target_path, "".join(new_lines).encode("utf-8"))
+            touched.append(str(target_path))
+
+        return ToolOutput({"ok": True, "patched_files": touched})
+
+    def _file_delete(self, args: dict[str, Any]) -> ToolOutput:
+        lexical, _ = self._policy.resolve_tool_paths(str(args.get("path") or ""))
+        recursive = bool(args.get("recursive", False))
+        if not os.path.lexists(lexical):
+            return ToolOutput({"ok": False, "error": f"Path not found: {lexical}"}, is_error=True)
+        if lexical.is_symlink():
+            lexical.unlink()
+            return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "symlink"})
+        if lexical.is_dir():
+            if recursive:
+                shutil.rmtree(lexical)
+            else:
+                lexical.rmdir()
+            return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "directory"})
+        lexical.unlink()
+        return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "file"})
+
+    def _file_list(self, args: dict[str, Any]) -> ToolOutput:
+        root = self._resolve(str(args.get("path") or "."))
+        recursive = bool(args.get("recursive", False))
+        max_entries = max(1, min(int(args.get("max_entries") or 200), 1000))
+        if not root.exists():
+            return ToolOutput({"ok": False, "error": f"Directory not found: {root}"}, is_error=True)
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+
+        def scan(directory: Path, depth: int) -> None:
+            nonlocal truncated
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        if len(entries) >= max_entries:
+                            truncated = True
+                            return
+                        if self._policy.is_forbidden_path(entry.path):
+                            continue
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        entries.append({
+                            "name": entry.name,
+                            "path": entry.path,
+                            "type": "dir" if is_dir else "file",
+                            "size": None if is_dir else st.st_size,
+                        })
+                        if recursive and is_dir and depth < 5 and entry.name.casefold() not in _SKIP_TREE_DIRS:
+                            scan(Path(entry.path), depth + 1)
+            except OSError:
+                return
+
+        scan(root, 0)
+        return ToolOutput({"ok": True, "path": str(root), "count": len(entries), "truncated": truncated, "entries": entries})
+
+    def _file_tree(self, args: dict[str, Any]) -> ToolOutput:
+        root = self._resolve(str(args.get("cwd") or "."))
+        max_depth = max(1, min(int(args.get("depth") or 3), 8))
+        max_entries = max(1, min(int(args.get("max_entries") or 300), 1000))
+        if not root.exists():
+            return ToolOutput({"ok": False, "error": f"Directory not found: {root}"}, is_error=True)
+
+        out_lines = [str(root)]
+        count = 0
+
+        def walk(directory: Path, prefix: str, depth: int) -> None:
+            nonlocal count
+            if depth > max_depth or count >= max_entries:
+                return
+            try:
+                items = sorted(os.scandir(directory), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.casefold()))
+            except OSError:
+                return
+            visible = [
+                e for e in items
+                if not self._policy.is_forbidden_path(e.path)
+                and not (e.is_dir(follow_symlinks=False) and e.name.casefold() in _SKIP_TREE_DIRS)
+            ]
+            for idx, entry in enumerate(visible):
+                if count >= max_entries:
+                    out_lines.append(f"{prefix}... (truncated at {max_entries} entries)")
+                    return
+                count += 1
+                is_last = idx == len(visible) - 1
+                branch = "└── " if is_last else "├── "
+                is_dir = entry.is_dir(follow_symlinks=False)
+                out_lines.append(f"{prefix}{branch}{entry.name}{'/' if is_dir else ''}")
+                if is_dir and depth < max_depth:
+                    walk(Path(entry.path), prefix + ("    " if is_last else "│   "), depth + 1)
+
+        walk(root, "", 1)
+        return ToolOutput({"ok": True, "path": str(root), "tree": "\n".join(out_lines)})
+
+    def _file_grep(self, args: dict[str, Any]) -> ToolOutput:
+        query = str(args.get("query") or "")
+        if not query:
+            return ToolOutput({"ok": False, "error": "query is required"}, is_error=True)
+        root = self._resolve(str(args.get("cwd") or "."))
+        if not root.exists():
+            return ToolOutput({"ok": False, "error": f"Path not found: {root}"}, is_error=True)
+        max_results = max(1, min(int(args.get("max_results") or 100), 300))
+        use_regex = bool(args.get("regex", True))
+        case_sensitive = bool(args.get("case_sensitive", False))
+        glob_pat = args.get("glob")
+
+        rg_bin = shutil.which("rg")
+        matches: list[dict[str, Any]] = []
+
+        if rg_bin:
+            cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never", "--max-count", "20"]
+            if not use_regex:
+                cmd.append("--fixed-strings")
+            if not case_sensitive:
+                cmd.append("--ignore-case")
+            if glob_pat:
+                cmd.extend(["--glob", str(glob_pat)])
+            cmd.extend([query, str(root)])
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **_hidden_subprocess_kwargs(),
+            )
+            for line in proc.stdout.splitlines():
+                if len(matches) >= max_results:
+                    break
+                m = re.match(r"^([A-Za-z]:[^:]+|[^:]+):(\d+):(.*)$", line)
+                if not m:
+                    continue
+                fpath, lno, text = m.group(1), int(m.group(2)), m.group(3)
+                if self._policy.is_forbidden_path(fpath):
+                    continue
+                matches.append({"path": fpath, "line": lno, "text": text[:400]})
+            return ToolOutput({"ok": True, "engine": "ripgrep", "count": len(matches), "matches": matches})
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pat = re.compile(query if use_regex else re.escape(query), flags)
+        deadline = time.monotonic() + 8.0
+
+        def walk(directory: Path, depth: int) -> None:
+            if depth > 6 or len(matches) >= max_results or time.monotonic() > deadline:
+                return
+            if self._policy.is_forbidden_path(str(directory)):
+                return
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        if len(matches) >= max_results or time.monotonic() > deadline:
+                            return
+                        if self._policy.is_forbidden_path(entry.path):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.casefold() not in _SKIP_TREE_DIRS:
+                                walk(Path(entry.path), depth + 1)
+                            continue
+                        if glob_pat and not Path(entry.name).match(str(glob_pat)):
+                            continue
+                        try:
+                            if entry.stat(follow_symlinks=False).st_size > 1_500_000:
+                                continue
+                            raw = Path(entry.path).read_bytes()
+                            if _looks_binary(raw[:_BINARY_SAMPLE_BYTES], raw[_BINARY_SAMPLE_BYTES : _BINARY_SAMPLE_BYTES + 3]):
+                                continue
+                            txt, _ = _decode_text_bytes(raw)
+                        except OSError:
+                            continue
+                        for idx, ln in enumerate(txt.splitlines(), 1):
+                            if pat.search(ln):
+                                matches.append({"path": entry.path, "line": idx, "text": ln[:400]})
+                                if len(matches) >= max_results:
+                                    return
+            except OSError:
+                return
+
+        if root.is_file():
+            raw = root.read_bytes()
+            txt, _ = _decode_text_bytes(raw)
+            for idx, ln in enumerate(txt.splitlines(), 1):
+                if pat.search(ln):
+                    matches.append({"path": str(root), "line": idx, "text": ln[:400]})
+                    if len(matches) >= max_results:
+                        break
+        else:
+            walk(root, 0)
+        return ToolOutput({"ok": True, "engine": "python", "count": len(matches), "matches": matches})
+
+    def _image_view(self, args: dict[str, Any]) -> ToolOutput:
+        path = self._resolve(str(args.get("path") or ""))
+        if not path.exists() or not path.is_file():
+            return ToolOutput({"ok": False, "error": f"Image not found: {path}"}, is_error=True)
+        mime, _ = mimetypes.guess_type(str(path))
+        if not mime or not mime.startswith("image/"):
+            mime = "image/png"
+        raw = path.read_bytes()
+        if len(raw) > 8_000_000:
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(raw))
+            im.thumbnail((1920, 1920))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            raw = buf.getvalue()
+            mime = "image/png"
+        return ToolOutput(
+            data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw)},
+            images=[(raw, mime)],
+        )
+
+    def _git_checkpoint(self, args: dict[str, Any]) -> ToolOutput:
+        cwd = self._resolve(str(args.get("cwd") or "."))
+        label = str(args.get("label") or "").strip()
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return ToolOutput({"ok": False, "error": "git is not installed in PATH"}, is_error=True)
+        if not cwd.exists():
+            return ToolOutput({"ok": False, "error": f"Directory not found: {cwd}"}, is_error=True)
+
+        def _git(*git_args: str) -> tuple[int, str, str]:
+            proc = subprocess.run(
+                [git_bin, *git_args],
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **_hidden_subprocess_kwargs(),
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+        rc, is_wt, err = _git("rev-parse", "--is-inside-work-tree")
+        if rc != 0 or is_wt != "true":
+            return ToolOutput({"ok": False, "error": f"Not a Git repository: {cwd} ({err})"}, is_error=True)
+
+        _, branch, _ = _git("rev-parse", "--abbrev-ref", "HEAD")
+        rc_head, head_sha, _ = _git("rev-parse", "HEAD")
+        _, status_short, _ = _git("status", "--short")
+        untracked = [ln[3:] for ln in status_short.splitlines() if ln.startswith("?? ")]
+
+        if rc_head != 0:
+            return ToolOutput({
+                "ok": True,
+                "cwd": str(cwd),
+                "branch": branch,
+                "head": None,
+                "snapshot_sha": None,
+                "untracked_files": untracked[:30],
+                "note": "Repository has no commits yet; commit once to enable git stash checkpoints.",
+            })
+
+        msg = f"win-mcp-guard checkpoint{': ' + label if label else ''}"
+        rc_st, snap_sha, st_err = _git("stash", "create", msg)
+        if rc_st != 0:
+            return ToolOutput({"ok": False, "error": f"git stash create failed: {st_err}"}, is_error=True)
+
+        has_tracked_changes = bool(snap_sha)
+        return ToolOutput({
+            "ok": True,
+            "cwd": str(cwd),
+            "branch": branch,
+            "head": head_sha,
+            "has_tracked_changes": has_tracked_changes,
+            "snapshot_sha": snap_sha or head_sha,
+            "untracked_count": len(untracked),
+            "restore_hint": (
+                f"git checkout {snap_sha} -- ." if has_tracked_changes else f"git checkout {head_sha} -- ."
+            ),
+            "note": (
+                "Non-destructive snapshot created without altering working tree or commit history."
+                if has_tracked_changes
+                else "Working tree matches HEAD cleanly; HEAD SHA recorded as checkpoint."
+            ),
+        })
+
+    # ---------- Shell, Python & Jobs ----------
+
+    def _run_shell(self, args: dict[str, Any]) -> ToolOutput:
+        command = str(args.get("command") or "")
+        cwd = self._resolve(str(args.get("cwd") or "."))
+        if not cwd.exists():
+            return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+        timeout_s = max(
+            1,
+            min(int(args.get("timeout_s") or self._tcfg.shell_default_timeout_s), self._tcfg.shell_max_timeout_s),
+        )
+
+        utf8_prefix = (
+            "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        )
+        full_cmd = (
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
+            if sys.platform == "win32"
+            else ["/bin/bash", "-lc", command]
+        )
+
+        t0 = time.perf_counter()
+        exit_code, out_b, err_b, timed_out, stream_trunc = _run_captured_process(
+            full_cmd, cwd=cwd, timeout_s=timeout_s
+        )
+        stdout, _ = _decode_text_bytes(out_b)
+        stderr, _ = _decode_text_bytes(err_b)
+        return ToolOutput(
+            {
+                "ok": (exit_code == 0 and not timed_out),
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "output_truncated": stream_trunc,
+                "cwd": str(cwd),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "stdout": stdout,
+                "stderr": stderr,
+            },
+            is_error=(exit_code != 0 or timed_out),
+        )
+
+    def _run_python(self, args: dict[str, Any]) -> ToolOutput:
+        code = str(args.get("code") or "")
+        cwd = self._resolve(str(args.get("cwd") or "."))
+        if not cwd.exists():
+            return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+        timeout_s = max(1, min(int(args.get("timeout_s") or 60), self._tcfg.shell_max_timeout_s))
+
+        custom_py = str(args.get("python_bin") or "").strip()
+        py_exe = custom_py if (custom_py and Path(custom_py).is_file()) else self._host_python
+
+        t0 = time.perf_counter()
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(code)
+            script_path = Path(tf.name)
+        try:
+            exit_code, out_b, err_b, timed_out, stream_trunc = _run_captured_process(
+                [py_exe, "-X", "utf8", str(script_path)],
+                cwd=cwd,
+                timeout_s=timeout_s,
+            )
+        finally:
+            script_path.unlink(missing_ok=True)
+
+        stdout, _ = _decode_text_bytes(out_b)
+        stderr, _ = _decode_text_bytes(err_b)
+        return ToolOutput(
+            {
+                "ok": (exit_code == 0 and not timed_out),
+                "python_executable": py_exe,
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "output_truncated": stream_trunc,
+                "cwd": str(cwd),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "stdout": stdout,
+                "stderr": stderr,
+            },
+            is_error=(exit_code != 0 or timed_out),
+        )
+
+    def _job_start(self, args: dict[str, Any]) -> ToolOutput:
+        command = str(args.get("command") or "")
+        cwd = self._resolve(str(args.get("cwd") or "."))
+        if not cwd.exists():
+            return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+        job_id = "job_" + uuid.uuid4().hex[:8]
+        name = str(args.get("name") or command.strip().splitlines()[0][:40])
+
+        utf8_prefix = (
+            "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        )
+        full_cmd = (
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
+            if sys.platform == "win32"
+            else ["/bin/bash", "-lc", command]
+        )
+        proc = subprocess.Popen(
+            full_cmd,
+            cwd=str(cwd),
+            env=_clean_subprocess_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            **_hidden_subprocess_kwargs(),
+        )
+        job = TrackedJob(job_id=job_id, name=name, command=command, cwd=str(cwd), started_at=time.time(), process=proc)
+
+        def _drain() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw_line in iter(proc.stdout.readline, b""):
+                    txt, _ = _decode_text_bytes(raw_line)
+                    with job.lock:
+                        job.lines.append(txt.rstrip("\r\n"))
+            finally:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+                code = proc.wait()
+                with job.lock:
+                    job.exit_code = code
+                    job.finished_at = time.time()
+
+        threading.Thread(target=_drain, name=f"wmg-{job_id}", daemon=True).start()
+        with self._jobs_lock:
+            self._jobs[job_id] = job
+        return ToolOutput({"ok": True, "job_id": job_id, "name": name, "pid": proc.pid, "cwd": str(cwd)})
+
+    def _job_list(self) -> ToolOutput:
+        with self._jobs_lock:
+            items = []
+            for j in self._jobs.values():
+                running = j.process.poll() is None
+                items.append({
+                    "job_id": j.job_id,
+                    "name": j.name,
+                    "pid": j.process.pid,
+                    "cwd": j.cwd,
+                    "status": "running" if running else "exited",
+                    "exit_code": j.exit_code if not running else None,
+                    "lines_captured": len(j.lines),
+                })
+        return ToolOutput({"ok": True, "jobs": items})
+
+    def _job_tail(self, args: dict[str, Any]) -> ToolOutput:
+        job_id = str(args.get("job_id") or "")
+        n = max(1, min(int(args.get("lines") or 120), 1000))
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if not job:
+            return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
+        with job.lock:
+            tail = list(job.lines)[-n:]
+        running = job.process.poll() is None
+        return ToolOutput({
+            "ok": True,
+            "job_id": job_id,
+            "status": "running" if running else "exited",
+            "exit_code": job.exit_code if not running else None,
+            "output": "\n".join(tail),
+        })
+
+    def _job_stop(self, args: dict[str, Any]) -> ToolOutput:
+        job_id = str(args.get("job_id") or "")
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if not job:
+            return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
+        _kill_pid_tree(job.process.pid)
+        return ToolOutput({"ok": True, "job_id": job_id, "stopped": True})
+
+    # ---------- Windows Desktop GUI (IME-safe Chinese paste + Control-name targeting) ----------
+
+    def _find_uia_control(
+        self,
+        auto_mod: Any,
+        *,
+        hwnd: int | None,
+        control_name: str | None,
+        control_type: str | None,
+    ) -> Any | None:
+        root = auto_mod.ControlFromHandle(int(hwnd)) if hwnd is not None else auto_mod.GetRootControl()
+        if root is None:
+            return None
+        name_q = (control_name or "").casefold().strip()
+        type_q = (control_type or "").casefold().strip()
+
+        queue: deque[tuple[Any, int]] = deque([(root, 0)])
+        best_partial = None
+        while queue:
+            node, depth = queue.popleft()
+            if depth > 8:
+                continue
+            try:
+                n_name = (node.Name or "").strip()
+                n_type = (node.ControlTypeName or "")
+                type_ok = (not type_q) or (n_type.casefold() == type_q)
+                if type_ok and name_q:
+                    if n_name.casefold() == name_q:
+                        return node
+                    if best_partial is None and name_q in n_name.casefold():
+                        best_partial = node
+                elif type_ok and not name_q and depth > 0:
+                    return node
+                for ch in node.GetChildren():
+                    queue.append((ch, depth + 1))
+            except Exception:
+                continue
+        return best_partial
+
+    def _gui_list(self) -> ToolOutput:
+        import uiautomation as auto
+
+        _ensure_dpi_aware()
+        with auto.UIAutomationInitializerInThread():
+            root = auto.GetRootControl()
+            windows = []
+            for ctrl in root.GetChildren():
+                try:
+                    title = (ctrl.Name or "").strip()
+                    rect = ctrl.BoundingRectangle
+                    if not title or rect.width() <= 0 or rect.height() <= 0:
+                        continue
+                    hwnd = int(ctrl.NativeWindowHandle)
+                    minimized = bool(ctypes.windll.user32.IsIconic(hwnd)) if hwnd else False
+                    windows.append({
+                        "hwnd": hwnd,
+                        "title": title[:160],
+                        "class_name": ctrl.ClassName,
+                        "pid": ctrl.ProcessId,
+                        "minimized": minimized,
+                        "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                    })
+                except Exception:
+                    continue
+        return ToolOutput({"ok": True, "count": len(windows), "windows": windows[:60]})
+
+    def _gui_state(self, args: dict[str, Any]) -> ToolOutput:
+        import uiautomation as auto
+        from PIL import ImageGrab
+
+        _ensure_dpi_aware()
+        hwnd = args.get("hwnd")
+        title_filter = str(args.get("title_contains") or "").casefold().strip()
+        want_shot = bool(args.get("screenshot", True))
+        max_elements = max(10, min(int(args.get("max_elements") or 120), 300))
+
+        elements: list[dict[str, Any]] = []
+        bbox: tuple[int, int, int, int] | None = None
+        target_title = "Desktop"
+        minimized = False
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.GetRootControl()
+            target = None
+            for ctrl in root.GetChildren():
+                try:
+                    if hwnd is not None and int(ctrl.NativeWindowHandle) == int(hwnd):
+                        target = ctrl
+                        break
+                    if title_filter and title_filter in (ctrl.Name or "").casefold():
+                        target = ctrl
+                        break
+                except Exception:
+                    continue
+
+            if target is not None:
+                target_title = target.Name or ""
+                thwnd = int(target.NativeWindowHandle)
+                minimized = bool(ctypes.windll.user32.IsIconic(thwnd)) if thwnd else False
+                if not minimized:
+                    r = target.BoundingRectangle
+                    if r.width() > 0 and r.height() > 0 and r.left > -10000 and r.top > -10000:
+                        bbox = (max(0, r.left), max(0, r.top), r.right, r.bottom)
+
+                queue: deque[tuple[Any, int]] = deque([(target, 0)])
+                while queue and len(elements) < max_elements:
+                    node, depth = queue.popleft()
+                    if depth > 6:
+                        continue
+                    try:
+                        name = (node.Name or "").strip()
+                        ctype = node.ControlTypeName
+                        nr = node.BoundingRectangle
+                        if name or ctype in {"ButtonControl", "EditControl", "DocumentControl", "TabItemControl", "MenuItemControl", "HyperlinkControl"}:
+                            has_rect = nr.width() > 0 and nr.height() > 0
+                            elements.append({
+                                "type": ctype,
+                                "name": name[:120],
+                                "automation_id": (getattr(node, "AutomationId", "") or "")[:80],
+                                "rect": [nr.left, nr.top, nr.right, nr.bottom] if has_rect else None,
+                                "center": [(nr.left + nr.right) // 2, (nr.top + nr.bottom) // 2] if has_rect else None,
+                            })
+                        for ch in node.GetChildren():
+                            queue.append((ch, depth + 1))
+                    except Exception:
+                        continue
+
+        images: list[tuple[bytes, str]] = []
+        if want_shot and not minimized:
+            img = ImageGrab.grab(bbox=bbox, all_screens=(bbox is not None))
+            img.thumbnail((1600, 1200))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            images.append((buf.getvalue(), "image/png"))
+
+        return ToolOutput(
+            data={
+                "ok": True,
+                "window_title": target_title,
+                "minimized": minimized,
+                "bbox": list(bbox) if bbox else None,
+                "element_count": len(elements),
+                "elements": elements,
+                **({"hint": "Target window is minimized; focus/restore it before capturing screenshot."} if minimized else {}),
+            },
+            images=images,
+        )
+
+    def _gui_action(self, args: dict[str, Any]) -> ToolOutput:
+        import uiautomation as auto
+
+        _ensure_dpi_aware()
+        action = str(args.get("action") or "")
+        x = args.get("x")
+        y = args.get("y")
+        hwnd = args.get("hwnd")
+        control_name = args.get("control_name")
+        control_type = args.get("control_type")
+        text = str(args.get("text") or "")
+
+        with auto.UIAutomationInitializerInThread():
+            if hwnd is not None:
+                win_ctrl = auto.ControlFromHandle(int(hwnd))
+                if win_ctrl:
+                    win_ctrl.SetFocus()
+
+            matched_ctrl = None
+            if control_name or control_type:
+                matched_ctrl = self._find_uia_control(
+                    auto,
+                    hwnd=int(hwnd) if hwnd is not None else None,
+                    control_name=str(control_name) if control_name else None,
+                    control_type=str(control_type) if control_type else None,
+                )
+                if matched_ctrl is None and action in {"click_control", "set_value"}:
+                    return ToolOutput(
+                        {"ok": False, "error": f"UI control not found (name={control_name!r}, type={control_type!r})"},
+                        is_error=True,
+                    )
+                if matched_ctrl is not None and (x is None or y is None):
+                    r = matched_ctrl.BoundingRectangle
+                    if r.width() > 0 and r.height() > 0:
+                        x = (r.left + r.right) // 2
+                        y = (r.top + r.bottom) // 2
+
+            if action == "focus":
+                if matched_ctrl is not None:
+                    matched_ctrl.SetFocus()
+                return ToolOutput({"ok": True, "action": "focus", "hwnd": hwnd})
+
+            if action in {"click", "click_control"}:
+                if matched_ctrl is not None and x is None:
+                    matched_ctrl.Click()
+                else:
+                    auto.Click(int(x), int(y))
+            elif action == "double_click":
+                auto.DoubleClick(int(x), int(y))
+            elif action == "right_click":
+                auto.RightClick(int(x), int(y))
+            elif action == "set_value":
+                if matched_ctrl is not None:
+                    vp = matched_ctrl.GetPattern(auto.PatternId.ValuePattern)
+                    if vp is not None:
+                        vp.SetValue(text)
+                        return ToolOutput({"ok": True, "action": "set_value", "method": "ValuePattern", "control": matched_ctrl.Name})
+                    matched_ctrl.SetFocus()
+                ok = _paste_text_preserving_clipboard(auto, text)
+                return ToolOutput({"ok": ok, "action": "set_value", "method": "clipboard_paste"})
+            elif action in {"type_text", "paste_text"}:
+                if matched_ctrl is not None:
+                    matched_ctrl.SetFocus()
+                elif x is not None and y is not None:
+                    auto.Click(int(x), int(y))
+                has_non_ascii = any(ord(ch) > 127 for ch in text)
+                use_paste = (action == "paste_text") or bool(args.get("paste")) or has_non_ascii
+                if use_paste:
+                    ok = _paste_text_preserving_clipboard(auto, text)
+                    return ToolOutput({"ok": ok, "action": action, "method": "clipboard_paste_restored", "chars": len(text)})
+                auto.SendKeys(text, waitTime=0.02)
+                return ToolOutput({"ok": True, "action": action, "method": "send_keys", "chars": len(text)})
+            elif action == "hotkey":
+                auto.SendKeys(str(args.get("keys") or ""), waitTime=0.05)
+            elif action == "scroll":
+                delta = int(args.get("delta") or -3)
+                if delta < 0:
+                    auto.WheelDown(wheelTimes=abs(delta))
+                else:
+                    auto.WheelUp(wheelTimes=abs(delta))
+            else:
+                return ToolOutput({"ok": False, "error": f"Unsupported gui_action: {action}"}, is_error=True)
+
+        return ToolOutput({"ok": True, "action": action, "x": x, "y": y, "control": getattr(matched_ctrl, "Name", None)})
+
+    # ---------- Playwright Local Browser (Isolated Persistent Profiles + Interactive DOM) ----------
+
+    async def _ensure_pw_manager(self) -> Any:
+        from playwright.async_api import async_playwright
+
+        if self._pw_manager is None:
+            self._pw_manager = await async_playwright().start()
+        return self._pw_manager
+
+    async def _ensure_browser(self, *, headless: bool = True) -> Any:
+        async with self._pw_lock:
+            mgr = await self._ensure_pw_manager()
+            existing = self._pw_browsers.get(headless)
+            if existing is not None:
+                try:
+                    if existing.is_connected():
+                        return existing
+                except Exception:
+                    pass
+                self._pw_browsers.pop(headless, None)
+            browser = await mgr.chromium.launch(headless=headless)
+            self._pw_browsers[headless] = browser
+            return browser
+
+    async def _ensure_persistent_profile_context(self, profile_name: str, *, headless: bool = True) -> Any:
+        if not _PROFILE_NAME_RE.fullmatch(profile_name):
+            raise ValueError("profile must match ^[A-Za-z0-9._-]{1,48}$")
+        key = f"{profile_name}:{headless}"
+        async with self._pw_lock:
+            # Close any conflicting context using the same profile directory with a different headless flag
+            for other_key, other_ctx in list(self._pw_persistent_contexts.items()):
+                if other_key.startswith(f"{profile_name}:") and other_key != key:
+                    self._pw_persistent_contexts.pop(other_key, None)
+                    for sid, pg in list(self._pw_pages.items()):
+                        if pg.context is other_ctx:
+                            self._pw_pages.pop(sid, None)
+                    with contextlib.suppress(Exception):
+                        await other_ctx.close()
+
+            existing = self._pw_persistent_contexts.get(key)
+            if existing is not None:
+                try:
+                    _ = existing.pages  # Verify context still alive
+                    return existing
+                except Exception:
+                    self._pw_persistent_contexts.pop(key, None)
+            mgr = await self._ensure_pw_manager()
+            prof_root = self._config.resolve_local_path(self._tcfg.browser_profiles_dir) / profile_name
+            prof_root.mkdir(parents=True, exist_ok=True)
+            ctx = await mgr.chromium.launch_persistent_context(
+                user_data_dir=str(prof_root),
+                headless=headless,
+                viewport={"width": 1440, "height": 960},
+            )
+            self._pw_persistent_contexts[key] = ctx
+            return ctx
+
+    async def _browser_open(self, args: dict[str, Any]) -> ToolOutput:
+        url = str(args.get("url") or "").strip()
+        if not url:
+            return ToolOutput({"ok": False, "error": "url is required"}, is_error=True)
+        sid = str(args.get("session_id") or "default")
+        headless = bool(args.get("headless", True))
+        wait_until = str(args.get("wait_until") or "domcontentloaded")
+        profile = str(args.get("profile") or "").strip() or None
+
+        page = self._pw_pages.get(sid)
+        if page is not None:
+            try:
+                if page.is_closed():
+                    page = None
+                elif page.context.browser is not None and not page.context.browser.is_connected():
+                    page = None
+            except Exception:
+                page = None
+
+        if page is None or profile is not None:
+            if profile is not None:
+                ctx = await self._ensure_persistent_profile_context(profile, headless=headless)
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            else:
+                browser = await self._ensure_browser(headless=headless)
+                ctx = await browser.new_context(viewport={"width": 1440, "height": 960})
+                page = await ctx.new_page()
+            self._pw_pages[sid] = page
+
+        await page.goto(url, wait_until=wait_until, timeout=30_000)
+        return ToolOutput({
+            "ok": True,
+            "session_id": sid,
+            "profile": profile,
+            "headless": headless,
+            "url": page.url,
+            "title": await page.title(),
+        })
+
+    async def _browser_snapshot(self, args: dict[str, Any]) -> ToolOutput:
+        sid = str(args.get("session_id") or "default")
+        page = self._pw_pages.get(sid)
+        if page is None or page.is_closed():
+            return ToolOutput({"ok": False, "error": f"No active browser session '{sid}' (call browser_open first)"}, is_error=True)
+
+        text = ""
+        if bool(args.get("include_text", True)):
+            text = (await page.inner_text("body"))[:30_000]
+
+        elements: list[dict[str, Any]] = []
+        if bool(args.get("include_elements", True)):
+            with contextlib.suppress(Exception):
+                elements = await page.evaluate(
+                    """() => {
+                        const nodes = Array.from(document.querySelectorAll(
+                            'a[href], button, input, textarea, select, [role="button"], [role="link"]'
+                        ));
+                        const out = [];
+                        for (const el of nodes) {
+                            if (out.length >= 60) break;
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) continue;
+                            const tag = el.tagName.toLowerCase();
+                            const label = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().slice(0, 80);
+                            let sel = tag;
+                            if (el.id) sel = '#' + CSS.escape(el.id);
+                            else if (el.getAttribute('name')) sel = `${tag}[name="${el.getAttribute('name')}"]`;
+                            else if (el.getAttribute('aria-label')) sel = `${tag}[aria-label="${el.getAttribute('aria-label')}"]`;
+                            else if (label && (tag === 'button' || tag === 'a')) sel = `${tag}:has-text("${label.slice(0, 32).replace(/"/g, '\\"')}")`;
+                            out.push({ tag, type: el.type || null, text: label, selector: sel });
+                        }
+                        return out;
+                    }"""
+                )
+
+        images: list[tuple[bytes, str]] = []
+        if bool(args.get("screenshot", True)):
+            png = await page.screenshot(full_page=bool(args.get("full_page", False)), type="png")
+            images.append((png, "image/png"))
+
+        return ToolOutput(
+            data={
+                "ok": True,
+                "session_id": sid,
+                "url": page.url,
+                "title": await page.title(),
+                "text": text,
+                "interactive_elements": elements,
+            },
+            images=images,
+        )
+
+    async def _browser_act(self, args: dict[str, Any]) -> ToolOutput:
+        sid = str(args.get("session_id") or "default")
+        page = self._pw_pages.get(sid)
+        if page is None or page.is_closed():
+            return ToolOutput({"ok": False, "error": f"No active browser session '{sid}'"}, is_error=True)
+
+        action = str(args.get("action") or "")
+        selector = str(args.get("selector") or "")
+        if action == "click":
+            await page.click(selector, timeout=15_000)
+        elif action == "fill":
+            await page.fill(selector, str(args.get("text") or ""), timeout=15_000)
+        elif action == "press":
+            if selector:
+                await page.press(selector, str(args.get("key") or "Enter"), timeout=15_000)
+            else:
+                await page.keyboard.press(str(args.get("key") or "Enter"))
+        elif action == "goto":
+            await page.goto(str(args.get("url") or ""), wait_until="domcontentloaded", timeout=30_000)
+        elif action == "wait":
+            await page.wait_for_timeout(max(50, min(int(args.get("ms") or 1000), 15_000)))
+        elif action == "scroll":
+            await page.mouse.wheel(0, int(args.get("delta_y") or 500))
+        else:
+            return ToolOutput({"ok": False, "error": f"Unsupported browser action: {action}"}, is_error=True)
+
+        return ToolOutput({"ok": True, "session_id": sid, "action": action, "url": page.url, "title": await page.title()})
+
+    async def _browser_close(self, args: dict[str, Any]) -> ToolOutput:
+        sid = str(args.get("session_id") or "default")
+        if sid == "*":
+            await self.close_browsers()
+            return ToolOutput({"ok": True, "closed": "all"})
+        page = self._pw_pages.pop(sid, None)
+        if page is not None and not page.is_closed():
+            ctx = page.context
+            is_persistent = ctx in self._pw_persistent_contexts.values()
+            with contextlib.suppress(Exception):
+                if is_persistent:
+                    for k, v in list(self._pw_persistent_contexts.items()):
+                        if v is ctx:
+                            self._pw_persistent_contexts.pop(k, None)
+                await ctx.close()
+        return ToolOutput({"ok": True, "closed": sid})
+
+    # ---------- Dispatch & Shutdown ----------
+
+    async def call(self, tool_name: str, arguments: dict[str, Any] | None) -> ToolOutput:
+        args = arguments or {}
+
+        if self._native.handles(tool_name):
+            res = await self._native.call(tool_name, args)
+            return ToolOutput(res, is_error=not bool(res.get("ok", True)))
+
+        sync_handlers = {
+            "file_read": lambda: self._file_read(args),
+            "file_write": lambda: self._file_write(args),
+            "file_edit": lambda: self._file_edit(args),
+            "file_patch": lambda: self._file_patch(args),
+            "file_delete": lambda: self._file_delete(args),
+            "file_list": lambda: self._file_list(args),
+            "file_tree": lambda: self._file_tree(args),
+            "file_grep": lambda: self._file_grep(args),
+            "image_view": lambda: self._image_view(args),
+            "git_checkpoint": lambda: self._git_checkpoint(args),
+            "run_shell": lambda: self._run_shell(args),
+            "run_python": lambda: self._run_python(args),
+            "job_start": lambda: self._job_start(args),
+            "job_list": lambda: self._job_list(),
+            "job_tail": lambda: self._job_tail(args),
+            "job_stop": lambda: self._job_stop(args),
+        }
+        if self._gui_available:
+            sync_handlers.update({
+                "gui_list": lambda: self._gui_list(),
+                "gui_state": lambda: self._gui_state(args),
+                "gui_action": lambda: self._gui_action(args),
+            })
+
+        if tool_name in sync_handlers:
+            try:
+                return await asyncio.to_thread(sync_handlers[tool_name])
+            except Exception as exc:
+                return ToolOutput({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, is_error=True)
+
+        if self._browser_available:
+            async_handlers = {
+                "browser_open": self._browser_open,
+                "browser_snapshot": self._browser_snapshot,
+                "browser_act": self._browser_act,
+                "browser_close": self._browser_close,
+            }
+            if tool_name in async_handlers:
+                try:
+                    return await async_handlers[tool_name](args)
+                except Exception as exc:
+                    return ToolOutput({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, is_error=True)
+
+        return ToolOutput({"ok": False, "error": f"Unknown tool: {tool_name}"}, is_error=True)
+
+    def kill_all_jobs(self) -> int:
+        killed = 0
+        with self._jobs_lock:
+            for job in self._jobs.values():
+                if job.process.poll() is None:
+                    _kill_pid_tree(job.process.pid)
+                    killed += 1
+        return killed
+
+    async def close_browsers(self) -> None:
+        async with self._pw_lock:
+            for page in list(self._pw_pages.values()):
+                with contextlib.suppress(Exception):
+                    if not page.is_closed():
+                        await page.context.close()
+            self._pw_pages.clear()
+            for ctx in list(self._pw_persistent_contexts.values()):
+                with contextlib.suppress(Exception):
+                    await ctx.close()
+            self._pw_persistent_contexts.clear()
+            for br in list(self._pw_browsers.values()):
+                with contextlib.suppress(Exception):
+                    await br.close()
+            self._pw_browsers.clear()
+            if self._pw_manager is not None:
+                with contextlib.suppress(Exception):
+                    await self._pw_manager.stop()
+                self._pw_manager = None

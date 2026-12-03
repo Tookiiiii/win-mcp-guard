@@ -1,0 +1,182 @@
+# WinMCP Guard
+
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
+[![License MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
+
+**一个 100% 独立原创、开箱即用的 Windows MCP 桥接与安全守护框架**——将网页端 AI Agent（如 **Gemini Web Task Mode / Custom Apps**、ChatGPT、Claude 等）安全直连到你的本地 Windows 电脑。
+
+内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**26 个原生 Windows Agent 工具**、**全盘策略防火墙与会话级目录热授权**、**原生桌面 HITL 审批弹窗**、**出站密钥脱敏盾**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
+
+无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
+
+---
+
+## 核心架构
+
+```text
+远程 AI 客户端（Gemini Web Task Mode / Custom Apps / ChatGPT / Claude）
+        │  HTTPS（MCP StreamableHTTP + OAuth 2.1 PKCE）
+        ▼
+Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycloudflare.com）
+        │
+        ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     WinMCP Guard（独立完全体 v0.3）                      │
+│                                                                         │
+│  [1] 内置 OAuth 2.1 授权服务端（RFC 9728 / 8414 / 7591 / 7636 PKCE）     │
+│      • 暗色 PIN 授权页 + IP 爆破限流 + Refresh Token 轮换                │
+│      • 鉴权优先闸门：未登录请求直接 401（绝不误弹桌面审批窗口）          │
+│      • SSE 保活心跳（每 12s）：长耗时工具不触发 Cloudflare 524 超时      │
+│                                                                         │
+│  [2] 策略防火墙、会话目录热授权 & 原生桌面 HITL 审批                     │
+│      • 全盘只读 + 白名单目录可写 + 实时会话级临时目录热授权              │
+│      • 永久 Windows 禁区（.ssh / 浏览器 Cookie / 密钥 / .env）           │
+│      • 暗色置顶 Tk 审批弹窗 + 60s 超时自动拒绝 + 一键「本会话放行目录」  │
+│                                                                         │
+│  [3] 26 个原生内置 Windows Agent 工具                                   │
+│      • 文件与办公（10）：文本/PDF/Word/Excel(.xlsx)/PPT(.pptx) 原生直读、│
+│        读写/精确编辑/Unified Diff 补丁/删除/列目录/树/ripgrep/看图、     │
+│        git_checkpoint（大重构前无损 Git 快照）                           │
+│      • 命令与脚本（6）：UTF-8 PowerShell、自动路由宿主机 Python、        │
+│        可控后台任务（启动/列举/抓日志/终止）                             │
+│      • Windows 特色能力（3）：Everything 毫秒级全盘 IPC 搜索、           │
+│        Windows Toast 桌面通知、本机环境画像（machine_profile）           │
+│      • 桌面 GUI 操控（3）：UIAutomation 按控件名点击/设值、              │
+│        中文输入法免疫粘贴（自动备份并还原用户剪贴板）、窗口截图          │
+│      • 本地浏览器（4）：Playwright Chromium，支持独立隔离持久登录态      │
+│        Profile 与自动提取可见交互元素 CSS 选择器                         │
+│                                                                         │
+│  [4] 出站密钥脱敏盾（Outbound Secret Redaction Shield）                 │
+│      • 自动擦除私钥 PEM、JWT、常见云/AI Token 及本机 OAuth PIN/密钥      │
+│      • 超长输出安全截断，防止撑爆上下文                                  │
+│                                                                         │
+│  [5] Windows 系统托盘守护 + 实时监控台 + 一键紧急熔断                    │
+│      • 四色盾牌状态图标、实时调用流、一键复制 MCP 地址 & OAuth PIN       │
+│      • 可视化「目录权限」热授权面板、一键熔断（503 + 清热授权 + 杀隧道） │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 为什么做 WinMCP Guard？
+
+- **独立完全体**：不依附外部上游 MCP 服务，不夹带未知黑盒依赖，所有鉴权、工具执行、审批、脱敏与隧道代码全部清晰可读、可控可审计。
+- **为 Windows 中文日常开发与办公量身打造**：
+  - 全链路强制 UTF-8（PowerShell / Python / 日志不乱码）；
+  - `file_read` 零额外依赖即可直读 `.xlsx` 多工作表与 `.pptx` 幻灯片，加上 PDF / `.docx` 覆盖绝大多数办公文件；
+  - `run_python` 自动绕开自身 `.venv` 和微软商店空壳，直接调用你宿主机已装满常用库的 Python；
+  - `gui_action` 输入中文时自动走「备份剪贴板 → UTF-16 粘贴 → 还原剪贴板」，彻底告别中文输入法吞字乱码；
+  - 浏览器 `profile` 与你日常主浏览器（Chrome / Edge）**100% 物理隔离**，既能保存工作后台登录态，又不碰主浏览器任何 Cookie 和密码。
+- **顺手与安全兼得**：支持从极速无打扰的 **Turbo 模式** 到 **严格只读** 的 4 档策略热切换，无论切到哪一档，敏感禁区拦截、出站脱敏盾、一键紧急熔断永远在线。
+
+---
+
+## 60 秒快速上手（Windows）
+
+### 1. 克隆并安装依赖
+
+```powershell
+git clone https://github.com/Tookiiiii/win-mcp-guard.git
+cd win-mcp-guard
+python -m venv .venv
+.\.venv\Scripts\pip install -U pip
+
+# 安装完整版（核心 + Windows GUI + Playwright + PDF/DOCX 支持）：
+.\.venv\Scripts\pip install -e ".[all]"
+.\.venv\Scripts\playwright install chromium
+```
+
+### 2. 一键初始化本地配置与随机 OAuth PIN
+
+```powershell
+.\.venv\Scripts\win-mcp-guard init
+```
+
+该命令会自动在本地生成以下文件（均已加入 `.gitignore`，**不会被 Git 提交**）：
+- `config.local.yaml` — 安全策略、可写目录白名单、Cloudflare Tunnel 模式（默认 `quick` 免域名即开即用，也可改 `named` 接自己的域名）
+- `profile.local.yaml` — 提供给 `machine_profile` 工具的非敏感工作区与工具链说明
+- `secrets.local.json` — 自动生成的强随机 `oauth_admin_pin` 与 256-bit `oauth_jwt_secret`
+
+### 3. 本地自检与弹窗预览
+
+```powershell
+# 全项体检（配置、OAuth、26 个内置工具、宿主机 Python、Everything 检索）
+.\.venv\Scripts\win-mcp-guard check --config config.local.yaml
+
+# 预览桌面高危审批弹窗（仅演示，不会执行任何操作）
+.\.venv\Scripts\win-mcp-guard test-dialog
+
+# 测试 Windows 桌面 Toast 通知
+.\.venv\Scripts\win-mcp-guard test-toast
+```
+
+### 4. 启动托盘守护并接入 Gemini Web
+
+直接双击项目根目录的 `启动WinMCPGuard.cmd`（停止请双击 `停止WinMCPGuard.cmd`），或在终端运行：
+
+```powershell
+.\.venv\Scripts\win-mcp-guard tray --config config.local.yaml
+```
+
+在弹出的 **实时监控台** 中：
+1. 点击 **「复制 MCP 地址」**（如免域名隧道 `https://xxxx.trycloudflare.com/mcp` 或你的自定义域名 `https://mcp.example.com/mcp`）；
+2. 打开 **Gemini Web (`gemini.google.com`)** → **Settings → Connected Apps → Custom Apps → Add custom app**，粘贴 MCP 地址；
+3. 跳转到 WinMCP Guard 暗色 OAuth 授权页后，点击监控台的 **「复制 OAuth PIN」** 粘贴确认即可完成配对！
+
+---
+
+## 26 个内置工具一览
+
+| 分类 | 工具列表 | 核心能力 |
+|---|---|---|
+| **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX、精确 diff 修改、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
+| **命令与脚本（6）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取 |
+| **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |
+| **桌面 GUI（3）** | `gui_list` `gui_state` `gui_action` | UIAutomation 窗口控件树、按控件名点击/设值、中文防输入法乱码粘贴、实时截屏 |
+| **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium，支持独立隔离持久 `profile`、页面截图、自动提取交互元素 CSS 选择器 |
+
+---
+
+## 四档安全策略（实时监控台一键热切换）
+
+| 策略模式 | 全盘只读（禁区外） | 日常写文件 / Shell / Python / GUI | 危及系统的操作（`C:\Windows`、`reg delete`、`iwr\|iex` 等） |
+|---|---|---|---|
+| **⚡ 极速 Turbo** (`turbo`) | 自动放行 | **自动放行（低摩擦流畅开发）** | **弹出桌面审批确认** |
+| **🛡️ 白名单护栏** (`guarded_workspace`，默认) | 自动放行 | `writable_roots` 及临时热授权目录内放行；目录外弹窗（支持一键本会话放行） | **弹出桌面审批确认** |
+| **🔒 严格只读** (`strict_readonly`) | 自动放行 | **全部拦截** | **全部拦截** |
+| **✋ 全审批** (`approval_all`) | 自动放行 | **全部弹出桌面审批确认** | **弹出桌面审批确认** |
+
+### 永不关闭的底层安全红线
+1. **永久禁区（读写全禁）**：`.ssh`、`.cloudflared`、`.aws`、`.gnupg`、Chrome/Edge/Firefox `User Data` 与 Profiles、`.env`、`secrets.json`、`secrets.local.json`、`config.local.yaml`、`oauth_clients.json`、`oauth_refresh.json`、Windows 注册表 SAM/Config 等路径——无论任何模式、即使通过符号链接或 unified-diff 补丁或浏览器 `file://` 协议均强制拦截。
+2. **出站密钥脱敏盾**：所有返回给远端 AI 的工具输出自动经过正则与精确密钥池双重脱敏，确保私钥、JWT、云/AI API Token 以及本机 OAuth PIN/密钥绝不流出本机。
+3. **一键紧急熔断**：监控台右上角或托盘右键点击熔断，立即对所有 MCP 请求返回 `503`、清空全部会话临时目录热授权、终止所有运行中的后台任务并关闭 Cloudflare Tunnel 进程树。
+
+---
+
+## Cloudflare Tunnel 模式说明
+
+在 `config.local.yaml` 的 `tunnel.mode` 中可选三种接入方式：
+- `quick`（默认）：**零域名开箱即用**，启动时自动拉起 Cloudflare Quick Tunnel 生成 `https://*.trycloudflare.com` 并自动同步给 OAuth 元数据；
+- `named`：使用你自己的 Cloudflare 托管域名与本地 `cloudflared-config.yml`，固定长期 URL（如 `https://mcp.yourdomain.com/mcp`）；
+- `none`：不托管隧道，自行使用 Nginx / Caddy / Tailscale Funnel 等反向代理转发到 `http://127.0.0.1:8765`。
+
+> **安全免责声明**：赋予任何 AI Agent 本地终端或桌面操作能力都伴随真实的主机级安全风险（尤其是访问不可信网页时的 Prompt Injection 风险）。WinMCP Guard 提供了多层纵深防护（OAuth 2.1 + 策略防火墙 + 桌面 HITL 确认 + 出站脱敏 + 一键熔断），但任何用户态程序都不是硬件虚拟化边界。处理不可信外部任务时请保持护栏/审批模式，分析可疑样本请使用虚拟机或沙箱环境。
+
+---
+
+## 可选 Proxy 防火墙模式
+
+如果你想把 WinMCP Guard 的策略防火墙、桌面审批弹窗、Everything 搜索和出站脱敏盾挂载到**其他** StreamableHTTP MCP 服务之前，只需在 `config.local.yaml` 中将 `server.mode` 改为 `"proxy"` 并填写 `server.upstream_url` 即可。
+
+## 运行自动化测试
+
+```powershell
+.\.venv\Scripts\pip install -e ".[all,dev]"
+.\.venv\Scripts\pytest -v
+```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

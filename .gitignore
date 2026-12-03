@@ -1,0 +1,35 @@
+# Virtual environments & Python artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Local private configs, secrets, profiles & runtime data
+config.local.yaml
+profile.local.yaml
+secrets.json
+secrets.local.json
+oauth_clients.json
+oauth_refresh.json
+cloudflared-config*.yml
+cloudflared-config*.yaml
+*.secret.*
+*.pem
+*.key
+.env
+.env.*
+logs/
+state/
+*.sqlite3
+*.log
+*.pid
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

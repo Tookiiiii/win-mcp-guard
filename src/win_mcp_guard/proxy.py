@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from .approval import ApprovalManager
+from .config import GuardConfig, PolicyMode
+from .event_bus import EventBus
+from .native_tools import NativeToolsRegistry
+from .policy import PolicyDecision, PolicyEngine
+from .redactor import SecretRedactor
+
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+})
+
+
+class GuardRuntime:
+    """Shared runtime state connecting the HTTP proxy, policy engine, HITL UI, and tray."""
+
+    def __init__(
+        self,
+        config: GuardConfig,
+        *,
+        approval_manager: ApprovalManager | None = None,
+        event_bus: EventBus | None = None,
+    ):
+        self.config = config
+        self.policy = PolicyEngine(config.policy)
+        self.redactor = SecretRedactor(config.redactor, base_dir=config.base_dir)
+        log_path = config.resolve_local_path(config.audit.log_path) if config.audit.log_path else None
+        self.event_bus = event_bus or EventBus(
+            log_path=log_path,
+            max_events=config.audit.ring_buffer_size,
+        )
+        self.approval = approval_manager or ApprovalManager(timeout_s=config.policy.approval_timeout_s)
+        self.native_tools = NativeToolsRegistry(config, self.policy)
+
+        self._lock = threading.RLock()
+        self._kill_switch = False
+        self._kill_reason = ""
+        self._status_callbacks: list[Any] = []
+
+    @property
+    def is_killed(self) -> bool:
+        with self._lock:
+            return self._kill_switch
+
+    @property
+    def kill_reason(self) -> str:
+        with self._lock:
+            return self._kill_reason
+
+    @property
+    def mode(self) -> PolicyMode:
+        return self.policy.mode
+
+    def add_status_listener(self, cb: Any) -> None:
+        with self._lock:
+            if cb not in self._status_callbacks:
+                self._status_callbacks.append(cb)
+
+    def _notify_status(self) -> None:
+        with self._lock:
+            cbs = list(self._status_callbacks)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def set_mode(self, mode: PolicyMode) -> None:
+        self.policy.set_mode(mode)
+        self.approval.clear_session_grants()
+        self.event_bus.emit(
+            kind="system",
+            tool="win_mcp_guard",
+            outcome="info",
+            risk="low",
+            summary=f"Policy mode switched to '{mode}'",
+            detail="Session approval grants cleared",
+        )
+        self._notify_status()
+
+    def engage_kill_switch(self, reason: str = "Manual Kill Switch triggered by user") -> None:
+        with self._lock:
+            self._kill_switch = True
+            self._kill_reason = reason
+        self.approval.clear_session_grants()
+        self.policy.clear_session_writable_roots()
+        self.event_bus.emit(
+            kind="kill_switch",
+            tool="win_mcp_guard",
+            outcome="denied",
+            risk="critical",
+            summary="KILL SWITCH ENGAGED",
+            detail=reason,
+        )
+        self._notify_status()
+
+    def reset_kill_switch(self) -> None:
+        with self._lock:
+            self._kill_switch = False
+            self._kill_reason = ""
+        self.event_bus.emit(
+            kind="kill_switch",
+            tool="win_mcp_guard",
+            outcome="info",
+            risk="low",
+            summary="Kill Switch reset — traffic resumed",
+        )
+        self._notify_status()
+
+
+def _filter_forward_request_headers(request: Request) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in _HOP_BY_HOP_HEADERS:
+            continue
+        headers[k] = v
+    # Tell httpx we accept uncompressed or standard encoding; httpx handles decoding
+    headers.pop("accept-encoding", None)
+    headers.pop("Accept-Encoding", None)
+    return headers
+
+
+def _filter_response_headers(headers: httpx.Headers) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in headers.items():
+        if k.lower() in _HOP_BY_HOP_HEADERS:
+            continue
+        out[k] = v
+    return out
+
+
+def _mcp_tool_error_rpc(req_id: Any, message: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": message}],
+            "isError": True,
+        },
+    }
+
+
+def _mcp_tool_ok_rpc(req_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": not bool(payload.get("ok", True)),
+        },
+    }
+
+
+def _inject_native_tools_into_rpc(payload: Any, native_schemas: list[dict[str, Any]]) -> Any:
+    if not native_schemas:
+        return payload
+
+    def _inject_one(msg: Any) -> Any:
+        if not isinstance(msg, dict):
+            return msg
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return msg
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return msg
+        existing_names = {t.get("name") for t in tools if isinstance(t, dict)}
+        merged = list(tools)
+        for schema in native_schemas:
+            if schema["name"] not in existing_names:
+                merged.append(schema)
+        updated = dict(msg)
+        updated["result"] = dict(result)
+        updated["result"]["tools"] = merged
+        return updated
+
+    if isinstance(payload, list):
+        return [_inject_one(item) for item in payload]
+    return _inject_one(payload)
+
+
+def _transform_sse_body(
+    raw_text: str,
+    *,
+    inject_schemas: list[dict[str, Any]] | None,
+    runtime: GuardRuntime,
+    tool_label: str,
+) -> str:
+    """Parse SSE frames, optionally inject tools/list schemas, and apply outbound redaction."""
+    normalized = raw_text.replace("\r\n", "\n")
+    blocks = normalized.split("\n\n")
+    out_blocks: list[str] = []
+
+    for block in blocks:
+        if not block.strip():
+            continue
+        lines = block.split("\n")
+        meta_lines: list[str] = []
+        data_lines: list[str] = []
+        for line in lines:
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            else:
+                meta_lines.append(line)
+
+        if not data_lines:
+            out_blocks.append(block)
+            continue
+
+        data_raw = "\n".join(data_lines)
+        try:
+            parsed = json.loads(data_raw)
+        except json.JSONDecodeError:
+            scrubbed_text, rep = runtime.redactor.scrub_text(data_raw)
+            if rep.redacted_count or rep.truncated:
+                runtime.event_bus.emit(
+                    kind="redaction",
+                    tool=tool_label,
+                    outcome="redacted",
+                    risk="high" if rep.redacted_count else "low",
+                    summary=f"Scrubbed {rep.redacted_count} secret(s), truncated={rep.truncated}",
+                    detail=", ".join(rep.matched_rules),
+                )
+            rebuilt = meta_lines + [f"data: {ln}" for ln in scrubbed_text.split("\n")]
+            out_blocks.append("\n".join(rebuilt))
+            continue
+
+        if inject_schemas:
+            parsed = _inject_native_tools_into_rpc(parsed, inject_schemas)
+
+        scrubbed_obj, rep = runtime.redactor.scrub_json(parsed)
+        if rep.redacted_count or rep.truncated:
+            runtime.event_bus.emit(
+                kind="redaction",
+                tool=tool_label,
+                outcome="redacted",
+                risk="high" if rep.redacted_count else "low",
+                summary=f"Scrubbed {rep.redacted_count} secret(s), truncated={rep.truncated}",
+                detail=", ".join(rep.matched_rules),
+            )
+        rebuilt = meta_lines + [f"data: {json.dumps(scrubbed_obj, ensure_ascii=False)}"]
+        out_blocks.append("\n".join(rebuilt))
+
+    return "\n\n".join(out_blocks) + ("\n\n" if out_blocks else "")
+
+
+def create_app(
+    runtime: GuardRuntime,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
+    upstream_base = runtime.config.server.upstream_url.rstrip("/")
+    timeout = httpx.Timeout(runtime.config.server.request_timeout_s, connect=10.0)
+    owns_client = http_client is None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if owns_client:
+            app.state.client = httpx.AsyncClient(
+                base_url=upstream_base,
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        else:
+            app.state.client = http_client
+        try:
+            yield
+        finally:
+            if owns_client and app.state.client is not None:
+                await app.state.client.aclose()
+
+    app = FastAPI(title="WinMCP Guard", version="0.1.0", lifespan=lifespan)
+    app.state.runtime = runtime
+    if http_client is not None:
+        app.state.client = http_client
+
+    async def verify_upstream_auth(request: Request) -> Response | None:
+        """Send a zero-side-effect non-discovery JSON-RPC probe so upstream enforces OAuth first.
+
+        Returns an immediate 401/403 Response if unauthorized, or None if authenticated.
+        """
+        if not runtime.config.server.require_upstream_auth:
+            return None
+        headers = _filter_forward_request_headers(request)
+        headers["content-type"] = "application/json"
+        if "accept" not in {k.lower() for k in headers}:
+            headers["accept"] = "application/json, text/event-stream"
+        probe_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": "__guard_auth_probe__",
+            "method": "__guard/auth_check",
+        }).encode("utf-8")
+        try:
+            resp = await app.state.client.post("/mcp", content=probe_body, headers=headers)
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"ok": False, "error": "upstream_unreachable", "detail": str(exc)},
+            )
+        if resp.status_code in {401, 403}:
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                headers=_filter_response_headers(resp.headers),
+                media_type=resp.headers.get("content-type"),
+            )
+        return None
+
+    async def forward_mcp_and_scrub(
+        request: Request,
+        body_bytes: bytes,
+        *,
+        is_tools_list: bool,
+        tool_label: str,
+    ) -> Response:
+        headers = _filter_forward_request_headers(request)
+        try:
+            upstream_resp = await app.state.client.post("/mcp", content=body_bytes, headers=headers)
+        except httpx.HTTPError as exc:
+            runtime.event_bus.emit(
+                kind="system",
+                tool=tool_label,
+                outcome="error",
+                risk="medium",
+                summary="Upstream MCP unreachable",
+                detail=str(exc),
+            )
+            return JSONResponse(
+                status_code=502,
+                content={"ok": False, "error": "upstream_unreachable", "detail": str(exc)},
+            )
+
+        out_headers = _filter_response_headers(upstream_resp.headers)
+        content_type = upstream_resp.headers.get("content-type", "")
+
+        if upstream_resp.status_code != 200:
+            return Response(
+                content=upstream_resp.content,
+                status_code=upstream_resp.status_code,
+                headers=out_headers,
+                media_type=content_type or None,
+            )
+
+        inject_schemas = runtime.native_tools.enabled_tool_schemas() if is_tools_list else None
+
+        if "text/event-stream" in content_type.lower():
+            rewritten = _transform_sse_body(
+                upstream_resp.text,
+                inject_schemas=inject_schemas,
+                runtime=runtime,
+                tool_label=tool_label,
+            )
+            return Response(
+                content=rewritten.encode("utf-8"),
+                status_code=200,
+                headers=out_headers,
+                media_type="text/event-stream",
+            )
+
+        if "application/json" in content_type.lower():
+            try:
+                parsed = upstream_resp.json()
+            except ValueError:
+                return Response(
+                    content=upstream_resp.content,
+                    status_code=200,
+                    headers=out_headers,
+                    media_type=content_type,
+                )
+            if inject_schemas:
+                parsed = _inject_native_tools_into_rpc(parsed, inject_schemas)
+            scrubbed, rep = runtime.redactor.scrub_json(parsed)
+            if rep.redacted_count or rep.truncated:
+                runtime.event_bus.emit(
+                    kind="redaction",
+                    tool=tool_label,
+                    outcome="redacted",
+                    risk="high" if rep.redacted_count else "low",
+                    summary=f"Scrubbed {rep.redacted_count} secret(s), truncated={rep.truncated}",
+                    detail=", ".join(rep.matched_rules),
+                )
+            return JSONResponse(content=scrubbed, status_code=200, headers=out_headers)
+
+        return Response(
+            content=upstream_resp.content,
+            status_code=upstream_resp.status_code,
+            headers=out_headers,
+            media_type=content_type or None,
+        )
+
+    async def handle_single_tool_call(
+        request: Request,
+        rpc_msg: dict[str, Any],
+    ) -> tuple[Response | None, dict[str, Any] | None]:
+        """Evaluate policy, run HITL approval if required, and handle native tools.
+
+        Returns:
+          - (Response, None) if short-circuited (401/403 or handled entirely)
+          - (None, rpc_response_dict) if blocked/rejected or executed locally as native tool
+          - (None, None) if approved to forward to upstream
+        """
+        req_id = rpc_msg.get("id")
+        params = rpc_msg.get("params") or {}
+        tool_name = str(params.get("name") or "")
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        is_native = runtime.native_tools.handles(tool_name)
+        decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments)
+
+        # Auth-first guard: NEVER execute native tools or pop up desktop approval dialogs
+        # for unauthenticated callers!
+        if is_native or decision.action in {"approve", "deny"}:
+            auth_err = await verify_upstream_auth(request)
+            if auth_err is not None:
+                return auth_err, None
+
+        if decision.action == "deny":
+            runtime.event_bus.emit(
+                kind="decision",
+                tool=tool_name,
+                outcome="denied",
+                risk=decision.risk,
+                summary=decision.summary,
+                detail=f"[{decision.rule_id}] {decision.reason}",
+            )
+            return None, _mcp_tool_error_rpc(
+                req_id,
+                f"[WinMCP Guard DENIED] Tool '{tool_name}' blocked by security policy "
+                f"({decision.rule_id}): {decision.reason}",
+            )
+
+        if decision.action == "approve":
+            runtime.event_bus.emit(
+                kind="approval",
+                tool=tool_name,
+                outcome="pending",
+                risk=decision.risk,
+                summary=decision.summary,
+                detail=f"Waiting for desktop approval ({decision.rule_id})",
+            )
+            approval_res = await runtime.approval.request_approval(
+                tool_name=tool_name,
+                arguments=arguments,
+                decision=decision,
+            )
+            if not approval_res.approved:
+                runtime.event_bus.emit(
+                    kind="approval",
+                    tool=tool_name,
+                    outcome=approval_res.outcome,
+                    risk=decision.risk,
+                    summary=decision.summary,
+                    detail=approval_res.comment,
+                )
+                return None, _mcp_tool_error_rpc(
+                    req_id,
+                    f"[WinMCP Guard REJECTED] Tool '{tool_name}' was not approved "
+                    f"({approval_res.outcome}: {approval_res.comment}).",
+                )
+            runtime.event_bus.emit(
+                kind="approval",
+                tool=tool_name,
+                outcome="approved",
+                risk=decision.risk,
+                summary=decision.summary,
+                detail=f"{approval_res.outcome} ({approval_res.decided_by})",
+            )
+        else:
+            runtime.event_bus.emit(
+                kind="decision",
+                tool=tool_name,
+                outcome="allow",
+                risk=decision.risk,
+                summary=decision.summary,
+                detail=decision.rule_id,
+            )
+
+        if is_native:
+            res_payload = await runtime.native_tools.call(tool_name, arguments)
+            rpc_out = _mcp_tool_ok_rpc(req_id, res_payload)
+            scrubbed, rep = runtime.redactor.scrub_json(rpc_out)
+            if rep.redacted_count or rep.truncated:
+                runtime.event_bus.emit(
+                    kind="redaction",
+                    tool=tool_name,
+                    outcome="redacted",
+                    risk="high" if rep.redacted_count else "low",
+                    summary=f"Scrubbed {rep.redacted_count} secret(s) in native tool output",
+                    detail=", ".join(rep.matched_rules),
+                )
+            return None, scrubbed
+
+        return None, None
+
+    @app.get("/healthz")
+    async def healthz():
+        upstream_ok = False
+        try:
+            r = await app.state.client.get("/healthz", timeout=2.0)
+            upstream_ok = r.status_code == 200
+        except httpx.HTTPError:
+            upstream_ok = False
+        return {
+            "ok": not runtime.is_killed and upstream_ok,
+            "guard": "win-mcp-guard",
+            "mode": runtime.mode,
+            "kill_switch": runtime.is_killed,
+            "upstream_ok": upstream_ok,
+        }
+
+    @app.get("/readyz")
+    async def readyz():
+        if runtime.is_killed:
+            return JSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
+        return {"ok": True, "mode": runtime.mode}
+
+    @app.post("/mcp")
+    async def mcp_post(request: Request):
+        if runtime.is_killed:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32000,
+                        "message": f"WinMCP Guard Kill Switch is active: {runtime.kill_reason}",
+                    },
+                },
+            )
+
+        raw_body = await request.body()
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return await forward_mcp_and_scrub(
+                request, raw_body, is_tools_list=False, tool_label="mcp_raw"
+            )
+
+        # Single JSON-RPC object (99.9% of MCP StreamableHTTP requests)
+        if isinstance(parsed, dict):
+            method = str(parsed.get("method") or "")
+            if method == "tools/list":
+                return await forward_mcp_and_scrub(
+                    request, raw_body, is_tools_list=True, tool_label="tools/list"
+                )
+            if method == "tools/call":
+                tool_name = str((parsed.get("params") or {}).get("name") or "unknown")
+                auth_resp, local_rpc = await handle_single_tool_call(request, parsed)
+                if auth_resp is not None:
+                    return auth_resp
+                if local_rpc is not None:
+                    resp_headers: dict[str, str] = {}
+                    sess = request.headers.get("mcp-session-id")
+                    if sess:
+                        resp_headers["Mcp-Session-Id"] = sess
+                    return JSONResponse(content=local_rpc, status_code=200, headers=resp_headers)
+                return await forward_mcp_and_scrub(
+                    request, raw_body, is_tools_list=False, tool_label=tool_name
+                )
+            return await forward_mcp_and_scrub(
+                request, raw_body, is_tools_list=False, tool_label=method or "mcp"
+            )
+
+        # JSON-RPC batch array
+        if isinstance(parsed, list):
+            local_results: dict[int, dict[str, Any]] = {}
+            forward_items: list[tuple[int, dict[str, Any]]] = []
+            has_tools_list = False
+
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, dict):
+                    continue
+                method = str(item.get("method") or "")
+                if method == "tools/list":
+                    has_tools_list = True
+                    forward_items.append((idx, item))
+                elif method == "tools/call":
+                    auth_resp, local_rpc = await handle_single_tool_call(request, item)
+                    if auth_resp is not None:
+                        return auth_resp
+                    if local_rpc is not None:
+                        local_results[idx] = local_rpc
+                    else:
+                        forward_items.append((idx, item))
+                else:
+                    forward_items.append((idx, item))
+
+            if not forward_items:
+                ordered = [local_results[i] for i in sorted(local_results)]
+                return JSONResponse(content=ordered, status_code=200)
+
+            fwd_payload = json.dumps([item for _, item in forward_items], ensure_ascii=False).encode("utf-8")
+            if not local_results:
+                return await forward_mcp_and_scrub(
+                    request, fwd_payload, is_tools_list=has_tools_list, tool_label="mcp_batch"
+                )
+
+            # Mixed batch: forward remaining items and merge JSON results
+            fwd_resp = await forward_mcp_and_scrub(
+                request, fwd_payload, is_tools_list=has_tools_list, tool_label="mcp_batch"
+            )
+            if fwd_resp.status_code != 200:
+                return fwd_resp
+            try:
+                fwd_json = json.loads(fwd_resp.body.decode("utf-8"))
+            except Exception:
+                return fwd_resp
+            merged = list(local_results.values())
+            if isinstance(fwd_json, list):
+                merged.extend(fwd_json)
+            else:
+                merged.append(fwd_json)
+            return JSONResponse(content=merged, status_code=200)
+
+        return await forward_mcp_and_scrub(
+            request, raw_body, is_tools_list=False, tool_label="mcp"
+        )
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+    async def passthrough_proxy(full_path: str, request: Request):
+        if runtime.is_killed:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "error": "kill_switch_active", "detail": runtime.kill_reason},
+            )
+
+        target_path = f"/{full_path}"
+        if request.url.query:
+            target_path = f"{target_path}?{request.url.query}"
+        headers = _filter_forward_request_headers(request)
+
+        # Stream SSE GET /mcp transparently
+        if full_path == "mcp" and request.method.upper() == "GET":
+            req = app.state.client.build_request("GET", target_path, headers=headers)
+            try:
+                upstream_resp = await app.state.client.send(req, stream=True)
+            except httpx.HTTPError as exc:
+                return JSONResponse(
+                    status_code=502,
+                    content={"ok": False, "error": "upstream_unreachable", "detail": str(exc)},
+                )
+
+            async def sse_gen():
+                try:
+                    async for chunk in upstream_resp.aiter_bytes():
+                        if runtime.is_killed:
+                            break
+                        yield chunk
+                finally:
+                    await upstream_resp.aclose()
+
+            return StreamingResponse(
+                sse_gen(),
+                status_code=upstream_resp.status_code,
+                headers=_filter_response_headers(upstream_resp.headers),
+                media_type=upstream_resp.headers.get("content-type"),
+            )
+
+        body = await request.body()
+        try:
+            upstream_resp = await app.state.client.request(
+                request.method,
+                target_path,
+                content=body if body else None,
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"ok": False, "error": "upstream_unreachable", "detail": str(exc)},
+            )
+
+        return Response(
+            content=upstream_resp.content,
+            status_code=upstream_resp.status_code,
+            headers=_filter_response_headers(upstream_resp.headers),
+            media_type=upstream_resp.headers.get("content-type"),
+        )
+
+    return app

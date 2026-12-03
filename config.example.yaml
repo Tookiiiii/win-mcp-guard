@@ -1,0 +1,89 @@
+# WinMCP Guard v0.3 — Public Sanitized Configuration Template (Standalone All-in-One)
+# Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
+
+server:
+  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 26 built-in Windows tools.
+  # "proxy": Optional reverse-proxy firewall mode sitting in front of another MCP server.
+  mode: "standalone"
+  listen_host: "127.0.0.1"
+  listen_port: 8765
+  # Set to your custom HTTPS domain when using tunnel.mode="named" or Nginx/Caddy.
+  # Leave null when using tunnel.mode="quick" (auto-detected trycloudflare.com URL).
+  public_base_url: null
+
+oauth:
+  enabled: true
+  # Auto-generated with strong random PIN & JWT secret on first run (gitignored!)
+  secrets_file: "secrets.local.json"
+  state_dir: "state"
+  access_token_ttl_s: 604800      # 7 days
+  refresh_token_ttl_s: 2592000    # 30 days
+  code_ttl_s: 300
+  allow_localhost_no_auth: false
+
+tunnel:
+  # "quick": Zero-domain instant HTTPS via Cloudflare Quick Tunnel (*.trycloudflare.com)
+  # "named": Permanent custom domain via your cloudflared-config.yml
+  # "none":  Bring your own reverse proxy (Nginx, Caddy, Tailscale Funnel, etc.)
+  mode: "quick"
+  cloudflared_exe: null
+  cloudflared_config: null
+  protocol: "http2"
+
+policy:
+  # Modes (switchable live from the Windows System Tray):
+  #   turbo:                           Fast low-friction mode (auto-allows PC dev/file/shell/Python/GUI;
+  #                                    still hard-blocks forbidden zones, catastrophic commands, system writes,
+  #                                    registry/download-exec, and keeps outbound secret redaction active!)
+  #   guarded_workspace (Recommended): Whole-PC read-only + writable_roots allow writes/scripts
+  #                                    + desktop HITL approval for outside writes/recursive deletes/system cmds
+  #   strict_readonly:                 Blocks all mutations, shells, Python, GUI actions
+  #   approval_all:                    Prompts desktop approval for almost every non-readonly call
+  mode: "guarded_workspace"
+  default_workspace: "C:\\Users\\YOUR_USER\\Desktop\\workspace"
+  writable_roots:
+    - "C:\\Users\\YOUR_USER\\Desktop\\workspace"
+  extra_forbidden_paths: []
+  auto_allow_readonly_commands: true
+  shell_outside_writable_requires_approval: true
+  file_delete_requires_approval: true
+  gui_action_requires_approval: true
+  browser_script_requires_approval: true
+  link_create_requires_approval: true
+  mcp_manage_requires_approval: true
+  approval_timeout_s: 60
+
+redactor:
+  enabled: true
+  max_response_chars: 120000
+  # Additional local secret files whose exact values will never be allowed to leave your PC
+  secret_files: []
+
+native_tools:
+  enabled: true
+  enable_gui_tools: true
+  enable_browser_tools: true
+  # Optional explicit Python executable for `run_python`. Leave null to auto-detect the host Python (skipping Guard's .venv & WindowsApps stub).
+  python_executable: null
+  # Isolated directory for Playwright persistent work profiles (`browser_open(profile=...)`), completely separate from daily Chrome/Edge.
+  browser_profiles_dir: "state/browser_profiles"
+  shell_default_timeout_s: 30
+  shell_max_timeout_s: 600
+  everything:
+    enabled: true
+    es_path: null
+    everything_exe_path: "C:\\Program Files (x86)\\Everything\\Everything.exe"
+    auto_start_everything: true
+    max_results: 100
+    fallback_scan_roots:
+      - "C:\\Users\\YOUR_USER\\Desktop\\workspace"
+  desktop_notify:
+    enabled: true
+    app_id: "WinMCP Guard"
+  machine_profile:
+    enabled: true
+    profile_path: "profile.local.yaml"
+
+audit:
+  log_path: "logs/guard_audit.jsonl"
+  ring_buffer_size: 500

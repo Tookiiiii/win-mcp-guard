@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
+
+from .policy import PolicyDecision
+
+ApprovalOutcome = Literal["allow_once", "allow_session", "allow_dir_session", "deny", "timeout"]
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    request_id: str
+    tool_name: str
+    risk: str
+    rule_id: str
+    reason: str
+    summary: str
+    arguments_preview: str
+    timeout_s: int = 60
+    allow_session_option: bool = True
+    grant_dir_candidate: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalResult:
+    outcome: ApprovalOutcome
+    comment: str = ""
+    decided_by: str = "desktop_ui"
+
+    @property
+    def approved(self) -> bool:
+        return self.outcome in {"allow_once", "allow_session", "allow_dir_session"}
+
+
+def format_arguments_preview(arguments: dict[str, Any] | None, max_chars: int = 2400) -> str:
+    if not arguments:
+        return "{}"
+    try:
+        rendered = json.dumps(arguments, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):
+        rendered = str(arguments)
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars] + f"\n... (truncated, {len(rendered)} chars total)"
+    return rendered
+
+
+def show_tk_approval_dialog(
+    req: ApprovalRequest,
+    parent: Any | None = None,
+) -> ApprovalResult:
+    """Render a dark-themed always-on-top Windows HITL approval dialog using tkinter.
+
+    When `parent` is provided, creates a modal Toplevel on the existing Tk root (safe on
+    the GUI main thread). When `parent` is None, creates a standalone Tk root.
+    """
+    import tkinter as tk
+    from tkinter import scrolledtext
+
+    standalone = parent is None
+    win = tk.Tk() if standalone else tk.Toplevel(parent)
+    win.title("WinMCP Guard — 高危操作审批")
+    win.configure(bg="#11161f")
+    win.attributes("-topmost", True)
+    win.resizable(True, True)
+    win.minsize(580, 420)
+
+    w, h = 680, 500
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    x = max(24, (sw - w) // 2)
+    y = max(24, (sh - h) // 2)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+    risk_colors = {
+        "critical": "#ff4d6d",
+        "high": "#ff9f1c",
+        "medium": "#38bdf8",
+        "low": "#34d399",
+    }
+    accent = risk_colors.get(req.risk, "#ff9f1c")
+
+    decision_box: dict[str, Any] = {"outcome": "deny", "comment": "Window closed by user"}
+    remaining = [max(5, int(req.timeout_s))]
+    closed = [False]
+
+    def finish(outcome: ApprovalOutcome, comment: str = "") -> None:
+        if closed[0]:
+            return
+        closed[0] = True
+        decision_box["outcome"] = outcome
+        decision_box["comment"] = comment
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    # Top risk banner
+    banner = tk.Frame(win, bg=accent, height=6)
+    banner.pack(side="top", fill="x")
+
+    header = tk.Frame(win, bg="#11161f", padx=18, pady=12)
+    header.pack(side="top", fill="x")
+
+    title_row = tk.Frame(header, bg="#11161f")
+    title_row.pack(fill="x")
+    tk.Label(
+        title_row,
+        text=f"🛡️  [{req.risk.upper()}]  {req.tool_name}",
+        font=("Segoe UI", 13, "bold"),
+        fg="#f8fafc",
+        bg="#11161f",
+    ).pack(side="left")
+
+    timer_var = tk.StringVar(value=f"自动拒绝倒计时: {remaining[0]}s")
+    timer_label = tk.Label(
+        title_row,
+        textvariable=timer_var,
+        font=("Consolas", 10, "bold"),
+        fg=accent,
+        bg="#11161f",
+    )
+    timer_label.pack(side="right")
+
+    tk.Label(
+        header,
+        text=f"触发规则: {req.rule_id}   |   原因: {req.reason}",
+        font=("Segoe UI", 9),
+        fg="#cbd5e1",
+        bg="#11161f",
+        wraplength=630,
+        justify="left",
+        anchor="w",
+    ).pack(fill="x", pady=(6, 0))
+
+    # CRITICAL: Pack footer buttons FIRST with side="bottom" so ScrolledText can NEVER clip them!
+    footer = tk.Frame(win, bg="#161d29", padx=18, pady=14)
+    footer.pack(side="bottom", fill="x")
+
+    deny_btn = tk.Button(
+        footer,
+        text="❌ 拒绝 (Esc)",
+        command=lambda: finish("deny", "Denied by user"),
+        font=("Segoe UI", 10, "bold"),
+        bg="#dc2626",
+        fg="#ffffff",
+        activebackground="#b91c1c",
+        activeforeground="#ffffff",
+        relief="flat",
+        padx=18,
+        pady=8,
+        cursor="hand2",
+    )
+    deny_btn.pack(side="right", padx=(10, 0))
+
+    allow_btn = tk.Button(
+        footer,
+        text="✅ 放行本次 (Enter)",
+        command=lambda: finish("allow_once", "Approved once by user"),
+        font=("Segoe UI", 10, "bold"),
+        bg="#16a34a",
+        fg="#ffffff",
+        activebackground="#15803d",
+        activeforeground="#ffffff",
+        relief="flat",
+        padx=20,
+        pady=8,
+        cursor="hand2",
+    )
+    allow_btn.pack(side="right", padx=(10, 0))
+
+    if req.grant_dir_candidate and req.risk != "critical":
+        short_dir = req.grant_dir_candidate
+        if len(short_dir) > 34:
+            short_dir = "..." + short_dir[-31:]
+        dir_btn = tk.Button(
+            footer,
+            text=f"📂 本会话放行目录 ({short_dir})",
+            command=lambda: finish("allow_dir_session", f"Hot-granted directory: {req.grant_dir_candidate}"),
+            font=("Segoe UI", 9, "bold"),
+            bg="#1d4ed8",
+            fg="#ffffff",
+            activebackground="#1e40af",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=8,
+            cursor="hand2",
+        )
+        dir_btn.pack(side="left")
+    elif req.allow_session_option and req.risk != "critical":
+        session_btn = tk.Button(
+            footer,
+            text="⚡ 本会话放行此类",
+            command=lambda: finish("allow_session", "Approved for session by user"),
+            font=("Segoe UI", 9, "bold"),
+            bg="#1e293b",
+            fg="#93c5fd",
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        )
+        session_btn.pack(side="left")
+
+    # Payload preview box packed AFTER footer so it fills remaining space cleanly
+    body = tk.Frame(win, bg="#11161f", padx=18, pady=6)
+    body.pack(side="top", fill="both", expand=True)
+
+    tk.Label(
+        body,
+        text="请求详情（请核对路径与命令）：",
+        font=("Segoe UI", 9, "bold"),
+        fg="#94a3b8",
+        bg="#11161f",
+        anchor="w",
+    ).pack(fill="x", pady=(0, 4))
+
+    preview = scrolledtext.ScrolledText(
+        body,
+        wrap="word",
+        height=11,
+        font=("Consolas", 9),
+        bg="#0b0f17",
+        fg="#e2e8f0",
+        insertbackground="#e2e8f0",
+        relief="flat",
+        borderwidth=1,
+        highlightthickness=1,
+        highlightbackground="#243044",
+    )
+    preview.pack(fill="both", expand=True)
+    preview.insert("1.0", req.arguments_preview)
+    preview.configure(state="disabled")
+
+    win.protocol("WM_DELETE_WINDOW", lambda: finish("deny", "Dialog dismissed"))
+    win.bind("<Escape>", lambda _e: finish("deny", "Denied via Escape"))
+    win.bind("<Return>", lambda _e: finish("allow_once", "Approved via Enter"))
+
+    def tick() -> None:
+        if closed[0]:
+            return
+        remaining[0] -= 1
+        if remaining[0] <= 0:
+            finish("timeout", f"Approval timed out after {req.timeout_s}s (fail-closed)")
+            return
+        timer_var.set(f"自动拒绝倒计时: {remaining[0]}s")
+        win.after(1000, tick)
+
+    win.after(1000, tick)
+    try:
+        win.lift()
+        win.focus_force()
+    except Exception:
+        pass
+
+    if standalone:
+        win.mainloop()
+    else:
+        win.grab_set()
+        win.wait_window()
+
+    return ApprovalResult(
+        outcome=decision_box["outcome"],
+        comment=decision_box["comment"],
+        decided_by="desktop_ui",
+    )
+
+
+def _run_subprocess_dialog(req: ApprovalRequest) -> ApprovalResult:
+    """Spawn a clean single-purpose tkinter process so Tk thread rules are never violated."""
+    payload = json.dumps(asdict(req), ensure_ascii=False)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "win_mcp_guard.approval"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=req.timeout_s + 10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ApprovalResult(outcome="timeout", comment="Dialog process timed out (fail-closed)")
+    except OSError as exc:
+        return ApprovalResult(outcome="deny", comment=f"Failed to launch approval dialog: {exc}")
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ApprovalResult(
+            outcome="deny",
+            comment=f"Approval dialog exited abnormally (code={proc.returncode})",
+        )
+    try:
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        outcome = parsed.get("outcome", "deny")
+        if outcome not in {"allow_once", "allow_session", "allow_dir_session", "deny", "timeout"}:
+            outcome = "deny"
+        return ApprovalResult(
+            outcome=outcome,
+            comment=str(parsed.get("comment") or ""),
+            decided_by="desktop_ui",
+        )
+    except json.JSONDecodeError:
+        return ApprovalResult(outcome="deny", comment="Invalid JSON from approval dialog")
+
+
+ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalResult]]
+
+
+class ApprovalManager:
+    """Coordinates desktop HITL approval prompts, session grants, and pending status callbacks."""
+
+    def __init__(
+        self,
+        *,
+        timeout_s: int = 60,
+        handler: ApprovalHandler | None = None,
+        on_pending_change: Callable[[int], None] | None = None,
+    ):
+        self._timeout_s = max(5, timeout_s)
+        self._handler = handler
+        self._on_pending_change = on_pending_change
+        self._session_grants: set[tuple[str, str]] = set()
+        self._lock = threading.RLock()
+        self._pending_count = 0
+        self._seq = 0
+
+    def set_handler(self, handler: ApprovalHandler | None) -> None:
+        with self._lock:
+            self._handler = handler
+
+    def set_pending_listener(self, listener: Callable[[int], None] | None) -> None:
+        with self._lock:
+            self._on_pending_change = listener
+
+    def clear_session_grants(self) -> None:
+        with self._lock:
+            self._session_grants.clear()
+
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return self._pending_count
+
+    def _bump_pending(self, delta: int) -> None:
+        with self._lock:
+            self._pending_count = max(0, self._pending_count + delta)
+            count = self._pending_count
+            cb = self._on_pending_change
+        if cb is not None:
+            try:
+                cb(count)
+            except Exception:
+                pass
+
+    async def request_approval(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        decision: PolicyDecision,
+        grant_dir_candidate: str | None = None,
+    ) -> ApprovalResult:
+        grant_key = (tool_name, decision.rule_id)
+        if decision.risk != "critical":
+            with self._lock:
+                if grant_key in self._session_grants:
+                    return ApprovalResult(
+                        outcome="allow_session",
+                        comment="Matched active session grant",
+                        decided_by="session_grant",
+                    )
+
+        with self._lock:
+            self._seq += 1
+            req_id = f"apr-{int(time.time())}-{self._seq}"
+            custom_handler = self._handler
+
+        req = ApprovalRequest(
+            request_id=req_id,
+            tool_name=tool_name,
+            risk=decision.risk,
+            rule_id=decision.rule_id,
+            reason=decision.reason,
+            summary=decision.summary,
+            arguments_preview=format_arguments_preview(arguments),
+            timeout_s=self._timeout_s,
+            allow_session_option=(decision.risk != "critical"),
+            grant_dir_candidate=grant_dir_candidate,
+        )
+
+        self._bump_pending(1)
+        try:
+            if custom_handler is not None:
+                result = await custom_handler(req)
+            else:
+                result = await asyncio.to_thread(_run_subprocess_dialog, req)
+        finally:
+            self._bump_pending(-1)
+
+        if result.outcome == "allow_session" and decision.risk != "critical":
+            with self._lock:
+                self._session_grants.add(grant_key)
+        return result
+
+
+def _cli_dialog_entry() -> None:
+    raw = sys.stdin.read()
+    data = json.loads(raw)
+    req = ApprovalRequest(**data)
+    res = show_tk_approval_dialog(req, parent=None)
+    print(json.dumps(asdict(res), ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    _cli_dialog_entry()

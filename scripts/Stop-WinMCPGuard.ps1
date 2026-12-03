@@ -1,0 +1,49 @@
+﻿$ErrorActionPreference = "SilentlyContinue"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$PidFile = Join-Path $RepoRoot "logs\guard.pid"
+
+$stopped = @()
+
+if (Test-Path $PidFile) {
+    $raw = (Get-Content -Raw $PidFile).Trim()
+    if ($raw -match '^\d+$') {
+        $p = Get-Process -Id ([int]$raw) -ErrorAction SilentlyContinue
+        if ($p) {
+            & taskkill /F /T /PID $p.Id | Out-Null
+            $stopped += "win-mcp-guard($($p.Id))"
+        }
+    }
+    Remove-Item -Force $PidFile -ErrorAction SilentlyContinue
+}
+
+# Catch any stray python/pythonw process running win_mcp_guard
+Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | ForEach-Object {
+    if ($_.CommandLine -like "*win_mcp_guard*") {
+        & taskkill /F /T /PID $_.ProcessId | Out-Null
+        $stopped += "$($_.Name)($($_.ProcessId))"
+    }
+}
+
+foreach ($port in @(8765, 8766)) {
+    $conns = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+        $owPid = $c.OwningProcess
+        if ($owPid -gt 0) {
+            & taskkill /F /T /PID $owPid | Out-Null
+            $stopped += "port:$port(pid:$owPid)"
+        }
+    }
+}
+
+Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" | ForEach-Object {
+    if ($_.CommandLine -like "*local-shell-mcp*" -or $_.CommandLine -like "*cloudflared-config.yml*" -or $_.CommandLine -like "*trycloudflare*") {
+        & taskkill /F /T /PID $_.ProcessId | Out-Null
+        $stopped += "cloudflared($($_.ProcessId))"
+    }
+}
+
+if ($stopped.Count -gt 0) {
+    Write-Host "[WinMCP Guard] Stopped: $($stopped -join ', ')" -ForegroundColor Yellow
+} else {
+    Write-Host "[WinMCP Guard] No running guard / upstream / tunnel processes found." -ForegroundColor Gray
+}

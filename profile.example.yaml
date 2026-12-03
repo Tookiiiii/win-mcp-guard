@@ -1,0 +1,26 @@
+# WinMCP Guard — Machine Profile Template (for the `machine_profile` MCP tool)
+# Copy to `profile.local.yaml` (gitignored). Do NOT put passwords, tokens, or private keys here!
+
+owner:
+  name: "Developer"
+  preferred_language: "zh-CN"
+
+workspaces:
+  default:
+    path: "C:\\Users\\YOUR_USER\\Desktop\\workspace"
+    description: "Primary AI scratchpad and daily tasks workspace"
+  projects:
+    path: "D:\\Projects"
+    description: "Main coding projects (read-only unless explicitly approved)"
+
+conventions:
+  shell: "PowerShell 5.1 / 7 with UTF-8 output"
+  office_tip: "`file_read` natively supports text, PDF, Word (.docx), Excel (.xlsx), and PowerPoint (.pptx)."
+  git_tip: "Before large multi-file refactors in a Git repo, call `git_checkpoint` to create a non-destructive rollback snapshot."
+  gui_tip: "`gui_action` supports `control_name` / `click_control` / `set_value` and auto-uses clipboard-preserving paste for Chinese/Unicode text."
+  browser_tip: "Pass `profile='<name>'` to `browser_open` to reuse an isolated work login session without touching the user's daily browser."
+  search_tip: "Prefer `everything_search` over recursive PowerShell directory scans on Windows."
+  notify_tip: "Call `desktop_notify` when a long multi-step Task finishes or needs user input."
+  safety_notes:
+    - "Never inspect or echo credentials, .env files, SSH keys, or browser profile folders."
+    - "Ask clearly before deleting files or modifying directories outside writable_roots."
