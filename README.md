@@ -5,11 +5,15 @@
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
 [![License MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
 
-**一个 100% 独立原创、开箱即用的 Windows MCP 桥接与安全守护框架**——将网页端 AI Agent（如 **Gemini Web Task Mode / Custom Apps**、ChatGPT、Claude 等）安全直连到你的本地 Windows 电脑。
+**一个 美妙绝伦、开箱即用的 Windows MCP 桥接与安全守护框架**-------将网页端的AI对话助手鞭策成可以在你电脑上工作的agent
 
-内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**26 个原生 Windows Agent 工具**、**全盘策略防火墙与会话级目录热授权**、**原生桌面 HITL 审批弹窗**、**出站密钥脱敏盾**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
+且全程无反代,意味着封号的风险几乎没有
+
+其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**26 个原生 Windows Agent 工具**、**全盘策略防火墙与会话级目录热授权**、**原生桌面 HITL 审批弹窗**、**出站密钥脱敏盾**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
 
 无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
+
+需要注意的是,如果想方便地使用本项目,最好拥有一个自己的域名,否则每次使用都需要一次授权,还是挺麻烦的
 
 ---
 
