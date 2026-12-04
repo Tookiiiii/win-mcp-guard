@@ -26,10 +26,6 @@ classifiers = [
 ]
 keywords = ["mcp", "gemini", "ai-agent", "windows", "oauth2", "security", "hitl", "everything", "playwright"]
 
-[project.urls]
-Homepage = "https://github.com/Tookiiiii/win-mcp-guard"
-Repository = "https://github.com/Tookiiiii/win-mcp-guard"
-Issues = "https://github.com/Tookiiiii/win-mcp-guard/issues"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
@@ -42,6 +38,11 @@ dependencies = [
     "pillow>=10.3.0",
     "winotify>=1.1.0; platform_system == 'Windows'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Tookiiiii/win-mcp-guard"
+Repository = "https://github.com/Tookiiiii/win-mcp-guard"
+Issues = "https://github.com/Tookiiiii/win-mcp-guard/issues"
 
 [project.optional-dependencies]
 gui = [
