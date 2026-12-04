@@ -382,3 +382,46 @@ async def test_browser_persistent_profile_and_interactive_elements(tmp_path: Pat
         assert r_bad.is_error is True
     finally:
         await tools.call("browser_close", {"session_id": "*"})
+
+
+def test_pyproject_packaging_metadata_valid(tmp_path: Path) -> None:
+    import tomllib
+    import warnings
+    from win_mcp_guard import __version__
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject_path = repo_root / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+
+    project = data["project"]
+    assert project["version"] == __version__
+    deps = project.get("dependencies")
+    assert isinstance(deps, list) and len(deps) >= 8
+    assert all(isinstance(item, str) for item in deps)
+    urls = project.get("urls", {})
+    assert isinstance(urls, dict) and all(isinstance(v, str) for v in urls.values())
+
+    try:
+        from setuptools import build_meta
+    except ImportError:
+        return
+
+    stage = tmp_path / "pkg"
+    (stage / "src" / "win_mcp_guard").mkdir(parents=True)
+    shutil.copy2(pyproject_path, stage / "pyproject.toml")
+    shutil.copy2(repo_root / "README.md", stage / "README.md")
+    shutil.copy2(repo_root / "LICENSE", stage / "LICENSE")
+    shutil.copy2(repo_root / "src" / "win_mcp_guard" / "__init__.py", stage / "src" / "win_mcp_guard" / "__init__.py")
+    meta_out = tmp_path / "meta"
+    meta_out.mkdir()
+
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(stage)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dist_info = build_meta.prepare_metadata_for_build_wheel(str(meta_out))
+        assert dist_info == f"win_mcp_guard-{__version__}.dist-info"
+        assert not [w for w in caught if "SetuptoolsDeprecationWarning" in w.category.__name__]
+    finally:
+        os.chdir(prev_cwd)
