@@ -9,7 +9,7 @@
 
 且全程无反代,意味着封号的风险几乎没有
 
-其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**26 个原生 Windows Agent 工具**、**全盘策略防火墙与会话级目录热授权**、**原生桌面 HITL 审批弹窗**、**出站密钥脱敏盾**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
+其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**27 个原生 Windows Agent 工具**、**全盘策略防火墙与会话级目录热授权**、**原生桌面 HITL 审批弹窗**、**出站密钥脱敏盾**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
 
 无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
 
@@ -39,12 +39,12 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
 │      • 永久 Windows 禁区（.ssh / 浏览器 Cookie / 密钥 / .env）           │
 │      • 暗色置顶 Tk 审批弹窗 + 60s 超时自动拒绝 + 一键「本会话放行目录」  │
 │                                                                         │
-│  [3] 26 个原生内置 Windows Agent 工具                                   │
+│  [3] 27 个原生内置 Windows Agent 工具                                   │
 │      • 文件与办公（10）：文本/PDF/Word/Excel(.xlsx)/PPT(.pptx) 原生直读、│
 │        读写/精确编辑/Unified Diff 补丁/删除/列目录/树/ripgrep/看图、     │
 │        git_checkpoint（大重构前无损 Git 快照）                           │
-│      • 命令与脚本（6）：UTF-8 PowerShell、自动路由宿主机 Python、        │
-│        可控后台任务（启动/列举/抓日志/终止）                             │
+│      • 命令与脚本（7）：UTF-8 PowerShell、自动路由宿主机 Python、        │
+│        可控后台任务（启动/列举/抓日志/终止/清理）                        │
 │      • Windows 特色能力（3）：Everything 毫秒级全盘 IPC 搜索、           │
 │        Windows Toast 桌面通知、本机环境画像（machine_profile）           │
 │      • 桌面 GUI 操控（3）：UIAutomation 按控件名点击/设值、              │
@@ -106,7 +106,7 @@ python -m venv .venv
 ### 3. 本地自检与弹窗预览
 
 ```powershell
-# 全项体检（配置、OAuth、26 个内置工具、宿主机 Python、Everything 检索）
+# 全项体检（配置、OAuth、27 个内置工具、宿主机 Python、Everything 检索）
 .\.venv\Scripts\win-mcp-guard check --config config.local.yaml
 
 # 预览桌面高危审批弹窗（仅演示，不会执行任何操作）
@@ -131,17 +131,19 @@ python -m venv .venv
 
 ---
 
-## 26 个内置工具一览
+## 27 个内置工具一览
 
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
 | **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX、精确 diff 修改、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
-| **命令与脚本（6）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取 |
+| **命令与脚本（7）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` `job_cleanup` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取、已完成任务清理 |
 | **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |
 | **桌面 GUI（3）** | `gui_list` `gui_state` `gui_action` | UIAutomation 窗口控件树、按控件名点击/设值、中文防输入法乱码粘贴、实时截屏 |
 | **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium，支持独立隔离持久 `profile`、页面截图、自动提取交互元素 CSS 选择器 |
 
 ---
+
+后台任务结束并读完日志后，自动保留最近完成的 100 个任务；运行中的任务不计入历史上限。`job_cleanup(job_id="...")` 清理单个已完成任务，`job_cleanup()` 清理所有已完成任务，并返回 `removed_count`。清理会移除任务记录及其日志，之后 `job_tail` 返回任务不存在；运行中的任务不能清理。
 
 ## 四档安全策略（实时监控台一键热切换）
 

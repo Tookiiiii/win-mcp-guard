@@ -2,7 +2,7 @@
 # Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
 
 server:
-  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 26 built-in Windows tools.
+  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 27 built-in Windows tools.
   # "proxy": Optional reverse-proxy firewall mode sitting in front of another MCP server.
   mode: "standalone"
   listen_host: "127.0.0.1"

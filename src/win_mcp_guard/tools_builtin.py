@@ -786,7 +786,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_list",
-                "description": "List all tracked background jobs and their status.",
+                "description": "List running background jobs and the 100 most recently completed jobs.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
@@ -810,6 +810,15 @@ class BuiltinToolset:
                     "type": "object",
                     "properties": {"job_id": {"type": "string"}},
                     "required": ["job_id"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": True},
+            },
+            {
+                "name": "job_cleanup",
+                "description": "Remove a completed job and its captured logs, or all completed jobs when job_id is omitted. Running jobs are kept.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
                 },
                 "annotations": {"readOnlyHint": False, "destructiveHint": True},
             },
@@ -1625,13 +1634,20 @@ class BuiltinToolset:
                 with contextlib.suppress(Exception):
                     proc.stdout.close()
                 code = proc.wait()
-                with job.lock:
-                    job.exit_code = code
-                    job.finished_at = time.time()
+                with self._jobs_lock:
+                    with job.lock:
+                        job.exit_code = code
+                        job.finished_at = time.time()
+                    completed = sorted(
+                        (j for j in self._jobs.values() if j.finished_at is not None),
+                        key=lambda j: j.finished_at,
+                    )
+                    for old_job in completed[:-100]:
+                        del self._jobs[old_job.job_id]
 
-        threading.Thread(target=_drain, name=f"wmg-{job_id}", daemon=True).start()
         with self._jobs_lock:
             self._jobs[job_id] = job
+        threading.Thread(target=_drain, name=f"wmg-{job_id}", daemon=True).start()
         return ToolOutput({"ok": True, "job_id": job_id, "name": name, "pid": proc.pid, "cwd": str(cwd)})
 
     def _job_list(self) -> ToolOutput:
@@ -1676,6 +1692,24 @@ class BuiltinToolset:
             return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
         _kill_pid_tree(job.process.pid)
         return ToolOutput({"ok": True, "job_id": job_id, "stopped": True})
+
+    def _job_cleanup(self, args: dict[str, Any]) -> ToolOutput:
+        job_id = args.get("job_id")
+        with self._jobs_lock:
+            if job_id is not None:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
+                if job.finished_at is None:
+                    return ToolOutput({"ok": False, "error": f"Job has not finished: {job_id}"}, is_error=True)
+                del self._jobs[job_id]
+                removed = 1
+            else:
+                completed_ids = [j.job_id for j in self._jobs.values() if j.finished_at is not None]
+                for completed_id in completed_ids:
+                    del self._jobs[completed_id]
+                removed = len(completed_ids)
+        return ToolOutput({"ok": True, "removed_count": removed})
 
     # ---------- Windows Desktop GUI (IME-safe Chinese paste + Control-name targeting) ----------
 
@@ -2130,6 +2164,7 @@ class BuiltinToolset:
             "job_list": lambda: self._job_list(),
             "job_tail": lambda: self._job_tail(args),
             "job_stop": lambda: self._job_stop(args),
+            "job_cleanup": lambda: self._job_cleanup(args),
         }
         if self._gui_available:
             sync_handlers.update({
