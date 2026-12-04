@@ -192,7 +192,7 @@ async def test_standalone_full_oauth_pkce_mcp_and_tools_e2e(tmp_path: Path) -> N
         assert {
             "file_read", "file_write", "file_edit", "file_patch", "file_delete",
             "file_list", "file_tree", "file_grep", "image_view",
-            "run_shell", "run_python", "job_start", "job_list", "job_tail", "job_stop",
+            "run_shell", "run_python", "job_start", "job_list", "job_tail", "job_stop", "job_cleanup",
             "everything_search", "desktop_notify", "machine_profile",
         } <= tool_names
 
