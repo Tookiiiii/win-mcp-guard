@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
+import shutil
+import socket
+import subprocess
 import threading
+import time
 import tkinter as tk
+import webbrowser
+from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 from typing import Any
 
@@ -65,8 +72,13 @@ class GuardTrayApplication:
     def __init__(self, config: GuardConfig):
         self.config = config
         self.runtime = GuardRuntime(config)
-        self.app = create_guard_app(self.runtime)
         self.supervisor = ProcessSupervisor(self.runtime)
+        self.app = create_guard_app(
+            self.runtime,
+            get_public_mcp_url=self._current_mcp_url,
+            on_kill_switch_toggle=self._handle_console_kill_toggle,
+            on_pick_directory=self._pick_directory_from_console,
+        )
 
         self._root: tk.Tk | None = None
         self._monitor_win: tk.Toplevel | None = None
@@ -218,10 +230,11 @@ class GuardTrayApplication:
             return ApprovalResult(outcome="deny", comment="GUI root unavailable")
 
         fut: concurrent.futures.Future[ApprovalResult] = concurrent.futures.Future()
+        cancel_ev = self.runtime.approval.get_cancel_event(req.request_id)
 
         def _open_on_gui_thread() -> None:
             try:
-                res = show_tk_approval_dialog(req, parent=self._root)
+                res = show_tk_approval_dialog(req, parent=self._root, cancel_event=cancel_ev)
                 if not fut.done():
                     fut.set_result(res)
             except Exception as exc:
@@ -230,6 +243,104 @@ class GuardTrayApplication:
 
         self._root.after(0, _open_on_gui_thread)
         return await asyncio.wrap_future(fut)
+
+    def _console_launch_url(self) -> str:
+        host = self.config.server.listen_host
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        return f"http://{host}:{self.config.server.listen_port}/ui?token={self.runtime.local_ui_token}"
+
+    def _wait_for_local_server(self, timeout_s: float = 4.0) -> bool:
+        host = self.config.server.listen_host
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        port = self.config.server.listen_port
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((host, port), timeout=0.25):
+                    return True
+            except OSError:
+                time.sleep(0.1)
+        return False
+
+    def _find_chromium_app_exe(self) -> str | None:
+        candidates = [
+            shutil.which("msedge"),
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            shutil.which("chrome"),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+        for raw in candidates:
+            if raw and Path(raw).is_file():
+                return str(raw)
+        return None
+
+    def _open_web_console(self) -> None:
+        """Open the Gemini-Desktop-styled local console in a clean frameless Edge/Chrome app window."""
+        if not self.config.server.console_enabled:
+            if self._root is not None:
+                self._root.after(0, self._open_monitor_window)
+            return
+
+        def _worker() -> None:
+            self._wait_for_local_server(timeout_s=4.0)
+            url = self._console_launch_url()
+            exe = self._find_chromium_app_exe()
+            if exe:
+                profile_dir = self.config.resolve_local_path("state/console_profile")
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    subprocess.Popen(
+                        [
+                            exe,
+                            f"--app={url}",
+                            f"--user-data-dir={profile_dir}",
+                            "--window-size=1180,780",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+                except OSError:
+                    pass
+            try:
+                webbrowser.open(url)
+            except Exception:
+                if self._root is not None:
+                    self._root.after(0, self._open_monitor_window)
+
+        threading.Thread(target=_worker, name="win-mcp-guard-ui-launch", daemon=True).start()
+
+    def _handle_console_kill_toggle(self, engage: bool, reason: str) -> None:
+        if engage:
+            self.supervisor.emergency_kill(reason)
+        else:
+            self.supervisor.resume_after_kill()
+
+    def _pick_directory_from_console(self) -> str | None:
+        if self._root is None:
+            return None
+        fut: concurrent.futures.Future[str | None] = concurrent.futures.Future()
+
+        def _pick_on_gui_thread() -> None:
+            try:
+                chosen = filedialog.askdirectory(parent=self._root, title="选择要临时放行写入的文件夹")
+                if not fut.done():
+                    fut.set_result(chosen or None)
+            except Exception:
+                if not fut.done():
+                    fut.set_result(None)
+
+        self._root.after(0, _pick_on_gui_thread)
+        try:
+            return fut.result(timeout=120)
+        except Exception:
+            return None
 
     def _open_monitor_window(self) -> None:
         if self._root is None:
@@ -654,9 +765,13 @@ class GuardTrayApplication:
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "打开实时监控台",
-                lambda _icon, _item: self._root and self._root.after(0, self._open_monitor_window),
+                "打开桌面控制台",
+                lambda _icon, _item: self._open_web_console(),
                 default=True,
+            ),
+            pystray.MenuItem(
+                "打开经典轻量日志窗",
+                lambda _icon, _item: self._root and self._root.after(0, self._open_monitor_window),
             ),
             pystray.MenuItem(
                 "📂 管理临时可写目录（热授权）",
@@ -792,7 +907,7 @@ class GuardTrayApplication:
         self._tray_icon.run_detached()
 
         if show_monitor_on_start:
-            self._root.after(200, self._open_monitor_window)
+            self._root.after(250, self._open_web_console)
 
         try:
             self._root.mainloop()

@@ -322,58 +322,98 @@ class OAuthServer:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>WinMCP Guard — OAuth 授权确认</title>
+<title>WinMCP Guard OAuth 2.1 授权确认</title>
 <style>
-  :root {{ color-scheme: dark; }}
+  :root {{
+    color-scheme: dark light;
+    --bg: #0e0f12;
+    --nebula-a: rgba(34, 70, 178, 0.34);
+    --nebula-b: rgba(18, 35, 92, 0.16);
+    --card: #1b1c20;
+    --code: #141519;
+    --border: rgba(255, 255, 255, 0.1);
+    --text: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: #8ab4f8;
+    --accent-fg: #0b1324;
+    --err-bg: rgba(248, 113, 113, 0.14);
+    --err-fg: #fca5a5;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #ffffff;
+      --nebula-a: rgba(173, 211, 255, 0.45);
+      --nebula-b: rgba(210, 232, 255, 0.22);
+      --card: #ffffff;
+      --code: #f5f7fa;
+      --border: rgba(15, 23, 42, 0.1);
+      --text: #1f1f1f;
+      --muted: #5f6368;
+      --accent: #1a73e8;
+      --accent-fg: #ffffff;
+      --err-bg: rgba(198, 40, 40, 0.08);
+      --err-fg: #c62828;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
   body {{
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    background: radial-gradient(circle at top, #132238 0%, #0b0f17 65%);
-    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #e2e8f0;
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    background: radial-gradient(ellipse 68% 58% at 50% 42%, var(--nebula-a), var(--nebula-b) 52%, transparent 78%), var(--bg);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    color: var(--text); font-size: 14px; line-height: 1.55;
   }}
   .card {{
-    width: min(440px, 92vw); background: rgba(17, 24, 39, 0.94);
-    border: 1px solid #26344a; border-radius: 14px; padding: 28px 26px;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    width: min(448px, 100%); background: var(--card); border: 1px solid var(--border);
+    border-radius: 26px; padding: 30px 28px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
   }}
-  .badge {{
-    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
-    background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.35);
-    margin-bottom: 12px; font-weight: 600;
-  }}
-  h1 {{ margin: 0 0 8px; font-size: 20px; color: #f8fafc; }}
-  p {{ margin: 0 0 16px; font-size: 13px; line-height: 1.6; color: #94a3b8; }}
+  .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-size: 15px; font-weight: 600; }}
+  h1 {{ margin: 0 0 8px; font-size: 20px; font-weight: 500; letter-spacing: -0.02em; }}
+  p {{ margin: 0 0 18px; font-size: 14px; color: var(--muted); }}
   .meta {{
-    background: #0b0f17; border: 1px solid #1e293b; border-radius: 10px; padding: 12px 14px;
-    font-size: 12px; color: #cbd5e1; margin-bottom: 16px; word-break: break-all;
+    background: var(--code); border: 1px solid var(--border); border-radius: 16px;
+    padding: 12px 14px; font-size: 13px; color: var(--muted); margin-bottom: 18px; word-break: break-all;
   }}
-  .meta b {{ color: #38bdf8; }}
+  .meta strong {{ color: var(--text); font-weight: 500; }}
   .err {{
-    background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(248, 113, 113, 0.45);
-    color: #fca5a5; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
+    background: var(--err-bg); color: var(--err-fg); border-radius: 14px;
+    padding: 10px 14px; font-size: 13px; margin-bottom: 16px;
   }}
-  label {{ display: block; font-size: 12px; color: #94a3b8; margin-bottom: 6px; font-weight: 600; }}
+  label {{ display: block; font-size: 13px; color: var(--muted); margin-bottom: 8px; }}
   input[type=password] {{
-    width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 9px;
-    border: 1px solid #334155; background: #090d14; color: #f8fafc; font-size: 14px;
-    outline: none; margin-bottom: 16px;
+    width: 100%; padding: 12px 16px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--code); color: var(--text); font-size: 14px; outline: none; margin-bottom: 16px;
+    transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }}
-  input[type=password]:focus {{ border-color: #34d399; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.2); }}
+  input[type=password]:focus {{ border-color: var(--accent); }}
   button {{
-    width: 100%; padding: 11px 16px; border: 0; border-radius: 9px; cursor: pointer;
-    background: linear-gradient(135deg, #10b981, #059669); color: #fff; font-size: 14px; font-weight: 700;
+    width: 100%; padding: 12px 18px; border: 0; border-radius: 999px; cursor: pointer;
+    background: var(--accent); color: var(--accent-fg); font-size: 14px; font-weight: 600;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }}
-  button:hover {{ filter: brightness(1.08); }}
-  .foot {{ margin-top: 14px; font-size: 11px; color: #64748b; text-align: center; }}
+  button:hover {{ opacity: 0.92; }}
+  .foot {{ margin-top: 16px; font-size: 13px; color: var(--muted); text-align: center; }}
 </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">🛡️ WinMCP Guard OAuth 2.1</div>
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="g" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#4285F4" />
+            <stop offset="55%" stop-color="#8AB4F8" />
+            <stop offset="100%" stop-color="#34D399" />
+          </linearGradient>
+        </defs>
+        <path d="M14 2.5C15.4 9.2 18.8 12.6 25.5 14C18.8 15.4 15.4 18.8 14 25.5C12.6 18.8 9.2 15.4 2.5 14C9.2 12.6 12.6 9.2 14 2.5Z" fill="url(#g)" />
+      </svg>
+      <span>WinMCP Guard</span>
+    </div>
     <h1>授权远程 AI 接入你的 Windows 电脑</h1>
-    <p>验证本地管理员 PIN 后，客户端将通过 WinMCP Guard 策略防火墙与桌面弹窗审批通道访问受控 MCP 工具。</p>
+    <p>验证本地管理员 PIN 后，客户端将通过策略防火墙与实时审批通道访问受控 MCP 工具。</p>
     <div class="meta">
-      <div><b>客户端：</b>{safe_client}</div>
-      <div style="margin-top:4px;"><b>回调地址：</b>{safe_redirect}</div>
+      <div><strong>客户端：</strong>{safe_client}</div>
+      <div style="margin-top:6px;"><strong>回调地址：</strong>{safe_redirect}</div>
     </div>
     {err_block}
     <form method="post" action="/oauth/authorize">
@@ -382,7 +422,7 @@ class OAuthServer:
       <input id="pin" name="pin" type="password" autocomplete="current-password" placeholder="输入 Admin PIN" required autofocus />
       <button type="submit">批准授权并连接</button>
     </form>
-    <div class="foot">高危操作、删除文件与越界写入仍会触发本地桌面弹窗确认</div>
+    <div class="foot">高危操作、删除文件与越界写入仍受本地护栏与实时审批保护</div>
   </div>
 </body>
 </html>"""

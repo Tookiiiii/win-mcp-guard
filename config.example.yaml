@@ -1,8 +1,8 @@
-# WinMCP Guard v0.3 — Public Sanitized Configuration Template (Standalone All-in-One)
+# WinMCP Guard v0.4 — Public Sanitized Configuration Template (Standalone All-in-One)
 # Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
 
 server:
-  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 26 built-in Windows tools.
+  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 29 built-in Windows tools.
   # "proxy": Optional reverse-proxy firewall mode sitting in front of another MCP server.
   mode: "standalone"
   listen_host: "127.0.0.1"
@@ -10,6 +10,8 @@ server:
   # Set to your custom HTTPS domain when using tunnel.mode="named" or Nginx/Caddy.
   # Leave null when using tunnel.mode="quick" (auto-detected trycloudflare.com URL).
   public_base_url: null
+  # Localhost-only Gemini-Desktop-styled control console (/ui, triple-locked against public tunnel access)
+  console_enabled: true
 
 oauth:
   enabled: true
@@ -56,6 +58,9 @@ policy:
 redactor:
   enabled: true
   max_response_chars: 120000
+  # Auto-spill tool outputs exceeding this char budget to state/spillover/ and return a compact head/tail preview
+  # so Gemini Web long tasks stay lean without blowing up the context window (set 0 to disable)
+  inline_spillover_chars: 16000
   # Additional local secret files whose exact values will never be allowed to leave your PC
   secret_files: []
 

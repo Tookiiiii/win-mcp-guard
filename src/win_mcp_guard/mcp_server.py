@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -13,9 +14,12 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import __version__
+from .console_api import mount_console_routes
+from .console_ui import render_console_html
 from .oauth import OAuthServer
 from .policy import PolicyDecision
 from .proxy import GuardRuntime, create_app as create_proxy_app
+from .task_store import build_mcp_server_instructions
 from .tools_builtin import BuiltinToolset, ToolOutput
 
 SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -57,7 +61,33 @@ def _format_tool_output(
             detail=", ".join(rep.matched_rules),
         )
 
-    text_body = json.dumps(scrubbed_data, ensure_ascii=False, indent=2)
+    # Inject live user steering notes from the local desktop console (if any)
+    pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name)
+    if pending_notes:
+        if isinstance(scrubbed_data, dict):
+            scrubbed_data = {
+                "_console_user_notes": {
+                    "notice": "Real-time steering notes sent by the user from WinMCP Guard desktop console. Prioritize immediately.",
+                    "notes": pending_notes,
+                },
+                **scrubbed_data,
+            }
+        runtime.event_bus.emit(
+            kind="task",
+            tool=tool_name,
+            outcome="info",
+            risk="low",
+            summary=f"已将 {len(pending_notes)} 条控制台实时纠偏指令送达 Gemini",
+            detail=pending_notes[-1]["message"][:160],
+        )
+
+    # Compact JSON saves ~25-35% context tokens on Gemini Web for large structures
+    compact_text = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
+    text_body = (
+        json.dumps(scrubbed_data, ensure_ascii=False, indent=2)
+        if len(compact_text) <= 2400
+        else compact_text
+    )
     text_body, rep2 = runtime.redactor.scrub_text(text_body)
     if rep2.redacted_count or rep2.truncated:
         runtime.event_bus.emit(
@@ -68,6 +98,25 @@ def _format_tool_output(
             summary=f"Post-JSON scrub: {rep2.redacted_count} secret(s), truncated={rep2.truncated}",
             detail=", ".join(rep2.matched_rules),
         )
+
+    # Spill oversized tool responses to disk so Gemini Web context never bloats mid-task
+    inline_limit = runtime.config.redactor.inline_spillover_chars
+    if inline_limit > 0 and len(text_body) > inline_limit and tool_name not in {"task_context", "task_begin", "task_report"}:
+        spilled_preview, spill_path = runtime.tasks.spill_oversized_text(
+            text_body,
+            tool_name=tool_name,
+            inline_max_chars=inline_limit,
+        )
+        if spill_path is not None:
+            text_body = spilled_preview
+            runtime.event_bus.emit(
+                kind="system",
+                tool=tool_name,
+                outcome="info",
+                risk="low",
+                summary=f"上下文瘦身：大输出已自动落盘并转为精炼预览 ({spill_path.name})",
+                detail=f"inline_limit={inline_limit}",
+            )
 
     content: list[dict[str, Any]] = [{"type": "text", "text": text_body}]
     for img_bytes, mime in output.images:
@@ -85,6 +134,9 @@ def create_standalone_app(
     *,
     oauth_server: OAuthServer | None = None,
     toolset: BuiltinToolset | None = None,
+    get_public_mcp_url: Callable[[], str] | None = None,
+    on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
+    on_pick_directory: Callable[[], str | None] | None = None,
 ) -> FastAPI:
     """Create the 100% standalone, zero-dependency WinMCP Guard MCP + OAuth 2.1 server."""
     oauth = oauth_server or OAuthServer(
@@ -128,15 +180,26 @@ def create_standalone_app(
 
     oauth.mount_routes(app)
 
+    if runtime.config.server.console_enabled:
+        mount_console_routes(
+            app,
+            runtime,
+            render_ui_html=render_console_html,
+            get_public_mcp_url=get_public_mcp_url,
+            on_kill_switch_toggle=on_kill_switch_toggle,
+            on_pick_directory=on_pick_directory,
+        )
+
     @app.get("/", response_class=HTMLResponse)
     async def landing():
-        status_text = "KILL SWITCH ACTIVE" if runtime.is_killed else f"PROTECTING ({runtime.mode})"
+        status_text = "已紧急熔断" if runtime.is_killed else f"守护运行中（{runtime.mode}）"
         return HTMLResponse(
-            f"""<!doctype html><html><head><meta charset="utf-8"><title>WinMCP Guard</title></head>
-            <body style="background:#0b0f17;color:#e2e8f0;font-family:Segoe UI,sans-serif;padding:40px;">
-            <h2>🛡️ WinMCP Guard v{__version__}</h2>
-            <p>Status: <b>{status_text}</b> | Standalone MCP StreamableHTTP Endpoint: <code>/mcp</code></p>
-            </body></html>"""
+            f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WinMCP Guard</title>
+            <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse 64% 52% at 50% 42%,rgba(34,70,178,.32),transparent 76%),#0e0f12;color:#e8eaed;font-family:"Segoe UI Variable Text","Segoe UI","PingFang SC",sans-serif;padding:24px}}
+            .box{{width:min(460px,100%);background:#1b1c20;border:1px solid rgba(255,255,255,.08);border-radius:24px;padding:28px}}
+            h1{{margin:0 0 8px;font-size:20px;font-weight:500}}p{{margin:0;color:#9aa0a6;font-size:14px;line-height:1.6}}code{{font-family:Consolas,monospace;color:#8ab4f8}}</style></head>
+            <body><div class="box"><h1>WinMCP Guard v{__version__}</h1>
+            <p>状态：{status_text}<br>MCP StreamableHTTP 端点：<code>/mcp</code></p></div></body></html>"""
         )
 
     @app.get("/healthz")
@@ -197,6 +260,7 @@ def create_standalone_app(
                             "name": "win-mcp-guard",
                             "version": __version__,
                         },
+                        "instructions": build_mcp_server_instructions(),
                     },
                 ),
                 new_sid,
@@ -308,6 +372,12 @@ def create_standalone_app(
                 )
 
             output = await tools.call(tool_name, arguments)
+            touched_path: str | None = None
+            if not output.is_error and tool_name in {"file_write", "file_edit", "file_delete"}:
+                raw_p = arguments.get("path")
+                if isinstance(raw_p, str) and raw_p.strip():
+                    touched_path = raw_p.strip()
+            runtime.tasks.record_tool_activity(tool_name=tool_name, touched_path=touched_path)
             return _format_tool_output(req_id, output, runtime=runtime, tool_name=tool_name), session_id
 
         return _rpc_error(req_id, -32601, f"Method not found: {method}"), session_id
@@ -472,8 +542,29 @@ def create_standalone_app(
     return app
 
 
-def create_guard_app(runtime: GuardRuntime) -> FastAPI:
+def create_guard_app(
+    runtime: GuardRuntime,
+    *,
+    get_public_mcp_url: Callable[[], str] | None = None,
+    on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
+    on_pick_directory: Callable[[], str | None] | None = None,
+) -> FastAPI:
     """Factory that builds either the Standalone All-in-One server or optional Proxy server."""
     if runtime.config.server.mode == "proxy":
-        return create_proxy_app(runtime)
-    return create_standalone_app(runtime)
+        app = create_proxy_app(runtime)
+        if runtime.config.server.console_enabled:
+            mount_console_routes(
+                app,
+                runtime,
+                render_ui_html=render_console_html,
+                get_public_mcp_url=get_public_mcp_url,
+                on_kill_switch_toggle=on_kill_switch_toggle,
+                on_pick_directory=on_pick_directory,
+            )
+        return app
+    return create_standalone_app(
+        runtime,
+        get_public_mcp_url=get_public_mcp_url,
+        on_kill_switch_toggle=on_kill_switch_toggle,
+        on_pick_directory=on_pick_directory,
+    )

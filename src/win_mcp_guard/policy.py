@@ -36,10 +36,13 @@ READONLY_NO_PATH_TOOLS = frozenset({
     "workspace_open",
     "open_live_workspace",
     "live_workspace_reconnect",
-    # Native read-only / notify tools
+    # Native read-only / notify / continuous-task tools
     "everything_search",
     "desktop_notify",
     "machine_profile",
+    "task_begin",
+    "task_report",
+    "task_context",
 })
 
 READONLY_PATH_TOOLS: dict[str, tuple[str, ...]] = {

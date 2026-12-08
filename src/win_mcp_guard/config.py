@@ -111,6 +111,7 @@ class ServerConfig(BaseModel):
     listen_host: str = "127.0.0.1"
     listen_port: int = 8765
     public_base_url: str | None = None
+    console_enabled: bool = True
     # Proxy-mode-only fields (kept for optional compatibility mode)
     upstream_url: str = "http://127.0.0.1:8766"
     request_timeout_s: float = 180.0
@@ -163,6 +164,7 @@ class PolicyConfig(BaseModel):
 class RedactorConfig(BaseModel):
     enabled: bool = True
     max_response_chars: int = 120_000
+    inline_spillover_chars: int = 16_000
     secret_files: list[str] = Field(default_factory=list)
 
 

@@ -55,6 +55,7 @@ def format_arguments_preview(arguments: dict[str, Any] | None, max_chars: int = 
 def show_tk_approval_dialog(
     req: ApprovalRequest,
     parent: Any | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ApprovalResult:
     """Render a dark-themed always-on-top Windows HITL approval dialog using tkinter.
 
@@ -253,6 +254,9 @@ def show_tk_approval_dialog(
     def tick() -> None:
         if closed[0]:
             return
+        if cancel_event is not None and cancel_event.is_set():
+            finish("deny", "Resolved externally")
+            return
         remaining[0] -= 1
         if remaining[0] <= 0:
             finish("timeout", f"Approval timed out after {req.timeout_s}s (fail-closed)")
@@ -260,7 +264,17 @@ def show_tk_approval_dialog(
         timer_var.set(f"自动拒绝倒计时: {remaining[0]}s")
         win.after(1000, tick)
 
+    def poll_cancel() -> None:
+        if closed[0]:
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            finish("deny", "Resolved externally")
+            return
+        win.after(200, poll_cancel)
+
     win.after(1000, tick)
+    if cancel_event is not None:
+        win.after(200, poll_cancel)
     try:
         win.lift()
         win.focus_force()
@@ -337,6 +351,8 @@ class ApprovalManager:
         self._lock = threading.RLock()
         self._pending_count = 0
         self._seq = 0
+        self._pending_entries: dict[str, dict[str, Any]] = {}
+        self._pending_cancel_events: dict[str, threading.Event] = {}
 
     def set_handler(self, handler: ApprovalHandler | None) -> None:
         with self._lock:
@@ -354,6 +370,62 @@ class ApprovalManager:
     def pending_count(self) -> int:
         with self._lock:
             return self._pending_count
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for entry in self._pending_entries.values():
+                req: ApprovalRequest = entry["request"]
+                deadline = float(entry["deadline"])
+                out.append({
+                    "request_id": req.request_id,
+                    "tool_name": req.tool_name,
+                    "risk": req.risk,
+                    "rule_id": req.rule_id,
+                    "reason": req.reason,
+                    "summary": req.summary,
+                    "arguments_preview": req.arguments_preview,
+                    "timeout_s": req.timeout_s,
+                    "remaining_s": max(0, int(round(deadline - now))),
+                    "allow_session_option": req.allow_session_option,
+                    "grant_dir_candidate": req.grant_dir_candidate,
+                })
+            return out
+
+    def get_cancel_event(self, request_id: str) -> threading.Event | None:
+        with self._lock:
+            return self._pending_cancel_events.get(request_id)
+
+    def resolve_pending(
+        self,
+        request_id: str,
+        outcome: ApprovalOutcome,
+        *,
+        comment: str = "",
+        decided_by: str = "web_console",
+    ) -> bool:
+        """Resolve an active pending approval from the local web console (closes any mirrored Tk popup)."""
+        with self._lock:
+            entry = self._pending_entries.get(request_id)
+            cancel_ev = self._pending_cancel_events.get(request_id)
+        if entry is None:
+            return False
+        if cancel_ev is not None:
+            cancel_ev.set()
+        loop: asyncio.AbstractEventLoop = entry["loop"]
+        fut: asyncio.Future[ApprovalResult] = entry["external_future"]
+        res = ApprovalResult(outcome=outcome, comment=comment, decided_by=decided_by)
+
+        def _finish() -> None:
+            if not fut.done():
+                fut.set_result(res)
+
+        try:
+            loop.call_soon_threadsafe(_finish)
+            return True
+        except RuntimeError:
+            return False
 
     def _bump_pending(self, delta: int) -> None:
         with self._lock:
@@ -402,13 +474,43 @@ class ApprovalManager:
             grant_dir_candidate=grant_dir_candidate,
         )
 
+        loop = asyncio.get_running_loop()
+        external_fut: asyncio.Future[ApprovalResult] = loop.create_future()
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._pending_entries[req_id] = {
+                "request": req,
+                "deadline": time.time() + self._timeout_s,
+                "loop": loop,
+                "external_future": external_fut,
+            }
+            self._pending_cancel_events[req_id] = cancel_ev
+
         self._bump_pending(1)
         try:
             if custom_handler is not None:
-                result = await custom_handler(req)
+                handler_task = asyncio.create_task(custom_handler(req))
             else:
-                result = await asyncio.to_thread(_run_subprocess_dialog, req)
+                handler_task = asyncio.create_task(asyncio.to_thread(_run_subprocess_dialog, req))
+
+            done, pending = await asyncio.wait(
+                {handler_task, external_fut},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if external_fut in done and not external_fut.cancelled():
+                cancel_ev.set()
+                result = external_fut.result()
+                for p in pending:
+                    p.cancel()
+            else:
+                result = handler_task.result()
+                if not external_fut.done():
+                    external_fut.cancel()
         finally:
+            cancel_ev.set()
+            with self._lock:
+                self._pending_entries.pop(req_id, None)
+                self._pending_cancel_events.pop(req_id, None)
             self._bump_pending(-1)
 
         if result.outcome == "allow_session" and decision.risk != "critical":

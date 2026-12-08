@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import Any
@@ -16,6 +17,7 @@ from .event_bus import EventBus
 from .native_tools import NativeToolsRegistry
 from .policy import PolicyDecision, PolicyEngine
 from .redactor import SecretRedactor
+from .task_store import TaskContinuityStore
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -50,7 +52,16 @@ class GuardRuntime:
             max_events=config.audit.ring_buffer_size,
         )
         self.approval = approval_manager or ApprovalManager(timeout_s=config.policy.approval_timeout_s)
-        self.native_tools = NativeToolsRegistry(config, self.policy)
+        self.tasks = TaskContinuityStore(config.resolve_local_path(config.oauth.state_dir))
+        self.native_tools = NativeToolsRegistry(
+            config,
+            self.policy,
+            task_store=self.tasks,
+            event_bus=self.event_bus,
+        )
+        # Ephemeral high-entropy token for localhost-only desktop console authentication
+        self.local_ui_token = secrets.token_urlsafe(32)
+        self.redactor.add_exact_secret(self.local_ui_token)
 
         self._lock = threading.RLock()
         self._kill_switch = False
@@ -75,6 +86,11 @@ class GuardRuntime:
         with self._lock:
             if cb not in self._status_callbacks:
                 self._status_callbacks.append(cb)
+
+    def remove_status_listener(self, cb: Any) -> None:
+        with self._lock:
+            if cb in self._status_callbacks:
+                self._status_callbacks.remove(cb)
 
     def _notify_status(self) -> None:
         with self._lock:
