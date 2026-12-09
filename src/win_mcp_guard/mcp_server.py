@@ -61,7 +61,7 @@ def _format_tool_output(
             detail=", ".join(rep.matched_rules),
         )
 
-    # Inject live user steering notes from the local desktop console (if any)
+    # Inject live whisper steering notes from the local desktop console (if any)
     pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name)
     if pending_notes:
         if isinstance(scrubbed_data, dict):
@@ -80,6 +80,22 @@ def _format_tool_output(
             summary=f"已将 {len(pending_notes)} 条控制台实时纠偏指令送达 Gemini",
             detail=pending_notes[-1]["message"][:160],
         )
+
+    # If a large write was allowed through while a reply-required console message is waiting, remind AI immediately
+    unreplied_chat = runtime.tasks.peek_unreplied_reply_notes()
+    if unreplied_chat and tool_name not in {"console_say", "task_report"} and isinstance(scrubbed_data, dict):
+        scrubbed_data = {
+            "_console_reply_needed_next": {
+                "notice": "Your large write succeeded. Please call `console_say` next to answer the user's live console message.",
+                "messages": unreplied_chat,
+            },
+            **scrubbed_data,
+        }
+
+    # Gently nudge a silent AI every 4 consecutive execution calls to report/speak to the console
+    nudge = runtime.tasks.should_nudge_reporting(tool_name)
+    if nudge and isinstance(scrubbed_data, dict):
+        scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
 
     # Compact JSON saves ~25-35% context tokens on Gemini Web for large structures
     compact_text = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
@@ -101,7 +117,7 @@ def _format_tool_output(
 
     # Spill oversized tool responses to disk so Gemini Web context never bloats mid-task
     inline_limit = runtime.config.redactor.inline_spillover_chars
-    if inline_limit > 0 and len(text_body) > inline_limit and tool_name not in {"task_context", "task_begin", "task_report"}:
+    if inline_limit > 0 and len(text_body) > inline_limit and tool_name not in {"task_context", "task_begin", "task_report", "console_say"}:
         spilled_preview, spill_path = runtime.tasks.spill_oversized_text(
             text_body,
             tool_name=tool_name,
@@ -260,7 +276,7 @@ def create_standalone_app(
                             "name": "win-mcp-guard",
                             "version": __version__,
                         },
-                        "instructions": build_mcp_server_instructions(),
+                        "instructions": runtime.tasks.build_effective_mcp_instructions(),
                     },
                 ),
                 new_sid,
@@ -286,6 +302,23 @@ def create_standalone_app(
             arguments = params.get("arguments")
             if not isinstance(arguments, dict):
                 arguments = {}
+
+            # Check live desktop console Pause / Reply-Required Gate BEFORE policy approval or execution
+            gate = runtime.tasks.check_execution_gate(tool_name, arguments=arguments)
+            if gate is not None:
+                runtime.event_bus.emit(
+                    kind="task",
+                    tool=tool_name,
+                    outcome="pending",
+                    risk="low",
+                    summary=(
+                        f"已暂停拦截执行工具 {tool_name}（等待恢复）"
+                        if gate["gate"] == "paused"
+                        else f"已暂缓 {tool_name}，要求 Gemini 先回复控制台消息"
+                    ),
+                    detail=str(gate.get("user_message") or "")[:180],
+                )
+                return _mcp_tool_text_error(req_id, gate["message"]), session_id
 
             decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments)
 

@@ -284,6 +284,41 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "openWorldHint": False,
         },
     },
+    "console_say": {
+        "name": "console_say",
+        "description": (
+            "Speak directly to the user as a live chat bubble inside their local WinMCP Guard desktop console "
+            "(visible in <50ms even while the web UI is still running a tool loop). "
+            "Use this to answer live console questions, reply immediately when paused/interrupted by the user, "
+            "share conversational thoughts, or tell a requested joke. Calling this also unlocks a reply-required gate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": "Natural conversational reply shown directly to the user in the desktop console.",
+                },
+                "notify": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optionally also pop a Windows Toast notification.",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional target task_id (defaults to current active task or auto-creates a live chat).",
+                },
+            },
+            "required": ["message"],
+        },
+        "annotations": {
+            "title": "Reply Directly in Local Desktop Console",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
 }
 
 
@@ -384,6 +419,7 @@ class NativeToolsRegistry:
             schemas.append(NATIVE_TOOL_SCHEMAS["task_begin"])
             schemas.append(NATIVE_TOOL_SCHEMAS["task_report"])
             schemas.append(NATIVE_TOOL_SCHEMAS["task_context"])
+            schemas.append(NATIVE_TOOL_SCHEMAS["console_say"])
         return schemas
 
     def handles(self, tool_name: str) -> bool:
@@ -395,7 +431,7 @@ class NativeToolsRegistry:
             return self._config.native_tools.desktop_notify.enabled
         if tool_name == "machine_profile":
             return self._config.native_tools.machine_profile.enabled
-        if tool_name in {"task_begin", "task_report", "task_context"}:
+        if tool_name in {"task_begin", "task_report", "task_context", "console_say"}:
             return self._tasks is not None
         return False
 
@@ -622,5 +658,32 @@ class NativeToolsRegistry:
                     )
                 return res
             return self._tasks.get_resume_brief(task_id=tid)
+
+        if tool_name == "console_say" and self._tasks is not None:
+            message = str(args.get("message") or "").strip()
+            if not message:
+                return {"ok": False, "error": "message is required"}
+            tid = str(args.get("task_id") or "") or None
+            res = self._tasks.record_ai_reply(message, task_id=tid)
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    kind="task",
+                    tool="console_say",
+                    outcome="info",
+                    risk="low",
+                    summary="Gemini 在控制台回复了消息",
+                    detail=message[:200],
+                )
+            if bool(args.get("notify", False)) and self._config.native_tools.desktop_notify.enabled:
+                now = time.monotonic()
+                if now - self._last_notify_ts >= 2.0:
+                    self._last_notify_ts = now
+                    send_windows_toast(
+                        "Gemini 控制台回复",
+                        message[:280],
+                        app_id=self._config.native_tools.desktop_notify.app_id,
+                        level="info",
+                    )
+            return res
 
         return {"ok": False, "error": f"Unknown native tool: {tool_name}"}

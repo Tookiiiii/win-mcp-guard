@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import threading
 import time
@@ -11,13 +12,33 @@ from typing import Any, Literal
 
 StepStatus = Literal["pending", "in_progress", "done", "blocked", "skipped"]
 TaskStatus = Literal["active", "paused", "completed", "archived"]
-EntryKind = Literal["plan", "progress", "checkpoint", "blocker", "complete", "user_note", "system"]
+EntryKind = Literal["plan", "progress", "checkpoint", "blocker", "complete", "user_note", "ai_reply", "system"]
+SteeringMode = Literal["whisper", "reply", "pause"]
 
 _VALID_STEP_STATUSES = frozenset({"pending", "in_progress", "done", "blocked", "skipped"})
-_VALID_ENTRY_KINDS = frozenset({"plan", "progress", "checkpoint", "blocker", "complete", "user_note", "system"})
+_VALID_ENTRY_KINDS = frozenset({"plan", "progress", "checkpoint", "blocker", "complete", "user_note", "ai_reply", "system"})
+_VALID_STEERING_MODES = frozenset({"whisper", "reply", "pause"})
+_GATE_EXEMPT_TOOLS = frozenset({
+    "console_say",
+    "task_begin",
+    "task_report",
+    "task_context",
+    "desktop_notify",
+    "machine_profile",
+})
+_STOP_INTENT_RE = re.compile(
+    r"(?:停下|停一下|停止|暂停|别做了|别干了|先别做|先停|打住|中断|终止任务|先暂停|不要继续|"
+    r"\b(?:stop|pause|halt|abort|cancel\s+task|wait\s+stop)\b)",
+    re.IGNORECASE,
+)
+_NUDGE_INTERVAL = 4
 _MAX_TASKS = 40
 _MAX_ENTRIES_PER_TASK = 120
 _MAX_SPILLOVER_FILES = 40
+
+
+def detect_stop_intent(text: str) -> bool:
+    return bool(_STOP_INTENT_RE.search(text or ""))
 
 
 @dataclass
@@ -89,7 +110,9 @@ class SteeringNote:
     timestamp: float
     text: str
     task_id: str | None = None
+    mode: SteeringMode = "whisper"
     delivered: bool = False
+    replied: bool = False
     delivered_at: float | None = None
     delivered_via_tool: str = ""
 
@@ -98,12 +121,17 @@ class SteeringNote:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SteeringNote:
+        mode = str(data.get("mode") or "whisper").strip().lower()
+        if mode not in _VALID_STEERING_MODES:
+            mode = "whisper"
         return cls(
             note_id=str(data.get("note_id") or secrets.token_hex(4)),
             timestamp=float(data.get("timestamp") or time.time()),
             text=str(data.get("text") or ""),
             task_id=data.get("task_id") if isinstance(data.get("task_id"), str) else None,
+            mode=mode,  # type: ignore[arg-type]
             delivered=bool(data.get("delivered", False)),
+            replied=bool(data.get("replied", False)),
             delivered_at=float(data["delivered_at"]) if data.get("delivered_at") is not None else None,
             delivered_via_tool=str(data.get("delivered_via_tool") or ""),
         )
@@ -219,32 +247,30 @@ def _merge_unique(target: list[str], additions: list[str] | str | None, max_item
 
 
 def build_mcp_server_instructions() -> str:
-    """Protocol-level instructions injected in MCP `initialize` for continuous multi-step work."""
+    """Protocol-level instructions injected in MCP `initialize` for fast, continuous multi-step work."""
     return (
-        "WinMCP Guard Continuous Task & Live Reporting Protocol:\n"
-        "1. For any multi-step task (3+ tool calls), call `task_begin` first to register a concise goal and ordered steps.\n"
-        "2. Work in logical waves and call `task_report` after each wave (or whenever hitting a blocker/pivot) with a brief "
-        "human-readable Chinese progress update, updated step statuses, verified facts, ruled-out paths, and next action. "
-        "This streams live progress to the user's local desktop console even while the web UI is still thinking.\n"
-        "3. Before context grows long, before pausing, or when finishing a milestone, call `task_context(action='checkpoint')` "
-        "or `task_context(action='complete')`. When starting a fresh chat to continue prior work, call `task_context(action='resume')` "
-        "first to restore compact working memory.\n"
-        "4. If any tool result includes `_console_user_notes`, treat them as real-time steering instructions sent by the user "
-        "from the desktop console and adapt immediately.\n"
-        "5. If a large tool output is spilled to `state/spillover/...`, read only the needed line ranges with `file_read` "
-        "or search it with `file_grep` instead of re-dumping full logs."
+        "WinMCP Guard Fast Continuous Work, Live Console Chat & Interrupt Protocol:\n"
+        "1. Speed & minimal round-trips: Batch multi-file reads via `file_read(paths=[...])`, and combine multi-step "
+        "inspection/transforms into a single `run_python` script. NEVER rewrite >200-line documents verbatim via `file_write` "
+        "— process existing files locally with `run_python` instead.\n"
+        "2. Multi-step tasks (3+ calls): Call `task_begin` once to register goal & steps, and call `task_report` after each "
+        "wave with a brief Chinese update, step statuses, facts, and ruled-out paths.\n"
+        "3. Live console chat: Call `console_say(message=...)` to speak directly to the user in the local desktop console. "
+        "When a tool returns [LIVE USER MESSAGE], [USER PAUSED TASK], or `_console_user_notes`, respond immediately via `console_say`; "
+        "if paused, STOP calling execution tools so you also respond in web chat.\n"
+        "4. Continuity: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
+        "If large output spills to `state/spillover/...`, inspect only needed line ranges with `file_read`/`file_grep`."
     )
 
 
 def build_gemini_user_prompt_snippet() -> str:
-    """Copy-pasteable prompt for Gemini Web Saved Info / Gem / opening message."""
+    """Default editable global collaboration prompt for Gemini Web."""
     return (
-        "你通过 WinMCP Guard 连接我的本地 Windows 电脑执行任务。请严格遵守以下连续工作与汇报协作习惯：\n"
-        "1. 多步骤或长任务开始前，先调用 `task_begin` 建立清晰的目标与步骤清单；如果是接续之前未完成的工作，先调用 `task_context(action=\"resume\")` 读取现场交接包。\n"
-        "2. 禁止闷头连续跑十几步不汇报：每完成一轮信息收集、代码修改或测试验证，或一旦遇到报错/卡点/换向，立刻调用 `task_report` 更新当前焦点（focus）、步骤进度（steps）和 1~3 句中文进度汇报（含已验证事实、刚排除的弯路、下一步动作），实时同步到我的本地控制台。\n"
-        "3. 长输出如果被自动落盘到 `state/spillover/...`，请用 `file_grep` 或带 `start_line`/`end_line` 的 `file_read` 按需精准查看，保持上下文轻盈。\n"
-        "4. 如果任何工具返回里附带 `_console_user_notes`，那是我在本地控制台发给你的实时插话纠偏指令，请立刻优先响应并调整后续动作。\n"
-        "5. 阶段收尾或上下文接近上限时，调用 `task_context(action=\"checkpoint\")` 保存交接快照；全部完成后调用 `task_context(action=\"complete\")`。"
+        "你通过 WinMCP Guard 连接我的本地 Windows 电脑执行任务。请严格遵守以下高效连续工作与实时对话习惯：\n"
+        "1. 高速省轮次：读多个文件优先用 `file_read(paths=[...])` 一次读完；批量排查、文本清洗、排版或转 PDF 优先写一小段 `run_python` 在本地毫秒级完成，严禁靠嘴逐字重写超过 200 行的大文件塞进 `file_write`。\n"
+        "2. 任务看板与边做边汇报：多步骤任务先调用 `task_begin` 建目标和步骤，接续旧活先调 `task_context(action=\"resume\")`；每推进一轮或遇卡点立刻用 `task_report` 发 1~3 句中文进度；想直接对我说话或答疑时随时调 `console_say` 弹气泡。\n"
+        "3. 实时对讲与叫停：如果工具返回 `[WinMCP Guard LIVE USER MESSAGE]` 或 `[WinMCP Guard USER PAUSED TASK]`，请立刻先调 `console_say` 正面回复我；如果是叫停/切换话题，回复完立即停手并直接在网页主框与我沟通。\n"
+        "4. 保持轻上下文：长输出若落盘到 `state/spillover/...`，用 `file_grep` 或带 `start_line`/`end_line` 的 `file_read` 按需翻看；阶段收尾调 `task_context(action=\"checkpoint\")` 或 `complete`。"
     )
 
 
@@ -259,11 +285,16 @@ class TaskContinuityStore:
         self._spillover_dir.mkdir(parents=True, exist_ok=True)
         self._state_file = self._tasks_dir / "tasks_state.json"
         self._handoff_file = self._tasks_dir / "active_handoff.md"
+        self._custom_prompt_file = self._tasks_dir / "custom_instructions.txt"
 
         self._lock = threading.RLock()
         self._tasks: dict[str, TaskRecord] = {}
         self._active_task_id: str | None = None
         self._steering_notes: list[SteeringNote] = []
+        self._ai_paused: bool = False
+        self._pause_reason: str = ""
+        self._paused_at: float | None = None
+        self._unreported_tool_streak: int = 0
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
 
         self._load()
@@ -312,6 +343,9 @@ class TaskContinuityStore:
                 for n in (raw.get("steering_notes") or [])
                 if isinstance(n, dict)
             ][-100:]
+            self._ai_paused = bool(raw.get("ai_paused", False))
+            self._pause_reason = str(raw.get("pause_reason") or "")
+            self._paused_at = float(raw["paused_at"]) if raw.get("paused_at") is not None else None
 
     def _save_locked(self) -> None:
         # Keep bounded task history (most recently updated first)
@@ -327,6 +361,9 @@ class TaskContinuityStore:
         ordered_tasks = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
         payload = {
             "active_task_id": self._active_task_id,
+            "ai_paused": self._ai_paused,
+            "pause_reason": self._pause_reason,
+            "paused_at": self._paused_at,
             "tasks": [t.to_dict() for t in ordered_tasks],
             "steering_notes": [n.to_dict() for n in self._steering_notes[-100:]],
         }
@@ -574,6 +611,7 @@ class TaskContinuityStore:
                     rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
 
             rec.updated_at = now
+            self._unreported_tool_streak = 0
             self._save_locked()
             snapshot = rec.to_dict()
 
@@ -674,6 +712,57 @@ class TaskContinuityStore:
         self._emit_change("task_deleted", {"task_id": task_id, "active_task_id": self._active_task_id})
         return True
 
+    def clear_completed_tasks(self) -> int:
+        with self._lock:
+            to_remove = [tid for tid, rec in self._tasks.items() if rec.status in {"completed", "archived"}]
+            if not to_remove:
+                return 0
+            for tid in to_remove:
+                self._tasks.pop(tid, None)
+            if self._active_task_id in to_remove:
+                remaining = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
+                self._active_task_id = remaining[0].task_id if remaining else None
+            self._save_locked()
+        self._emit_change("task_deleted", {"cleared_count": len(to_remove), "active_task_id": self._active_task_id})
+        return len(to_remove)
+
+    # ---------- Editable Global Instructions ----------
+
+    def get_custom_instructions(self) -> tuple[str, bool]:
+        """Return (prompt_text, is_customized)."""
+        with self._lock:
+            if self._custom_prompt_file.exists():
+                try:
+                    raw = self._custom_prompt_file.read_text(encoding="utf-8").strip()
+                    if raw:
+                        return raw, True
+                except OSError:
+                    pass
+        return build_gemini_user_prompt_snippet(), False
+
+    def set_custom_instructions(self, text: str | None) -> tuple[str, bool]:
+        clean = (text or "").strip()
+        with self._lock:
+            if not clean:
+                if self._custom_prompt_file.exists():
+                    try:
+                        self._custom_prompt_file.unlink()
+                    except OSError:
+                        pass
+                result = (build_gemini_user_prompt_snippet(), False)
+            else:
+                self._custom_prompt_file.write_text(clean + "\n", encoding="utf-8")
+                result = (clean, True)
+        self._emit_change("instructions_updated", {"is_customized": result[1]})
+        return result
+
+    def build_effective_mcp_instructions(self) -> str:
+        base = build_mcp_server_instructions()
+        prompt_text, is_custom = self.get_custom_instructions()
+        if not is_custom:
+            return base
+        return base + "\n\nUser Custom Global Instructions:\n" + prompt_text
+
     def get_resume_brief(self, task_id: str | None = None) -> dict[str, Any]:
         with self._lock:
             target_id = task_id or self._active_task_id
@@ -756,12 +845,97 @@ class TaskContinuityStore:
                 "updated_at": rec.updated_at,
             }
 
-    # ---------- Console Steering Queue (User -> Live AI Ear-piece) ----------
+    # ---------- Console Steering Queue, Live AI Reply & Execution Pause/Reply Gates ----------
 
-    def add_user_note(self, text: str, *, task_id: str | None = None) -> dict[str, Any]:
+    def get_control_state(self) -> dict[str, Any]:
+        with self._lock:
+            unreplied = [n for n in self._steering_notes if n.mode in {"reply", "pause"} and not n.replied]
+            return {
+                "ai_paused": self._ai_paused,
+                "pause_reason": self._pause_reason,
+                "paused_at": self._paused_at,
+                "unreplied_count": len(unreplied),
+                "unreported_streak": self._unreported_tool_streak,
+            }
+
+    def pause_ai(self, reason: str = "") -> dict[str, Any]:
+        clean = reason.strip() or "用户在本地控制台暂停了任务执行"
+        now = time.time()
+        with self._lock:
+            self._ai_paused = True
+            self._pause_reason = clean
+            self._paused_at = now
+            task_snap: dict[str, Any] | None = None
+            if self._active_task_id and self._active_task_id in self._tasks:
+                rec = self._tasks[self._active_task_id]
+                rec.entries.append(
+                    TaskProgressEntry(
+                        entry_id=secrets.token_hex(4),
+                        timestamp=now,
+                        kind="system",
+                        phase="急刹车已开启",
+                        message=f"已锁定 AI 执行类工具：{clean}",
+                    )
+                )
+                rec.updated_at = now
+                task_snap = rec.to_dict()
+            self._save_locked()
+            ctrl = self.get_control_state()
+        self._emit_change("control_updated", {"control": ctrl, "task": task_snap})
+        return ctrl
+
+    def resume_ai(self, note: str = "") -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            was_paused = self._ai_paused
+            self._ai_paused = False
+            self._pause_reason = ""
+            self._paused_at = None
+            # Also unlock any lingering reply-gates when user explicitly hits resume
+            for n in self._steering_notes:
+                if n.mode in {"reply", "pause"} and not n.replied:
+                    n.replied = True
+                    n.delivered = True
+                    n.delivered_at = now
+                    n.delivered_via_tool = n.delivered_via_tool or "user_resume"
+            task_snap: dict[str, Any] | None = None
+            if self._active_task_id and self._active_task_id in self._tasks and (was_paused or note.strip()):
+                rec = self._tasks[self._active_task_id]
+                rec.entries.append(
+                    TaskProgressEntry(
+                        entry_id=secrets.token_hex(4),
+                        timestamp=now,
+                        kind="system",
+                        phase="已恢复执行",
+                        message=note.strip() or "已解除工具执行锁定，Gemini 可继续推进任务。",
+                    )
+                )
+                rec.updated_at = now
+                task_snap = rec.to_dict()
+            self._save_locked()
+            ctrl = self.get_control_state()
+        self._emit_change("control_updated", {"control": ctrl, "task": task_snap})
+        return ctrl
+
+    def add_user_note(
+        self,
+        text: str,
+        *,
+        task_id: str | None = None,
+        mode: str = "whisper",
+    ) -> dict[str, Any]:
         clean = text.strip()
         if not clean:
             raise ValueError("Steering note text cannot be empty.")
+
+        norm_mode = mode.strip().lower()
+        if norm_mode == "auto":
+            resolved_mode: SteeringMode = "pause" if detect_stop_intent(clean) else "reply"
+        elif norm_mode in _VALID_STEERING_MODES:
+            resolved_mode = norm_mode  # type: ignore[assignment]
+        else:
+            resolved_mode = "whisper"
+
         now = time.time()
         with self._lock:
             tid = task_id or self._active_task_id
@@ -770,21 +944,33 @@ class TaskContinuityStore:
                 timestamp=now,
                 text=clean,
                 task_id=tid,
+                mode=resolved_mode,
                 delivered=False,
+                replied=(resolved_mode == "whisper"),
             )
             self._steering_notes.append(note)
             if len(self._steering_notes) > 100:
                 self._steering_notes = self._steering_notes[-100:]
 
+            if resolved_mode == "pause":
+                self._ai_paused = True
+                self._pause_reason = clean
+                self._paused_at = now
+
             task_snap: dict[str, Any] | None = None
             if tid and tid in self._tasks:
                 rec = self._tasks[tid]
+                phase_label = {
+                    "pause": "紧急叫停并喊话",
+                    "reply": "控制台对话",
+                    "whisper": "后台耳返",
+                }[resolved_mode]
                 rec.entries.append(
                     TaskProgressEntry(
                         entry_id=note.note_id,
                         timestamp=now,
                         kind="user_note",
-                        phase="控制台插话",
+                        phase=phase_label,
                         message=clean,
                         delivered=False,
                     )
@@ -793,30 +979,204 @@ class TaskContinuityStore:
                 task_snap = rec.to_dict()
             self._save_locked()
             note_dict = note.to_dict()
+            ctrl = self.get_control_state()
 
-        self._emit_change("steering_added", {"note": note_dict, "task": task_snap})
+        self._emit_change("steering_added", {"note": note_dict, "task": task_snap, "control": ctrl})
         return note_dict
+
+    def record_ai_reply(
+        self,
+        message: str,
+        *,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a direct conversational reply from the AI into the desktop console and release reply-gates."""
+        clean = message.strip()
+        if not clean:
+            raise ValueError("message is required")
+        now = time.time()
+        with self._lock:
+            target_id = task_id or self._active_task_id
+            rec = self._tasks.get(target_id) if target_id else None
+            if rec is None:
+                tid = f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
+                rec = TaskRecord(
+                    task_id=tid,
+                    title="控制台实时对话",
+                    goal="与 Gemini 在本地桌面控制台实时沟通",
+                    status="active",
+                    focus="实时对话中",
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._tasks[tid] = rec
+                self._active_task_id = tid
+
+            rec.entries.append(
+                TaskProgressEntry(
+                    entry_id=secrets.token_hex(4),
+                    timestamp=now,
+                    kind="ai_reply",
+                    phase="Gemini 回复",
+                    message=clean,
+                    delivered=True,
+                )
+            )
+            if len(rec.entries) > _MAX_ENTRIES_PER_TASK:
+                rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
+
+            # Mark all awaiting user messages as delivered & replied (unlocks reply-gate; pause lock remains until user resumes!)
+            answered_ids: set[str] = set()
+            for n in self._steering_notes:
+                if not n.replied or not n.delivered:
+                    n.delivered = True
+                    n.replied = True
+                    n.delivered_at = now
+                    n.delivered_via_tool = "console_say"
+                    answered_ids.add(n.note_id)
+            if answered_ids:
+                for entry in rec.entries:
+                    if entry.entry_id in answered_ids:
+                        entry.delivered = True
+                        entry.delivered_via_tool = "console_say"
+
+            self._unreported_tool_streak = 0
+            rec.updated_at = now
+            self._save_locked()
+            snapshot = rec.to_dict()
+            ctrl = self.get_control_state()
+
+        self._emit_change("ai_replied", {"task": snapshot, "control": ctrl, "active_task_id": self._active_task_id})
+        return {
+            "ok": True,
+            "task_id": snapshot["task_id"],
+            "ai_paused": ctrl["ai_paused"],
+            "answered_user_messages": len(answered_ids),
+            "next_guidance": (
+                "Your reply is now visible to the user in the local desktop console. "
+                + (
+                    "Execution tools remain PAUSED by the user. Do NOT call file/shell/browser tools — "
+                    "stop calling tools now and reply directly in the main web chat while waiting for the user to resume."
+                    if ctrl["ai_paused"]
+                    else "Tool permissions are unlocked. You may continue or adapt your plan based on the user's message."
+                )
+            ),
+        }
+
+    def _is_large_write_call(self, tool_name: str, arguments: dict[str, Any] | None) -> bool:
+        if not arguments:
+            return False
+        if tool_name == "file_write":
+            return len(str(arguments.get("content") or "")) >= 2000
+        if tool_name == "file_patch":
+            return len(str(arguments.get("patch") or "")) >= 2000
+        return False
+
+    def peek_unreplied_reply_notes(self) -> list[str]:
+        with self._lock:
+            return [n.text for n in self._steering_notes if n.mode == "reply" and not n.replied]
+
+    def check_execution_gate(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Gate non-communication tools when the user paused execution or sent a reply-required console message."""
+        if tool_name in _GATE_EXEMPT_TOOLS:
+            return None
+
+        now = time.time()
+        with self._lock:
+            if self._ai_paused:
+                unreplied_msgs = [n.text for n in self._steering_notes if n.mode in {"pause", "reply"} and not n.replied]
+                latest = unreplied_msgs[-1] if unreplied_msgs else self._pause_reason
+                msg = (
+                    f"[WinMCP Guard USER PAUSED TASK] Execution tool '{tool_name}' was NOT executed because the user "
+                    f"paused the current task from the local desktop console.\n"
+                    f"User's message: \"{latest}\"\n"
+                    "MANDATORY ACTION:\n"
+                    "1. STOP executing original task steps — all file/shell/python/gui/browser execution tools are LOCKED until the user clicks Resume.\n"
+                    "2. Call `console_say(message=\"...\")` right now to answer the user directly in the desktop console (e.g. acknowledge stopping, answer their question, or tell the requested joke).\n"
+                    "3. After calling `console_say` (or immediately), STOP calling tools so your text reply also appears in the main web chat, and wait for further instructions."
+                )
+                return {"blocked": True, "gate": "paused", "user_message": latest, "message": msg}
+
+            unreplied = [n for n in self._steering_notes if n.mode == "reply" and not n.replied]
+            if unreplied:
+                # Speed optimization: for non-pause chat questions, let large file writes (>=2000 chars)
+                # finish cleanly instead of discarding minutes of LLM output; reply-gate fires on the next call!
+                if self._is_large_write_call(tool_name, arguments):
+                    return None
+
+                # Mark as delivered (seen by AI), but keep replied=False until AI calls console_say
+                delivered_ids = {n.note_id for n in unreplied}
+                for n in unreplied:
+                    n.delivered = True
+                    n.delivered_at = now
+                    n.delivered_via_tool = f"gate:{tool_name}"
+                joined = "\n".join(f"- \"{n.text}\"" for n in unreplied)
+                msg = (
+                    f"[WinMCP Guard LIVE USER MESSAGE — NOT A SYSTEM ERROR] Your tool call '{tool_name}' was PAUSED "
+                    "(not executed yet) because the user just spoke to you in the local desktop console:\n"
+                    f"{joined}\n\n"
+                    "REQUIRED ACTION:\n"
+                    "1. First call `console_say(message=\"...\")` to directly reply to the user in the desktop console.\n"
+                    "2. If the user asked you to stop, pause, or switch topics, STOP calling execution tools after replying so you can speak directly in the main web chat.\n"
+                    "3. Otherwise, as soon as you call `console_say`, tool execution unlocks automatically and you may retry or adjust your next step."
+                )
+                if self._active_task_id and self._active_task_id in self._tasks:
+                    rec = self._tasks[self._active_task_id]
+                    for entry in rec.entries:
+                        if entry.entry_id in delivered_ids:
+                            entry.delivered = True
+                            entry.delivered_via_tool = f"等待回复"
+                self._save_locked()
+                return {"blocked": True, "gate": "reply_required", "user_message": unreplied[-1].text, "message": msg}
+
+        return None
+
+    def should_nudge_reporting(self, tool_name: str) -> str | None:
+        """Gently remind a silent web AI to speak/report to the console after N consecutive execution calls."""
+        with self._lock:
+            if tool_name in _GATE_EXEMPT_TOOLS:
+                if tool_name in {"task_begin", "task_report", "console_say"}:
+                    self._unreported_tool_streak = 0
+                return None
+            self._unreported_tool_streak += 1
+            streak = self._unreported_tool_streak
+            if streak > 0 and streak % _NUDGE_INTERVAL == 0:
+                return (
+                    f"You have executed {streak} tool calls since your last desktop console update. "
+                    "Briefly update the user via `task_report` (step progress) or `console_say` (direct chat message) "
+                    "so they are not left waiting in silence."
+                )
+            return None
 
     def pending_user_notes(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [n.to_dict() for n in self._steering_notes if not n.delivered]
+            return [
+                n.to_dict()
+                for n in self._steering_notes
+                if (n.mode == "whisper" and not n.delivered) or (n.mode in {"reply", "pause"} and not n.replied)
+            ]
 
     def recent_user_notes(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             return [n.to_dict() for n in self._steering_notes[-limit:]]
 
     def pop_pending_user_notes(self, *, via_tool: str = "") -> list[dict[str, Any]]:
-        """Atomically consume undelivered user steering notes and mark them delivered to the AI."""
+        """Atomically consume undelivered whisper steering notes (reply/pause notes are handled via execution gate)."""
         now = time.time()
         delivered_batch: list[dict[str, Any]] = []
         touched_task_snap: dict[str, Any] | None = None
         with self._lock:
-            pending = [n for n in self._steering_notes if not n.delivered]
+            pending = [n for n in self._steering_notes if n.mode == "whisper" and not n.delivered]
             if not pending:
                 return []
             pending_ids = {n.note_id for n in pending}
             for note in pending:
                 note.delivered = True
+                note.replied = True
                 note.delivered_at = now
                 note.delivered_via_tool = via_tool
                 delivered_batch.append({

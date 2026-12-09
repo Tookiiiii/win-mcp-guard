@@ -36,13 +36,14 @@ READONLY_NO_PATH_TOOLS = frozenset({
     "workspace_open",
     "open_live_workspace",
     "live_workspace_reconnect",
-    # Native read-only / notify / continuous-task tools
+    # Native read-only / notify / continuous-task / live-console-chat tools
     "everything_search",
     "desktop_notify",
     "machine_profile",
     "task_begin",
     "task_report",
     "task_context",
+    "console_say",
 })
 
 READONLY_PATH_TOOLS: dict[str, tuple[str, ...]] = {
@@ -50,7 +51,7 @@ READONLY_PATH_TOOLS: dict[str, tuple[str, ...]] = {
     "file_tree": ("cwd",),
     "file_glob": ("cwd",),
     "file_grep": ("cwd",),
-    "file_read": ("path",),
+    "file_read": ("path", "paths"),
     "image_view": ("path",),
     "secret_scan": ("cwd",),
     "git_checkpoint": ("cwd",),
@@ -411,7 +412,8 @@ class PolicyEngine:
         if tool_name in READONLY_PATH_TOOLS:
             paths: list[str] = []
             for key in READONLY_PATH_TOOLS[tool_name]:
-                paths.extend(self._extract_path_list(args.get(key, ".")))
+                if key in args and args.get(key) is not None:
+                    paths.extend(self._extract_path_list(args.get(key)))
             if not paths:
                 paths = ["."]
             for raw in paths:

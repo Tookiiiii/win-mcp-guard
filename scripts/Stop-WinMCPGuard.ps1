@@ -36,7 +36,7 @@ foreach ($port in @(8765, 8766)) {
 }
 
 Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" | ForEach-Object {
-    if ($_.CommandLine -like "*local-shell-mcp*" -or $_.CommandLine -like "*cloudflared-config.yml*" -or $_.CommandLine -like "*trycloudflare*") {
+    if ($_.CommandLine -like "*local-shell-mcp*" -or $_.CommandLine -like "*win-mcp-guard*" -or $_.CommandLine -like "*cloudflared-config*" -or $_.CommandLine -like "*trycloudflare*") {
         & taskkill /F /T /PID $_.ProcessId | Out-Null
         $stopped += "cloudflared($($_.ProcessId))"
     }

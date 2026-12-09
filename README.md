@@ -9,7 +9,7 @@
 
 且全程无反代,意味着封号的风险几乎没有
 
-其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**29 个原生 Windows Agent 工具（含长任务连续工作与实时汇报引擎）**、**全盘策略防火墙与会话级目录热授权**、**仿 Gemini 桌面端暗/亮双主题本地控制台 + 双向联动 HITL 审批**、**出站密钥脱敏盾与 16KB 上下文自动落盘瘦身**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
+其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**30 个原生 Windows Agent 工具（含长任务连续工作、控制台实时对讲与硬刹车引擎）**、**全盘策略防火墙与会话级目录热授权**、**仿 Gemini 桌面端暗/亮双主题本地控制台 + 双向联动 HITL 审批**、**出站密钥脱敏盾与 16KB 上下文自动落盘瘦身**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
 
 无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
 
@@ -17,8 +17,14 @@
 
 ---
 
-## v0.4.0 重磅更新
+## v0.4.1 / v0.4.0 重磅更新
 
+- **真·实时双向对讲 & 硬刹车急停（v0.4.1 新增）**：
+  - 彻底解决网页端后台循环“闷头跑不听话、发消息也不停、全程不说话”的痛点：
+  - 新增第 30 项免审内置工具 **`console_say`**：让 AI 无需结束后台工具链即可直接在本地桌面控制台以 Gemini 气泡形式和你实时聊天、答疑或汇报；
+  - **必回对话闸门（Reply-Gate）**：在控制台默认发话后，暂缓 AI 下一次执行类工具，强制它先用 `console_say` 正面回复，回复完自动解锁继续；
+  - **硬刹车急停（Pause-Gate）**：点击顶栏/底部「暂停 AI」或直接输入包含“停下/暂停/别做了/stop”的消息，**立即锁定全部执行类工具**并要求 AI 停手回复（逼迫网页端结束循环在对话框与控制台双端开口），直到你点击「恢复执行」才解锁；
+  - **4 步防沉默提醒（Nudge）**：AI 连续静默执行 4 次业务工具未汇报时自动温和催促，彻底治好哑巴毛病。
 - **长任务连续工作 & 边做边汇报引擎**（补齐网页端与本地 Agent IDE 的核心体验差）：
   - 新增 `task_begin`、`task_report`、`task_context` 三个免审内置工具，持久化记录任务总目标、步骤清单、阶段性中文进度汇报、已验证事实、已排除弯路与涉及文件；
   - **跨窗口无损续传**：网页对话超时、上下文接近上限或新开窗口时，调一次 `task_context(action="resume")` 或粘贴控制台一键生成的交接单（`state/tasks/active_handoff.md`），3 秒恢复工作记忆；
@@ -53,9 +59,9 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
 │      • 永久 Windows 禁区（.ssh / 浏览器 Cookie / 密钥 / .env）           │
 │      • 控制台审批卡片 ↔ 置顶 Tk 审批窗双端抢答 + 60s 超时自动拒绝        │
 │                                                                         │
-│  [3] 29 个原生内置 Windows Agent 工具                                   │
-│      • 连续工作与实时汇报（3）：task_begin / task_report / task_context  │
-│        持久化步骤板、阶段汇报直播、跨窗口交接快照、控制台耳返纠偏队列    │
+│  [3] 30 个原生内置 Windows Agent 工具                                   │
+│      • 连续工作与实时对讲（4）：task_begin / task_report / task_context  │
+│        / console_say 持久化步骤板、气泡实时对讲、硬刹车急停与跨窗交接单  │
 │      • 文件与办公（10）：文本/PDF/Word/Excel(.xlsx)/PPT(.pptx) 原生直读、│
 │        读写/精确编辑/Unified Diff 补丁/删除/列目录/树/ripgrep/看图、     │
 │        git_checkpoint（大重构前无损 Git 快照）                           │
@@ -122,7 +128,7 @@ python -m venv .venv
 ### 3. 本地自检与弹窗预览
 
 ```powershell
-# 全项体检（配置、OAuth、29 个内置工具、宿主机 Python、Everything 检索）
+# 全项体检（配置、OAuth、30 个内置工具、宿主机 Python、Everything 检索）
 .\.venv\Scripts\win-mcp-guard check --config config.local.yaml
 
 # 预览桌面高危审批弹窗（仅演示，不会执行任何操作）
@@ -148,11 +154,11 @@ python -m venv .venv
 
 ---
 
-## 29 个内置工具一览
+## 30 个内置工具一览
 
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
-| **连续工作与汇报（3）** | `task_begin` `task_report` `task_context` | 持久化任务步骤板、SSE 实时中文进度直播、跨对话无损交接快照（`resume`/`checkpoint`/`complete`）、控制台耳返纠偏 |
+| **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |
 | **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX、精确 diff 修改、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
 | **命令与脚本（6）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取 |
 | **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |

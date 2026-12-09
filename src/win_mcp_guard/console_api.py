@@ -14,10 +14,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 
 from . import __version__
 from .approval import ApprovalOutcome
+from .brand_icon import get_brand_ico_bytes, get_brand_png_bytes
 from .config import PolicyMode
 from .event_bus import GuardEvent
 from .proxy import GuardRuntime
-from .task_store import build_gemini_user_prompt_snippet
 
 _PROXY_FORBIDDEN_HEADERS = (
     "cf-connecting-ip",
@@ -146,18 +146,58 @@ def mount_console_routes(
     def _build_full_state() -> dict[str, Any]:
         active_task = runtime.tasks.get_task()
         resume_brief = runtime.tasks.get_resume_brief() if active_task else None
+        prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
         return {
             "guard": _build_guard_snapshot(),
+            "control": runtime.tasks.get_control_state(),
             "active_task": active_task,
             "tasks": runtime.tasks.list_tasks(limit=30),
             "pending_notes": runtime.tasks.pending_user_notes(),
             "recent_notes": runtime.tasks.recent_user_notes(limit=25),
             "events": [_serialize_event(ev) for ev in runtime.event_bus.recent(160)],
             "prompts": {
-                "gemini_system_prompt": build_gemini_user_prompt_snippet(),
+                "gemini_system_prompt": prompt_text,
+                "is_custom_prompt": is_custom_prompt,
                 "active_handoff_prompt": (resume_brief or {}).get("handoff_prompt", ""),
             },
         }
+
+    @app.get("/favicon.ico")
+    async def brand_favicon_ico():
+        return Response(
+            content=get_brand_ico_bytes(),
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/ui/icon.png")
+    async def brand_icon_png(request: Request):
+        if not _is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="Local console asset only.")
+        return Response(
+            content=get_brand_png_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/ui/manifest.json")
+    async def console_web_manifest(request: Request):
+        if not _is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="Local console asset only.")
+        return JSONResponse(
+            {
+                "name": "WinMCP Guard",
+                "short_name": "WinMCP Guard",
+                "start_url": "/ui",
+                "display": "standalone",
+                "background_color": "#0e0f12",
+                "theme_color": "#0e0f12",
+                "icons": [
+                    {"src": "/ui/icon.png", "sizes": "256x256", "type": "image/png", "purpose": "any"},
+                ],
+            },
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @app.get("/ui", response_class=HTMLResponse)
     async def console_ui_page(request: Request, token: str | None = None):
@@ -235,14 +275,18 @@ def mount_console_routes(
         def _on_task_change(msg: dict[str, Any]) -> None:
             active_task = runtime.tasks.get_task()
             handoff = runtime.tasks.get_resume_brief().get("handoff_prompt", "") if active_task else ""
+            prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
             _push(
                 "task_state",
                 {
                     "change": msg.get("type"),
+                    "control": runtime.tasks.get_control_state(),
                     "active_task": active_task,
                     "tasks": runtime.tasks.list_tasks(limit=30),
                     "pending_notes": runtime.tasks.pending_user_notes(),
                     "active_handoff_prompt": handoff,
+                    "gemini_system_prompt": prompt_text,
+                    "is_custom_prompt": is_custom_prompt,
                 },
             )
 
@@ -428,12 +472,51 @@ def mount_console_routes(
             raise HTTPException(status_code=404, detail=res.get("error") or "Task not found.")
         return res
 
+    @app.delete("/api/local/tasks")
+    async def api_clear_tasks(request: Request):
+        _require_local_api(request)
+        status_filter = (request.query_params.get("status") or "completed").strip().lower()
+        if status_filter == "completed":
+            removed = runtime.tasks.clear_completed_tasks()
+        else:
+            removed = 0
+        return {
+            "ok": True,
+            "removed": removed,
+            "active_task": runtime.tasks.get_task(),
+            "tasks": runtime.tasks.list_tasks(limit=30),
+        }
+
     @app.delete("/api/local/tasks/{task_id}")
     async def api_delete_task(task_id: str, request: Request):
         _require_local_api(request)
         if not runtime.tasks.delete_task(task_id):
             raise HTTPException(status_code=404, detail="Task not found.")
-        return {"ok": True}
+        active_task = runtime.tasks.get_task()
+        handoff = runtime.tasks.get_resume_brief(active_task["task_id"]).get("handoff_prompt", "") if active_task else ""
+        return {
+            "ok": True,
+            "active_task": active_task,
+            "tasks": runtime.tasks.list_tasks(limit=30),
+            "active_handoff_prompt": handoff,
+        }
+
+    @app.post("/api/local/instructions")
+    async def api_save_instructions(request: Request):
+        _require_local_api(request)
+        body = await request.json() if (await request.body()) else {}
+        if body.get("reset"):
+            text, is_custom = runtime.tasks.set_custom_instructions(None)
+        else:
+            text, is_custom = runtime.tasks.set_custom_instructions(str(body.get("text") or ""))
+        runtime.event_bus.emit(
+            kind="system",
+            tool="console",
+            outcome="info",
+            risk="low",
+            summary="已恢复默认全局指令" if not is_custom else "已更新自定义全局指令（已同步至 MCP 协议）",
+        )
+        return {"ok": True, "gemini_system_prompt": text, "is_custom_prompt": is_custom}
 
     @app.post("/api/local/steering")
     async def api_add_steering_note(request: Request):
@@ -442,19 +525,57 @@ def mount_console_routes(
         text = str(body.get("text") or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="Message text cannot be empty.")
+        mode = str(body.get("mode") or "whisper").strip().lower()
         create_if_empty = bool(body.get("create_task_if_empty", False))
         task_id = str(body.get("task_id") or "") or None
         if create_if_empty and runtime.tasks.get_task() is None:
             first_line = text.splitlines()[0][:48]
-            created = runtime.tasks.begin_task(title=first_line, goal=text, focus="等待 Gemini 接入")
+            created = runtime.tasks.begin_task(title=first_line, goal=text, focus="控制台实时对话")
             task_id = created["task_id"]
-        note = runtime.tasks.add_user_note(text, task_id=task_id)
+        note = runtime.tasks.add_user_note(text, task_id=task_id, mode=mode)
+        summary_map = {
+            "pause": "已踩下急刹车并发送叫停消息（执行工具已锁定，等待 Gemini 回复）",
+            "reply": "已发送控制台对话（下次执行工具前将要求 Gemini 先回复）",
+            "whisper": "已排队控制台实时指令（将在 Gemini 下次工具调用时自动送达）",
+        }
         runtime.event_bus.emit(
             kind="task",
             tool="console",
             outcome="info",
             risk="low",
-            summary="已排队控制台实时指令（将在 Gemini 下次工具调用时自动送达）",
+            summary=summary_map.get(note["mode"], summary_map["whisper"]),
             detail=text[:160],
         )
-        return {"ok": True, "note": note, "active_task": runtime.tasks.get_task()}
+        return {
+            "ok": True,
+            "note": note,
+            "control": runtime.tasks.get_control_state(),
+            "active_task": runtime.tasks.get_task(),
+        }
+
+    @app.post("/api/local/pause")
+    async def api_pause_ai(request: Request):
+        _require_local_api(request)
+        body = await request.json() if (await request.body()) else {}
+        paused = bool(body.get("paused", True))
+        reason = str(body.get("reason") or "").strip()
+        if paused:
+            ctrl = runtime.tasks.pause_ai(reason)
+            runtime.event_bus.emit(
+                kind="task",
+                tool="console",
+                outcome="pending",
+                risk="low",
+                summary="已在控制台暂停 AI 执行类工具",
+                detail=ctrl.get("pause_reason", "")[:160],
+            )
+        else:
+            ctrl = runtime.tasks.resume_ai(reason)
+            runtime.event_bus.emit(
+                kind="task",
+                tool="console",
+                outcome="approved",
+                risk="low",
+                summary="已恢复 AI 执行类工具权限",
+            )
+        return {"ok": True, "control": ctrl, "active_task": runtime.tasks.get_task()}

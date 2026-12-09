@@ -62,4 +62,4 @@ if (-not $ready) {
     exit 1
 }
 
-Write-Host "[WinMCP Guard] Ready! (PID: $($proc.Id)) - Green shield icon & Live Monitor are now active." -ForegroundColor Green
+Write-Host "[WinMCP Guard] Ready! (PID: $($proc.Id)) - Cyan star tray icon & Console are now active." -ForegroundColor Green

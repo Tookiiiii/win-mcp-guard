@@ -578,25 +578,25 @@ class BuiltinToolset:
         schemas: list[dict[str, Any]] = [
             {
                 "name": "file_read",
-                "description": (
-                    "Read a local file (or list of files) anywhere on the PC outside forbidden zones. "
-                    "Natively supports UTF-8/GB18030 text (including large-file line ranges), PDF (.pdf), "
-                    "Word (.docx), Excel (.xlsx), and PowerPoint (.pptx)."
-                ),
+                "description": "Read one file (`path`) or batch-read up to 20 files (`paths`) in a single call. Supports text/PDF/DOCX/XLSX/PPTX and line ranges.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Absolute or workspace-relative file path."},
-                        "start_line": {"type": "integer", "description": "Optional 1-based start line."},
-                        "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line."},
+                        "path": {"type": "string", "description": "Single file path."},
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Batch file paths (prefer over multiple serial calls).",
+                        },
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
                     },
-                    "required": ["path"],
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "file_write",
-                "description": "Atomically write or overwrite a file.",
+                "description": "Atomically write a file. For large docs (>200 lines) or transformations of existing files, use `run_python` instead of rewriting full text.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -612,7 +612,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_edit",
-                "description": "Apply exact search-and-replace edits (CRLF-safe on Windows) and return a unified diff preview.",
+                "description": "Exact search-and-replace edits (CRLF-safe) returning a unified diff.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -637,7 +637,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_patch",
-                "description": "Apply a standard unified diff patch across one or more files relative to cwd.",
+                "description": "Apply unified diff patch relative to cwd.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -665,7 +665,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_list",
-                "description": "List entries in a directory (forbidden zones are automatically excluded).",
+                "description": "List directory entries (excludes forbidden zones).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -678,7 +678,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_tree",
-                "description": "Render an indented directory tree (skips .git, node_modules, venv, and forbidden zones).",
+                "description": "Render indented directory tree.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -691,7 +691,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_grep",
-                "description": "Search text or regex inside files under a directory (uses ripgrep when available).",
+                "description": "Search text/regex in files under cwd (uses ripgrep when installed).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -708,7 +708,7 @@ class BuiltinToolset:
             },
             {
                 "name": "image_view",
-                "description": "View a local image file (PNG/JPEG/WebP/GIF) directly as visual image content.",
+                "description": "View a local image (PNG/JPEG/WebP/GIF).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
@@ -718,26 +718,19 @@ class BuiltinToolset:
             },
             {
                 "name": "git_checkpoint",
-                "description": (
-                    "Create a non-destructive Git safety checkpoint snapshot (`git stash create`) before large "
-                    "multi-file refactors. Does NOT alter working tree, index, or commit history; returns a "
-                    "snapshot SHA and one-line restore command."
-                ),
+                "description": "Create non-destructive Git snapshot (`git stash create`) before large refactors.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "cwd": {"type": "string", "default": "."},
-                        "label": {"type": "string", "description": "Optional note describing the refactor."},
+                        "label": {"type": "string"},
                     },
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "run_shell",
-                "description": (
-                    "Execute a Windows PowerShell command with UTF-8 output, stdin=DEVNULL, bounded capture, "
-                    "and filtered environment."
-                ),
+                "description": "Run Windows PowerShell command (UTF-8).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -752,17 +745,14 @@ class BuiltinToolset:
             },
             {
                 "name": "run_python",
-                "description": (
-                    "Execute a Python snippet using the host's primary Python installation (with all installed "
-                    "packages) and UTF-8 output. Optionally specify python_bin for a specific virtualenv."
-                ),
+                "description": "Run Python using host Python (UTF-8). Prefer combining multi-step inspection, file transforms, or large doc generation into one script to save round-trips.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "code": {"type": "string"},
                         "cwd": {"type": "string", "default": "."},
                         "timeout_s": {"type": "integer", "default": 60},
-                        "python_bin": {"type": "string", "description": "Optional path to a specific python.exe."},
+                        "python_bin": {"type": "string"},
                         "explanation": {"type": "string"},
                     },
                     "required": ["code"],
@@ -771,7 +761,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_start",
-                "description": "Start a long-running background PowerShell job (returns job_id for job_tail / job_stop).",
+                "description": "Start background PowerShell job (returns job_id).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -786,13 +776,13 @@ class BuiltinToolset:
             },
             {
                 "name": "job_list",
-                "description": "List all tracked background jobs and their status.",
+                "description": "List tracked background jobs.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "job_tail",
-                "description": "Read recent combined stdout/stderr lines from a background job.",
+                "description": "Tail stdout/stderr of a background job.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -805,7 +795,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_stop",
-                "description": "Terminate a tracked background job and its child process tree.",
+                "description": "Stop a tracked background job.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"job_id": {"type": "string"}},
@@ -821,16 +811,13 @@ class BuiltinToolset:
             schemas.extend([
                 {
                     "name": "gui_list",
-                    "description": "List visible Windows desktop windows (title, hwnd, class, DPI-aligned bounding box).",
+                    "description": "List visible desktop windows.",
                     "inputSchema": {"type": "object", "properties": {}},
                     "annotations": {"readOnlyHint": True, "destructiveHint": False},
                 },
                 {
                     "name": "gui_state",
-                    "description": (
-                        "Inspect UI Automation controls (including center coordinates & control names) "
-                        "and capture a PNG screenshot of a desktop window or full screen."
-                    ),
+                    "description": "Inspect UIA controls and capture window/screen PNG.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -844,11 +831,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "gui_action",
-                    "description": (
-                        "Perform mouse/keyboard/control action on Windows desktop. Supports IME-safe Chinese "
-                        "input (auto clipboard-paste with restore for non-ASCII text or action='paste_text') "
-                        "and targeting UI elements directly by control_name / control_type!"
-                    ),
+                    "description": "Mouse/keyboard/UIA control action (IME-safe Chinese paste + control_name targeting).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -863,12 +846,12 @@ class BuiltinToolset:
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
                             "text": {"type": "string"},
-                            "paste": {"type": "boolean", "description": "Force IME-safe clipboard paste (auto-enabled for Chinese/non-ASCII)."},
-                            "keys": {"type": "string", "description": "e.g. '{Ctrl}c' or '{Enter}'"},
+                            "paste": {"type": "boolean"},
+                            "keys": {"type": "string"},
                             "delta": {"type": "integer", "default": -3},
                             "hwnd": {"type": "integer"},
-                            "control_name": {"type": "string", "description": "Target UI control name substring (avoids brittle pixel coords)."},
-                            "control_type": {"type": "string", "description": "Optional UIA ControlTypeName, e.g. 'ButtonControl', 'EditControl'."},
+                            "control_name": {"type": "string"},
+                            "control_type": {"type": "string"},
                         },
                         "required": ["action"],
                     },
@@ -880,17 +863,13 @@ class BuiltinToolset:
             schemas.extend([
                 {
                     "name": "browser_open",
-                    "description": (
-                        "Open or navigate a local Playwright Chromium browser session to an http/https URL. "
-                        "Pass `profile` (e.g. 'work') to use an isolated persistent AI profile that remembers "
-                        "logins separately from your daily Chrome/Edge."
-                    ),
+                    "description": "Open http/https URL in Playwright Chromium (optional isolated persistent `profile`).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "url": {"type": "string"},
                             "session_id": {"type": "string", "default": "default"},
-                            "profile": {"type": "string", "description": "Optional isolated persistent profile name (e.g. 'work')."},
+                            "profile": {"type": "string"},
                             "headless": {"type": "boolean", "default": True},
                             "wait_until": {"type": "string", "default": "domcontentloaded"},
                         },
@@ -900,7 +879,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "browser_snapshot",
-                    "description": "Capture visible page text, interactive elements with CSS selectors, and a live PNG screenshot.",
+                    "description": "Capture visible page text, interactive CSS selectors, and PNG screenshot.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1071,14 +1050,21 @@ class BuiltinToolset:
         }
 
     def _file_read(self, args: dict[str, Any]) -> ToolOutput:
+        raw_paths = args.get("paths")
         raw_path = args.get("path")
         start_line = int(args["start_line"]) if args.get("start_line") is not None else None
         end_line = int(args["end_line"]) if args.get("end_line") is not None else None
 
-        if isinstance(raw_path, list):
-            items = [self._read_single_file(str(p), start_line, end_line) for p in raw_path[:20]]
-            all_ok = all(item.get("ok") for item in items)
-            return ToolOutput({"ok": all_ok, "files": items}, is_error=not all_ok)
+        batch: list[str] | None = None
+        if isinstance(raw_paths, list) and raw_paths:
+            batch = [str(p) for p in raw_paths[:20]]
+        elif isinstance(raw_path, list) and raw_path:
+            batch = [str(p) for p in raw_path[:20]]
+
+        if batch is not None:
+            items = [self._read_single_file(p, start_line, end_line) for p in batch]
+            any_ok = any(item.get("ok") for item in items)
+            return ToolOutput({"ok": any_ok, "count": len(items), "files": items}, is_error=not any_ok)
 
         res = self._read_single_file(str(raw_path or ""), start_line, end_line)
         return ToolOutput(res, is_error=not bool(res.get("ok")))

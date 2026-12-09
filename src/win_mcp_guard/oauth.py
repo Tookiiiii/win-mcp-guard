@@ -322,6 +322,7 @@ class OAuthServer:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
 <title>WinMCP Guard OAuth 2.1 授权确认</title>
 <style>
   :root {{
@@ -400,12 +401,12 @@ class OAuthServer:
       <svg width="22" height="22" viewBox="0 0 28 28" fill="none" aria-hidden="true">
         <defs>
           <linearGradient id="g" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#4285F4" />
-            <stop offset="55%" stop-color="#8AB4F8" />
-            <stop offset="100%" stop-color="#34D399" />
+            <stop offset="0%" stop-color="#06B6D4" />
+            <stop offset="52%" stop-color="#22D3EE" />
+            <stop offset="100%" stop-color="#2DD4BF" />
           </linearGradient>
         </defs>
-        <path d="M14 2.5C15.4 9.2 18.8 12.6 25.5 14C18.8 15.4 15.4 18.8 14 25.5C12.6 18.8 9.2 15.4 2.5 14C9.2 12.6 12.6 9.2 14 2.5Z" fill="url(#g)" />
+        <path d="M14 1.8C15.2 9.4 18.6 12.8 26.2 14C18.6 15.2 15.2 18.6 14 26.2C12.8 18.6 9.4 15.2 1.8 14C9.4 12.8 12.8 9.4 14 1.8Z" fill="url(#g)" />
       </svg>
       <span>WinMCP Guard</span>
     </div>

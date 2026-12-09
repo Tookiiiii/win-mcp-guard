@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 
 from . import __version__
 from .approval import ApprovalRequest, ApprovalResult, show_tk_approval_dialog
+from .brand_icon import render_tray_star_icon
 from .config import GuardConfig, PolicyMode
 from .event_bus import GuardEvent
 from .mcp_server import create_guard_app
@@ -59,10 +60,10 @@ _ICONS: dict[str, Image.Image] = {}
 
 def _get_status_icon(state: str) -> Image.Image:
     if not _ICONS:
-        _ICONS["ok"] = _make_shield_icon("#10b981")
-        _ICONS["readonly"] = _make_shield_icon("#38bdf8")
-        _ICONS["pending"] = _make_shield_icon("#f59e0b")
-        _ICONS["killed"] = _make_shield_icon("#ef4444")
+        _ICONS["ok"] = render_tray_star_icon("ok")
+        _ICONS["readonly"] = render_tray_star_icon("readonly")
+        _ICONS["pending"] = render_tray_star_icon("pending")
+        _ICONS["killed"] = render_tray_star_icon("killed")
     return _ICONS.get(state, _ICONS["ok"])
 
 
@@ -856,23 +857,50 @@ class GuardTrayApplication:
         self._server_thread = threading.Thread(target=_runner, name="win-mcp-guard-http", daemon=True)
         self._server_thread.start()
 
+    def _destroy_tk(self) -> None:
+        if self._root is None:
+            return
+        try:
+            self._root.quit()
+        except Exception:
+            pass
+        try:
+            self._root.destroy()
+        except Exception:
+            pass
+
     def shutdown(self) -> None:
         if self._shutting_down:
-            return
+            # User clicked Quit a second time — force immediate exit so tray can never hang!
+            os._exit(0)
         self._shutting_down = True
-        if self._uvicorn_server is not None:
-            self._uvicorn_server.should_exit = True
-        self.supervisor.stop_all()
-        if self._tray_icon is not None:
+
+        def _do_shutdown() -> None:
             try:
-                self._tray_icon.stop()
-            except Exception:
-                pass
-        if self._root is not None:
-            try:
-                self._root.after(0, self._root.quit)
-            except Exception:
-                pass
+                if self._tray_icon is not None:
+                    try:
+                        self._tray_icon.visible = False
+                    except Exception:
+                        pass
+                    try:
+                        self._tray_icon.stop()
+                    except Exception:
+                        pass
+                if self._uvicorn_server is not None:
+                    self._uvicorn_server.should_exit = True
+                    self._uvicorn_server.force_exit = True
+                self.supervisor.stop_all()
+                if self._root is not None:
+                    try:
+                        self._root.after(0, self._destroy_tk)
+                    except Exception:
+                        pass
+            finally:
+                # Guarantee process exits cleanly within 1.2s even if Tk/SSE/pystray threads linger
+                time.sleep(1.2)
+                os._exit(0)
+
+        threading.Thread(target=_do_shutdown, name="win-mcp-guard-shutdown", daemon=True).start()
 
     def run(self, *, show_monitor_on_start: bool = True) -> None:
         self._root = tk.Tk()

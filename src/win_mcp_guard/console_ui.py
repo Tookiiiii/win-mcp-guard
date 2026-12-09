@@ -13,6 +13,9 @@ _CONSOLE_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/ui/icon.png?v=__WMG_VERSION__" />
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=__WMG_VERSION__" />
+  <link rel="manifest" href="/ui/manifest.json" />
   <title>WinMCP Guard</title>
   <script>
     (function () {
@@ -69,11 +72,16 @@ _CONSOLE_HTML = r"""<!doctype html>
       --shadow-capsule: 0 12px 40px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
       --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.48);
 
+      --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+      --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+
       --sidebar-width: 260px;
       --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      color-scheme: dark;
     }
 
     html[data-theme="light"] {
+      color-scheme: light;
       --bg-sidebar: #f6f7f9;
       --bg-canvas: #ffffff;
       --bg-surface: #ffffff;
@@ -108,10 +116,43 @@ _CONSOLE_HTML = r"""<!doctype html>
       --nebula-secondary: rgba(210, 232, 255, 0.24);
       --shadow-capsule: 0 10px 32px rgba(24, 68, 148, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
       --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.12);
+
+      --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+      --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
     }
 
     *, *::before, *::after {
       box-sizing: border-box;
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 999px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--scrollbar-thumb-hover);
+    }
+
+    ::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+
+    ::-webkit-scrollbar-corner {
+      background: transparent;
     }
 
     html, body {
@@ -319,27 +360,77 @@ _CONSOLE_HTML = r"""<!doctype html>
       color: var(--text-muted);
     }
 
+    .sidebar-section-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .task-row-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      border-radius: 12px;
+      transition: background-color 150ms var(--ease-out);
+    }
+
+    .task-row-wrap:hover {
+      background: var(--bg-hover);
+    }
+
+    .task-row-wrap.active {
+      background: var(--bg-active-pill);
+    }
+
     .task-row {
-      width: 100%;
+      flex: 1;
+      min-width: 0;
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 8px 12px;
+      padding: 8px 10px 8px 12px;
       border-radius: 12px;
       color: var(--text-secondary);
       text-align: left;
-      transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+      transition: color 150ms var(--ease-out);
     }
 
-    .task-row:hover {
-      background: var(--bg-hover);
+    .task-row-wrap:hover .task-row,
+    .task-row-wrap.active .task-row {
       color: var(--text-primary);
     }
 
-    .task-row.active {
-      background: var(--bg-active-pill);
-      color: var(--text-primary);
+    .task-row-wrap.active .task-row {
       font-weight: 500;
+    }
+
+    .task-del-btn {
+      width: 26px;
+      height: 26px;
+      margin-right: 4px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      opacity: 0;
+      flex-shrink: 0;
+      transition: opacity 140ms var(--ease-out), background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+    }
+
+    .task-row-wrap:hover .task-del-btn,
+    .task-row-wrap:focus-within .task-del-btn {
+      opacity: 1;
+    }
+
+    .task-del-btn:hover {
+      background: var(--status-danger-soft);
+      color: var(--status-danger);
+    }
+
+    .task-del-btn svg {
+      width: 14px;
+      height: 14px;
     }
 
     .status-dot {
@@ -537,6 +628,55 @@ _CONSOLE_HTML = r"""<!doctype html>
     .ghost-action svg {
       width: 15px;
       height: 15px;
+    }
+
+    .ghost-action.pause-active {
+      background: var(--status-warn-soft);
+      color: var(--status-warn);
+      font-weight: 500;
+    }
+
+    /* ---------- AI Pause Gate Banner ---------- */
+
+    .pause-banner {
+      display: none;
+      padding: 0 24px 8px;
+    }
+
+    .pause-banner.open {
+      display: block;
+    }
+
+    .pause-banner-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding: 12px 18px;
+      border-radius: 18px;
+      background: var(--status-warn-soft);
+      border: 1px solid var(--status-warn);
+    }
+
+    .pause-banner-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .pause-banner-title {
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .pause-banner-sub {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      margin-top: 2px;
+      word-break: break-word;
     }
 
     /* ---------- Synced Approval Banner ---------- */
@@ -1037,7 +1177,7 @@ _CONSOLE_HTML = r"""<!doctype html>
       word-break: break-all;
     }
 
-    /* Live Timeline */
+    /* Live Timeline & Conversational Bubbles */
     .timeline {
       display: flex;
       flex-direction: column;
@@ -1050,16 +1190,93 @@ _CONSOLE_HTML = r"""<!doctype html>
       content-visibility: auto;
     }
 
-    .timeline-entry.kind-user_note {
-      border-left-color: var(--accent);
-    }
-
     .timeline-entry.kind-blocker {
       border-left-color: var(--status-warn);
     }
 
     .timeline-entry.kind-complete {
       border-left-color: var(--status-ok);
+    }
+
+    .timeline-entry.kind-system {
+      border-left-color: var(--status-warn);
+    }
+
+    .chat-bubble-row {
+      display: flex;
+      flex-direction: column;
+      content-visibility: auto;
+    }
+
+    .chat-bubble-row.user {
+      align-items: flex-end;
+    }
+
+    .chat-bubble-row.ai {
+      align-items: flex-start;
+    }
+
+    .chat-bubble {
+      max-width: 90%;
+      padding: 12px 16px;
+      border-radius: 20px;
+      font-size: var(--text-body);
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .chat-bubble-row.user .chat-bubble {
+      background: var(--accent-soft);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      border-bottom-right-radius: 6px;
+    }
+
+    .chat-bubble-row.ai .chat-bubble {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      border-bottom-left-radius: 6px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+    }
+
+    .chat-bubble-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      margin-bottom: 5px;
+    }
+
+    .ai-spark-mini {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    .mode-mini-seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 999px;
+      background: var(--bg-segment);
+      border: 1px solid var(--border-subtle);
+      gap: 2px;
+    }
+
+    .mode-mini-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+    }
+
+    .mode-mini-btn.active {
+      background: var(--bg-segment-active);
+      color: var(--text-primary);
+      font-weight: 500;
     }
 
     .timeline-meta {
@@ -1294,6 +1511,39 @@ _CONSOLE_HTML = r"""<!doctype html>
       margin: 0;
     }
 
+    .code-editor {
+      width: 100%;
+      min-height: 200px;
+      max-height: 360px;
+      resize: vertical;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.65;
+      color: var(--text-primary);
+      transition: border-color 160ms var(--ease-out);
+    }
+
+    .code-editor:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .prompt-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .prompt-status-note {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
     .kv-row {
       display: flex;
       align-items: center;
@@ -1388,11 +1638,12 @@ _CONSOLE_HTML = r"""<!doctype html>
 
     .toast-host {
       position: fixed;
-      bottom: 24px;
+      top: 64px;
       right: 24px;
       z-index: 90;
       display: flex;
       flex-direction: column;
+      align-items: flex-end;
       gap: 8px;
       pointer-events: none;
     }
@@ -1481,12 +1732,12 @@ _CONSOLE_HTML = r"""<!doctype html>
           <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
             <defs>
               <linearGradient id="wmgSpark" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#4285F4" />
-                <stop offset="52%" stop-color="#8AB4F8" />
-                <stop offset="100%" stop-color="#34D399" />
+                <stop offset="0%" stop-color="#06B6D4" />
+                <stop offset="52%" stop-color="#22D3EE" />
+                <stop offset="100%" stop-color="#2DD4BF" />
               </linearGradient>
             </defs>
-            <path d="M14 2.5C15.4 9.2 18.8 12.6 25.5 14C18.8 15.4 15.4 18.8 14 25.5C12.6 18.8 9.2 15.4 2.5 14C9.2 12.6 12.6 9.2 14 2.5Z" fill="url(#wmgSpark)" />
+            <path d="M14 1.8C15.2 9.4 18.6 12.8 26.2 14C18.6 15.2 15.2 18.6 14 26.2C12.8 18.6 9.4 15.2 1.8 14C9.4 12.8 12.8 9.4 14 1.8Z" fill="url(#wmgSpark)" />
           </svg>
           <span class="brand-name">WinMCP Guard</span>
         </div>
@@ -1538,11 +1789,20 @@ _CONSOLE_HTML = r"""<!doctype html>
 
       <div class="sidebar-section-head">
         <span>长任务记录</span>
-        <button class="icon-btn" id="newTaskSidebarBtn" title="新建长任务" aria-label="新建长任务" style="width:26px;height:26px;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
-            <path d="M12 5v14M5 12h14"></path>
-          </svg>
-        </button>
+        <div class="sidebar-section-actions">
+          <button class="icon-btn" id="clearCompletedTasksBtn" title="清空已完成记录" aria-label="清空已完成记录" style="width:26px;height:26px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;">
+              <path d="M3 6h18"></path>
+              <path d="M8 6V4h8v2"></path>
+              <path d="M19 6l-1 14H6L5 6"></path>
+            </svg>
+          </button>
+          <button class="icon-btn" id="newTaskSidebarBtn" title="新建长任务" aria-label="新建长任务" style="width:26px;height:26px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14"></path>
+            </svg>
+          </button>
+        </div>
       </div>
 
       <div class="task-history" id="taskHistoryList">
@@ -1578,6 +1838,13 @@ _CONSOLE_HTML = r"""<!doctype html>
           <span class="topbar-status-text" id="topbarStatus">正在同步本机守护状态...</span>
         </div>
         <div class="topbar-right">
+          <button class="ghost-action" id="topbarPauseBtn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+              <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+            </svg>
+            <span id="topbarPauseText">暂停 AI</span>
+          </button>
           <button class="ghost-action" id="quickCopyMcpBtn" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
               <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -1594,6 +1861,16 @@ _CONSOLE_HTML = r"""<!doctype html>
         </div>
       </header>
 
+      <div class="pause-banner" id="pauseBanner" role="status">
+        <div class="pause-banner-inner">
+          <div class="pause-banner-copy">
+            <div class="pause-banner-title">已踩下急刹车：AI 执行类工具已锁定</div>
+            <div class="pause-banner-sub" id="pauseBannerReason">Gemini 已被要求停手并通过控制台或网页框直接回复你。</div>
+          </div>
+          <button class="btn-primary" id="resumeAiBtn" type="button">恢复执行</button>
+        </div>
+      </div>
+
       <div class="approval-tray" id="approvalTray"></div>
 
       <div class="stage-body">
@@ -1607,7 +1884,7 @@ _CONSOLE_HTML = r"""<!doctype html>
                 id="idleInput"
                 class="capsule-textarea"
                 rows="2"
-                placeholder="输入长任务目标，或给正在连接中的 Gemini 发一条实时指令..."
+                placeholder="对 Gemini 说话（自动要求回复；输入“停下来…”会立即叫停执行工具）..."
               ></textarea>
               <div class="capsule-toolbar">
                 <div class="capsule-tools-left">
@@ -1710,7 +1987,7 @@ _CONSOLE_HTML = r"""<!doctype html>
 
               <div class="task-col">
                 <h2 class="col-heading">
-                  <span>实时汇报与耳返</span>
+                  <span>实时对话与汇报</span>
                   <span class="col-heading-meta" id="toolCallsMeta">0 次调用</span>
                 </h2>
                 <div class="timeline" id="activeTimeline"></div>
@@ -1723,17 +2000,19 @@ _CONSOLE_HTML = r"""<!doctype html>
                   id="steeringInput"
                   class="capsule-textarea"
                   rows="1"
-                  placeholder="边看边插话：发一条实时纠偏指令，将在 Gemini 下次调用任何工具时自动送达..."
+                  placeholder="给 Gemini 发话（默认要求先回复气泡；说“停下来…”将立刻锁定执行工具）..."
                 ></textarea>
                 <div class="capsule-toolbar">
                   <div class="capsule-tools-left">
-                    <button class="capsule-chip-btn" id="dockModeJumpBtn" type="button">
-                      <span id="dockModeName">极速 Turbo</span>
-                    </button>
+                    <div class="mode-mini-seg" id="chatModeSegment" role="radiogroup" aria-label="发话模式">
+                      <button class="mode-mini-btn active" data-chat-mode="auto" type="button">必回对话</button>
+                      <button class="mode-mini-btn" data-chat-mode="whisper" type="button">静默附带</button>
+                    </div>
+                    <button class="capsule-chip-btn" id="dockPauseBtn" type="button">暂停 AI</button>
                     <span class="topbar-status-text" id="pendingNotesHint"></span>
                   </div>
                   <div class="capsule-tools-right">
-                    <button class="send-circle" id="steeringSendBtn" type="button" title="发送实时耳返指令" aria-label="发送实时耳返指令">
+                    <button class="send-circle" id="steeringSendBtn" type="button" title="发送给 Gemini" aria-label="发送给 Gemini">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M12 19V5"></path>
                         <path d="m5 12 7-7 7 7"></path>
@@ -1844,11 +2123,18 @@ _CONSOLE_HTML = r"""<!doctype html>
             </div>
 
             <div class="section-block">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-                <h2 class="section-h2">网页端 Gemini 连续工作指令</h2>
-                <button class="btn-primary" id="copySystemPromptBtn" type="button">一键复制指令</button>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <h2 class="section-h2">网页端 Gemini 全局协作指令</h2>
+                  <span class="prompt-status-note" id="promptStatusNote">支持自由删改并添加个人全局规则，保存后自动同步进 MCP 协议指令。</span>
+                </div>
+                <div class="prompt-actions">
+                  <button class="ghost-action" id="resetPromptBtn" type="button">恢复默认</button>
+                  <button class="btn-secondary" id="savePromptBtn" type="button">保存指令</button>
+                  <button class="btn-primary" id="copySystemPromptBtn" type="button">一键复制指令</button>
+                </div>
               </div>
-              <pre class="code-surface" id="geminiPromptCode"></pre>
+              <textarea class="code-editor" id="geminiPromptEditor" rows="9" spellcheck="false"></textarea>
             </div>
 
             <div class="section-block">
@@ -1906,14 +2192,17 @@ _CONSOLE_HTML = r"""<!doctype html>
 
       const state = {
         guard: null,
+        control: { ai_paused: false, pause_reason: "", unreplied_count: 0, unreported_streak: 0 },
         activeTask: null,
         tasks: [],
         pendingNotes: [],
         events: [],
-        prompts: { gemini_system_prompt: "", active_handoff_prompt: "" },
+        prompts: { gemini_system_prompt: "", is_custom_prompt: false, active_handoff_prompt: "" },
+        promptDirty: false,
         currentView: "workspace",
         forceIdle: false,
         activityFilter: "all",
+        chatMode: "auto",
         sse: null,
       };
 
@@ -2011,22 +2300,34 @@ _CONSOLE_HTML = r"""<!doctype html>
         if (!g) return;
 
         const modeName = MODE_LABELS[g.policy_mode] || g.policy_mode;
-        $("sidebarModeLabel").textContent = g.is_killed ? "已紧急熔断" : modeName;
-        $("dockModeName").textContent = modeName;
+        $("sidebarModeLabel").textContent = g.is_killed ? "已紧急熔断" : (state.control.ai_paused ? "已暂停 AI" : modeName);
         $("accessModeExplain").textContent = MODE_DESCRIPTIONS[g.policy_mode] || "";
 
         const dot = $("topbarDot");
         const avatar = $("guardAvatar");
-        dot.className = "status-dot " + (g.is_killed ? "killed" : (g.pending_approvals.length ? "pending" : "active"));
+        dot.className = "status-dot " + (g.is_killed ? "killed" : ((g.pending_approvals.length || state.control.ai_paused) ? "pending" : "active"));
         avatar.classList.toggle("killed", !!g.is_killed);
 
         if (g.is_killed) {
           $("topbarStatus").textContent = "已紧急熔断，所有远端请求已阻断";
+        } else if (state.control.ai_paused) {
+          $("topbarStatus").textContent = "已暂停 AI 执行工具，等待你恢复";
         } else if (g.pending_approvals.length > 0) {
           $("topbarStatus").textContent = "等待人工确认（" + g.pending_approvals.length + " 项高危操作）";
         } else {
           $("topbarStatus").textContent = modeName + " · " + g.tool_count + " 项内置工具就绪";
         }
+
+        const isPaused = !!state.control.ai_paused;
+        $("pauseBanner").classList.toggle("open", isPaused);
+        if (isPaused) {
+          $("pauseBannerReason").textContent = state.control.pause_reason
+            ? "叫停说明：" + state.control.pause_reason + "（已锁定执行工具，等待 Gemini 回复及你点击恢复）"
+            : "Gemini 已被要求停手并通过控制台或网页框直接回复你。";
+        }
+        $("topbarPauseBtn").classList.toggle("pause-active", isPaused);
+        $("topbarPauseText").textContent = isPaused ? "恢复 AI" : "暂停 AI";
+        $("dockPauseBtn").textContent = isPaused ? "恢复执行" : "暂停 AI";
 
         const killBtn = $("killSwitchBtn");
         killBtn.textContent = g.is_killed ? "恢复" : "熔断";
@@ -2039,7 +2340,15 @@ _CONSOLE_HTML = r"""<!doctype html>
         $("connectMcpUrl").textContent = g.mcp_url || g.listen;
         $("connectSpillMeta").textContent =
           "单次超过 " + g.inline_spillover_chars + " 字符自动落盘瘦身 · 共 " + g.tool_count + " 项工具";
-        $("geminiPromptCode").textContent = state.prompts.gemini_system_prompt || "";
+        const editor = $("geminiPromptEditor");
+        if (editor && !state.promptDirty && document.activeElement !== editor) {
+          editor.value = state.prompts.gemini_system_prompt || "";
+        }
+        $("promptStatusNote").textContent = state.promptDirty
+          ? "有未保存修改，点击「保存指令」立即生效并同步进 MCP 协议。"
+          : (state.prompts.is_custom_prompt
+              ? "已启用你的自定义全局指令（已持久化并注入 MCP 协议）。"
+              : "当前使用默认指令，可直接删改并添加自己的全局偏好。");
         $("handoffPromptCode").textContent = state.prompts.active_handoff_prompt || "当前尚无活跃长任务。";
 
         $("pickDirBtn").style.display = g.can_pick_directory ? "inline-flex" : "none";
@@ -2093,11 +2402,16 @@ _CONSOLE_HTML = r"""<!doctype html>
             ? "✓"
             : (t.progress && t.progress.total ? (t.progress.done + "/" + t.progress.total) : "");
           return (
-            '<button class="task-row' + (isCur ? " active" : "") + '" data-task-id="' + esc(t.task_id) + '" type="button">' +
-              '<span class="status-dot ' + esc(t.status) + '"></span>' +
-              '<span class="task-row-title">' + esc(t.title) + '</span>' +
-              (prog ? '<span class="task-row-meta">' + esc(prog) + '</span>' : "") +
-            '</button>'
+            '<div class="task-row-wrap' + (isCur ? " active" : "") + '">' +
+              '<button class="task-row" data-task-id="' + esc(t.task_id) + '" type="button">' +
+                '<span class="status-dot ' + esc(t.status) + '"></span>' +
+                '<span class="task-row-title">' + esc(t.title) + '</span>' +
+                (prog ? '<span class="task-row-meta">' + esc(prog) + '</span>' : "") +
+              '</button>' +
+              '<button class="task-del-btn" data-delete-task="' + esc(t.task_id) + '" title="删除这条任务记录" aria-label="删除任务" type="button">' +
+                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>' +
+              '</button>' +
+            '</div>'
           );
         }).join("");
       }
@@ -2168,32 +2482,70 @@ _CONSOLE_HTML = r"""<!doctype html>
         fillList("ruledOutGroup", "activeRuledOutList", task.ruled_out);
         fillList("filesGroup", "activeFilesList", task.touched_files);
 
-        const entries = (task.entries || []).slice().reverse();
+        const entries = (task.entries || []).slice();
+        const timelineEl = $("activeTimeline");
         if (!entries.length) {
-          $("activeTimeline").innerHTML = '<p class="section-desc">尚无阶段汇报，等待 Gemini 开始推送进度。</p>';
+          timelineEl.innerHTML = '<p class="section-desc">尚无阶段汇报或对话，等待 Gemini 开始推送进度。</p>';
         } else {
-          $("activeTimeline").innerHTML = entries.map((e) => {
-            let deliveryHtml = "";
+          timelineEl.innerHTML = entries.map((e) => {
             if (e.kind === "user_note") {
-              deliveryHtml = e.delivered
-                ? '<span class="timeline-delivery">已送达 Gemini' + (e.delivered_via_tool ? "（随 " + esc(e.delivered_via_tool) + "）" : "") + '</span>'
-                : '<span class="timeline-delivery queued">排队待送达</span>';
+              let statusHtml = "";
+              if (e.delivered_via_tool === "console_say") {
+                statusHtml = '<span class="timeline-delivery">Gemini 已回复</span>';
+              } else if (e.delivered) {
+                statusHtml = e.delivered_via_tool === "等待回复"
+                  ? '<span class="timeline-delivery queued">已拦截，等待 Gemini 回复</span>'
+                  : '<span class="timeline-delivery">已送达（' + esc(e.delivered_via_tool || "工具") + '）</span>';
+              } else {
+                statusHtml = '<span class="timeline-delivery queued">等待下次工具调用触发</span>';
+              }
+              return (
+                '<div class="chat-bubble-row user">' +
+                  '<div class="chat-bubble-meta">' +
+                    '<span>' + esc(e.phase || "你") + '</span>' +
+                    statusHtml +
+                    '<span class="tabular">' + esc(formatClock(e.timestamp)) + '</span>' +
+                  '</div>' +
+                  '<div class="chat-bubble">' + esc(e.message) + '</div>' +
+                '</div>'
+              );
+            }
+            if (e.kind === "ai_reply") {
+              return (
+                '<div class="chat-bubble-row ai">' +
+                  '<div class="chat-bubble-meta">' +
+                    '<svg class="ai-spark-mini" viewBox="0 0 28 28" fill="none" aria-hidden="true">' +
+                      '<path d="M14 1.8C15.2 9.4 18.6 12.8 26.2 14C18.6 15.2 15.2 18.6 14 26.2C12.8 18.6 9.4 15.2 1.8 14C9.4 12.8 12.8 9.4 14 1.8Z" fill="#22D3EE" />' +
+                    '</svg>' +
+                    '<span class="timeline-phase">Gemini</span>' +
+                    '<span class="tabular">' + esc(formatClock(e.timestamp)) + '</span>' +
+                  '</div>' +
+                  '<div class="chat-bubble">' + esc(e.message) + '</div>' +
+                '</div>'
+              );
             }
             return (
               '<article class="timeline-entry kind-' + esc(e.kind) + '">' +
                 '<div class="timeline-meta">' +
                   '<span class="tabular">' + esc(formatClock(e.timestamp)) + '</span>' +
                   '<span class="timeline-phase">' + esc(e.phase || e.kind) + '</span>' +
-                  deliveryHtml +
                 '</div>' +
                 '<p class="timeline-msg">' + esc(e.message) + '</p>' +
               '</article>'
             );
           }).join("");
+          const scrollHost = timelineEl.parentElement;
+          if (scrollHost) {
+            requestAnimationFrame(() => {
+              scrollHost.scrollTop = scrollHost.scrollHeight;
+            });
+          }
         }
 
         const pendingCount = state.pendingNotes.length;
-        $("pendingNotesHint").textContent = pendingCount ? (pendingCount + " 条耳返排队中，下次工具调用自动送达") : "";
+        $("pendingNotesHint").textContent = pendingCount
+          ? (pendingCount + " 条消息待 Gemini 回复或接收")
+          : "";
       }
 
       function renderActivity() {
@@ -2271,6 +2623,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         try {
           const data = await api("/api/local/state");
           state.guard = data.guard;
+          if (data.control) state.control = data.control;
           state.activeTask = data.active_task;
           state.tasks = data.tasks || [];
           state.pendingNotes = data.pending_notes || [];
@@ -2326,6 +2679,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         es.addEventListener("task_state", (e) => {
           try {
             const data = JSON.parse(e.data);
+            if (data.control) state.control = data.control;
             if ("active_task" in data) state.activeTask = data.active_task;
             if (Array.isArray(data.tasks)) state.tasks = data.tasks;
             if (Array.isArray(data.pending_notes)) state.pendingNotes = data.pending_notes;
@@ -2333,9 +2687,14 @@ _CONSOLE_HTML = r"""<!doctype html>
               state.prompts.active_handoff_prompt = data.active_handoff_prompt;
               $("handoffPromptCode").textContent = data.active_handoff_prompt || "当前尚无活跃长任务。";
             }
-            if (state.activeTask && data.change === "task_updated") {
+            if (typeof data.gemini_system_prompt === "string") {
+              state.prompts.gemini_system_prompt = data.gemini_system_prompt;
+              state.prompts.is_custom_prompt = !!data.is_custom_prompt;
+            }
+            if (state.activeTask && (data.change === "task_updated" || data.change === "ai_replied")) {
               state.forceIdle = false;
             }
+            renderGuardChrome();
             renderTaskSidebar();
             renderWorkspace();
           } catch (_) {}
@@ -2411,7 +2770,34 @@ _CONSOLE_HTML = r"""<!doctype html>
         btn.addEventListener("click", () => setMode(btn.dataset.mode));
       });
 
-      $("dockModeJumpBtn").addEventListener("click", () => setView("access"));
+      $("chatModeSegment").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-chat-mode]");
+        if (!btn) return;
+        state.chatMode = btn.dataset.chatMode;
+        document.querySelectorAll("#chatModeSegment .mode-mini-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.chatMode === state.chatMode);
+        });
+      });
+
+      async function togglePauseAi(forcePaused) {
+        const target = typeof forcePaused === "boolean" ? forcePaused : !state.control.ai_paused;
+        try {
+          const res = await api("/api/local/pause", {
+            method: "POST",
+            body: JSON.stringify({ paused: target }),
+          });
+          if (res.control) state.control = res.control;
+          if (res.active_task) state.activeTask = res.active_task;
+          renderAll();
+          toast(target ? "已踩下急刹车，锁定 AI 执行类工具" : "已恢复 AI 执行权限");
+        } catch (err) {
+          toast(err.message);
+        }
+      }
+
+      $("topbarPauseBtn").addEventListener("click", () => togglePauseAi());
+      $("dockPauseBtn").addEventListener("click", () => togglePauseAi());
+      $("resumeAiBtn").addEventListener("click", () => togglePauseAi(false));
 
       $("killSwitchBtn").addEventListener("click", async () => {
         if (!state.guard) return;
@@ -2442,8 +2828,45 @@ _CONSOLE_HTML = r"""<!doctype html>
       $("connectCopyMcpBtn").addEventListener("click", () => copyText(state.guard && state.guard.mcp_url, " MCP 地址"));
       $("connectCopyPinBtn").addEventListener("click", copyPinSecurely);
       $("sugCopyPinBtn").addEventListener("click", copyPinSecurely);
-      $("sugCopyPromptBtn").addEventListener("click", () => copyText(state.prompts.gemini_system_prompt, " Gemini 连续工作指令"));
-      $("copySystemPromptBtn").addEventListener("click", () => copyText(state.prompts.gemini_system_prompt, " Gemini 连续工作指令"));
+      $("sugCopyPromptBtn").addEventListener("click", () => copyText($("geminiPromptEditor").value || state.prompts.gemini_system_prompt, " Gemini 全局协作指令"));
+      $("copySystemPromptBtn").addEventListener("click", () => copyText($("geminiPromptEditor").value || state.prompts.gemini_system_prompt, " Gemini 全局协作指令"));
+      $("geminiPromptEditor").addEventListener("input", () => {
+        state.promptDirty = true;
+        $("promptStatusNote").textContent = "有未保存修改，点击「保存指令」立即生效并同步进 MCP 协议。";
+      });
+      $("savePromptBtn").addEventListener("click", async () => {
+        const text = $("geminiPromptEditor").value;
+        try {
+          const res = await api("/api/local/instructions", {
+            method: "POST",
+            body: JSON.stringify({ text }),
+          });
+          state.prompts.gemini_system_prompt = res.gemini_system_prompt;
+          state.prompts.is_custom_prompt = !!res.is_custom_prompt;
+          state.promptDirty = false;
+          $("geminiPromptEditor").value = res.gemini_system_prompt;
+          renderGuardChrome();
+          toast("已保存自定义全局指令并同步到 MCP 协议");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+      $("resetPromptBtn").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/local/instructions", {
+            method: "POST",
+            body: JSON.stringify({ reset: true }),
+          });
+          state.prompts.gemini_system_prompt = res.gemini_system_prompt;
+          state.prompts.is_custom_prompt = false;
+          state.promptDirty = false;
+          $("geminiPromptEditor").value = res.gemini_system_prompt;
+          renderGuardChrome();
+          toast("已恢复默认全局指令");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
       $("copyHandoffBtn").addEventListener("click", () => copyText(state.prompts.active_handoff_prompt, "换窗交接单"));
       $("connectCopyHandoffBtn").addEventListener("click", () => copyText(state.prompts.active_handoff_prompt, "换窗交接单"));
       $("sugOpenActivityBtn").addEventListener("click", () => setView("activity"));
@@ -2456,13 +2879,18 @@ _CONSOLE_HTML = r"""<!doctype html>
         try {
           const res = await api("/api/local/steering", {
             method: "POST",
-            body: JSON.stringify({ text, create_task_if_empty: true }),
+            body: JSON.stringify({ text, mode: "auto", create_task_if_empty: true }),
           });
+          if (res.control) state.control = res.control;
           if (res.active_task) {
             state.activeTask = res.active_task;
             state.forceIdle = false;
           }
-          toast("已创建任务并排队指令，Gemini 下次工具调用自动接收");
+          toast(
+            res.note && res.note.mode === "pause"
+              ? "已识别叫停指令：锁定执行工具，等待 Gemini 回复"
+              : "已发送对话：Gemini 执行下一步前将先回复你"
+          );
           await loadInitialState();
         } catch (err) {
           toast(err.message);
@@ -2483,11 +2911,22 @@ _CONSOLE_HTML = r"""<!doctype html>
         if (!text) return;
         ta.value = "";
         try {
-          await api("/api/local/steering", {
+          const res = await api("/api/local/steering", {
             method: "POST",
-            body: JSON.stringify({ text, task_id: state.activeTask ? state.activeTask.task_id : null }),
+            body: JSON.stringify({
+              text,
+              mode: state.chatMode,
+              task_id: state.activeTask ? state.activeTask.task_id : null,
+            }),
           });
-          toast("实时纠偏指令已入队，Gemini 下次工具调用自动送达");
+          if (res.control) state.control = res.control;
+          toast(
+            res.note && res.note.mode === "pause"
+              ? "已触发急刹车并锁住执行工具，等待 Gemini 回复"
+              : (res.note && res.note.mode === "reply"
+                  ? "已发送必回对话：Gemini 下次工具调用前会先回复"
+                  : "已静默入队，将在下次工具返回时附带")
+          );
         } catch (err) {
           toast(err.message);
         }
@@ -2502,6 +2941,23 @@ _CONSOLE_HTML = r"""<!doctype html>
       });
 
       $("taskHistoryList").addEventListener("click", async (e) => {
+        const delBtn = e.target.closest("[data-delete-task]");
+        if (delBtn) {
+          e.stopPropagation();
+          const delId = delBtn.dataset.deleteTask;
+          try {
+            const res = await api("/api/local/tasks/" + encodeURIComponent(delId), { method: "DELETE" });
+            state.activeTask = res.active_task || null;
+            state.tasks = res.tasks || [];
+            state.prompts.active_handoff_prompt = res.active_handoff_prompt || "";
+            if (!state.activeTask) state.forceIdle = true;
+            renderAll();
+            toast("已删除任务记录");
+          } catch (err) {
+            toast(err.message);
+          }
+          return;
+        }
         const btn = e.target.closest("[data-task-id]");
         if (!btn) return;
         const tid = btn.dataset.taskId;
@@ -2512,6 +2968,19 @@ _CONSOLE_HTML = r"""<!doctype html>
           state.forceIdle = false;
           setView("workspace");
           renderAll();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+
+      $("clearCompletedTasksBtn").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/local/tasks?status=completed", { method: "DELETE" });
+          state.activeTask = res.active_task || null;
+          state.tasks = res.tasks || [];
+          if (!state.activeTask) state.forceIdle = true;
+          renderAll();
+          toast(res.removed ? ("已清理 " + res.removed + " 条已完成任务") : "没有可清理的已完成任务");
         } catch (err) {
           toast(err.message);
         }
