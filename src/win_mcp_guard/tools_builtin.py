@@ -1680,7 +1680,11 @@ class BuiltinToolset:
         return ToolOutput({"ok": True, "job_id": job_id, "stopped": True})
 
     def _job_cleanup(self, args: dict[str, Any]) -> ToolOutput:
-        job_id = args.get("job_id")
+        raw_job_id = args.get("job_id")
+        if isinstance(raw_job_id, str):
+            job_id: Any = raw_job_id.strip() or None
+        else:
+            job_id = raw_job_id
         with self._jobs_lock:
             if job_id is not None:
                 job = self._jobs.get(job_id)

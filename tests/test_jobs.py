@@ -85,6 +85,12 @@ async def test_cleanup_single_and_all_completed_jobs(tools: BuiltinToolset) -> N
     assert list(tools._jobs) == ["running"]
     assert (await tools.call("job_cleanup", {})).data["removed_count"] == 0
 
+    tools._jobs["third"] = make_job("third", 3.0)
+    result = await tools.call("job_cleanup", {"job_id": "   "})
+    assert not result.is_error
+    assert result.data == {"ok": True, "removed_count": 1}
+    assert list(tools._jobs) == ["running"]
+
 
 @pytest.mark.asyncio
 async def test_cleanup_rejects_running_and_not_yet_drained_jobs(tools: BuiltinToolset) -> None:
