@@ -70,7 +70,7 @@ LINK_REVOKE_TOOLS = frozenset({"link_revoke"})
 
 SHELL_COMMAND_TOOLS = frozenset({"run_shell", "job_start", "shell_start"})
 SHELL_INPUT_TOOLS = frozenset({"shell_send"})
-SHELL_STOP_TOOLS = frozenset({"shell_stop", "job_stop", "job_retry"})
+SHELL_STOP_TOOLS = frozenset({"shell_stop", "job_stop", "job_retry", "job_cleanup"})
 PYTHON_CODE_TOOLS = frozenset({"run_python"})
 GUI_MUTATION_TOOLS = frozenset({"gui_action"})
 BROWSER_INTERACT_TOOLS = frozenset({"browser_session", "browser_open", "browser_act", "browser_close"})
