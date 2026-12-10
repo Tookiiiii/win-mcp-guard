@@ -1,531 +1,216 @@
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import json
-import subprocess
-import sys
+import re
+import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Any
 
-from .policy import PolicyDecision
-
-ApprovalOutcome = Literal["allow_once", "allow_session", "allow_dir_session", "deny", "timeout"]
+from .clock import Clock, SYSTEM_CLOCK
 
 
-@dataclass(frozen=True)
-class ApprovalRequest:
-    request_id: str
-    tool_name: str
-    risk: str
-    rule_id: str
-    reason: str
-    summary: str
-    arguments_preview: str
-    timeout_s: int = 60
-    allow_session_option: bool = True
-    grant_dir_candidate: str | None = None
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 
 
-@dataclass(frozen=True)
-class ApprovalResult:
-    outcome: ApprovalOutcome
-    comment: str = ""
-    decided_by: str = "desktop_ui"
-
-    @property
-    def approved(self) -> bool:
-        return self.outcome in {"allow_once", "allow_session", "allow_dir_session"}
-
-
-def format_arguments_preview(arguments: dict[str, Any] | None, max_chars: int = 2400) -> str:
-    if not arguments:
-        return "{}"
-    try:
-        rendered = json.dumps(arguments, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        rendered = str(arguments)
-    if len(rendered) > max_chars:
-        rendered = rendered[:max_chars] + f"\n... (truncated, {len(rendered)} chars total)"
-    return rendered
-
-
-def show_tk_approval_dialog(
-    req: ApprovalRequest,
-    parent: Any | None = None,
-    cancel_event: threading.Event | None = None,
-) -> ApprovalResult:
-    """Render a dark-themed always-on-top Windows HITL approval dialog using tkinter.
-
-    When `parent` is provided, creates a modal Toplevel on the existing Tk root (safe on
-    the GUI main thread). When `parent` is None, creates a standalone Tk root.
-    """
-    import tkinter as tk
-    from tkinter import scrolledtext
-
-    standalone = parent is None
-    win = tk.Tk() if standalone else tk.Toplevel(parent)
-    win.title("WinMCP Guard — 高危操作审批")
-    win.configure(bg="#11161f")
-    win.attributes("-topmost", True)
-    win.resizable(True, True)
-    win.minsize(580, 420)
-
-    w, h = 680, 500
-    sw = win.winfo_screenwidth()
-    sh = win.winfo_screenheight()
-    x = max(24, (sw - w) // 2)
-    y = max(24, (sh - h) // 2)
-    win.geometry(f"{w}x{h}+{x}+{y}")
-
-    risk_colors = {
-        "critical": "#ff4d6d",
-        "high": "#ff9f1c",
-        "medium": "#38bdf8",
-        "low": "#34d399",
-    }
-    accent = risk_colors.get(req.risk, "#ff9f1c")
-
-    decision_box: dict[str, Any] = {"outcome": "deny", "comment": "Window closed by user"}
-    remaining = [max(5, int(req.timeout_s))]
-    closed = [False]
-
-    def finish(outcome: ApprovalOutcome, comment: str = "") -> None:
-        if closed[0]:
-            return
-        closed[0] = True
-        decision_box["outcome"] = outcome
-        decision_box["comment"] = comment
-        try:
-            win.grab_release()
-        except Exception:
-            pass
-        try:
-            win.destroy()
-        except Exception:
-            pass
-
-    # Top risk banner
-    banner = tk.Frame(win, bg=accent, height=6)
-    banner.pack(side="top", fill="x")
-
-    header = tk.Frame(win, bg="#11161f", padx=18, pady=12)
-    header.pack(side="top", fill="x")
-
-    title_row = tk.Frame(header, bg="#11161f")
-    title_row.pack(fill="x")
-    tk.Label(
-        title_row,
-        text=f"🛡️  [{req.risk.upper()}]  {req.tool_name}",
-        font=("Segoe UI", 13, "bold"),
-        fg="#f8fafc",
-        bg="#11161f",
-    ).pack(side="left")
-
-    timer_var = tk.StringVar(value=f"自动拒绝倒计时: {remaining[0]}s")
-    timer_label = tk.Label(
-        title_row,
-        textvariable=timer_var,
-        font=("Consolas", 10, "bold"),
-        fg=accent,
-        bg="#11161f",
-    )
-    timer_label.pack(side="right")
-
-    tk.Label(
-        header,
-        text=f"触发规则: {req.rule_id}   |   原因: {req.reason}",
-        font=("Segoe UI", 9),
-        fg="#cbd5e1",
-        bg="#11161f",
-        wraplength=630,
-        justify="left",
-        anchor="w",
-    ).pack(fill="x", pady=(6, 0))
-
-    # CRITICAL: Pack footer buttons FIRST with side="bottom" so ScrolledText can NEVER clip them!
-    footer = tk.Frame(win, bg="#161d29", padx=18, pady=14)
-    footer.pack(side="bottom", fill="x")
-
-    deny_btn = tk.Button(
-        footer,
-        text="❌ 拒绝 (Esc)",
-        command=lambda: finish("deny", "Denied by user"),
-        font=("Segoe UI", 10, "bold"),
-        bg="#dc2626",
-        fg="#ffffff",
-        activebackground="#b91c1c",
-        activeforeground="#ffffff",
-        relief="flat",
-        padx=18,
-        pady=8,
-        cursor="hand2",
-    )
-    deny_btn.pack(side="right", padx=(10, 0))
-
-    allow_btn = tk.Button(
-        footer,
-        text="✅ 放行本次 (Enter)",
-        command=lambda: finish("allow_once", "Approved once by user"),
-        font=("Segoe UI", 10, "bold"),
-        bg="#16a34a",
-        fg="#ffffff",
-        activebackground="#15803d",
-        activeforeground="#ffffff",
-        relief="flat",
-        padx=20,
-        pady=8,
-        cursor="hand2",
-    )
-    allow_btn.pack(side="right", padx=(10, 0))
-
-    if req.grant_dir_candidate and req.risk != "critical":
-        short_dir = req.grant_dir_candidate
-        if len(short_dir) > 34:
-            short_dir = "..." + short_dir[-31:]
-        dir_btn = tk.Button(
-            footer,
-            text=f"📂 本会话放行目录 ({short_dir})",
-            command=lambda: finish("allow_dir_session", f"Hot-granted directory: {req.grant_dir_candidate}"),
-            font=("Segoe UI", 9, "bold"),
-            bg="#1d4ed8",
-            fg="#ffffff",
-            activebackground="#1e40af",
-            activeforeground="#ffffff",
-            relief="flat",
-            padx=12,
-            pady=8,
-            cursor="hand2",
-        )
-        dir_btn.pack(side="left")
-    elif req.allow_session_option and req.risk != "critical":
-        session_btn = tk.Button(
-            footer,
-            text="⚡ 本会话放行此类",
-            command=lambda: finish("allow_session", "Approved for session by user"),
-            font=("Segoe UI", 9, "bold"),
-            bg="#1e293b",
-            fg="#93c5fd",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief="flat",
-            padx=14,
-            pady=8,
-            cursor="hand2",
-        )
-        session_btn.pack(side="left")
-
-    # Payload preview box packed AFTER footer so it fills remaining space cleanly
-    body = tk.Frame(win, bg="#11161f", padx=18, pady=6)
-    body.pack(side="top", fill="both", expand=True)
-
-    tk.Label(
-        body,
-        text="请求详情（请核对路径与命令）：",
-        font=("Segoe UI", 9, "bold"),
-        fg="#94a3b8",
-        bg="#11161f",
-        anchor="w",
-    ).pack(fill="x", pady=(0, 4))
-
-    preview = scrolledtext.ScrolledText(
-        body,
-        wrap="word",
-        height=11,
-        font=("Consolas", 9),
-        bg="#0b0f17",
-        fg="#e2e8f0",
-        insertbackground="#e2e8f0",
-        relief="flat",
-        borderwidth=1,
-        highlightthickness=1,
-        highlightbackground="#243044",
-    )
-    preview.pack(fill="both", expand=True)
-    preview.insert("1.0", req.arguments_preview)
-    preview.configure(state="disabled")
-
-    win.protocol("WM_DELETE_WINDOW", lambda: finish("deny", "Dialog dismissed"))
-    win.bind("<Escape>", lambda _e: finish("deny", "Denied via Escape"))
-    win.bind("<Return>", lambda _e: finish("allow_once", "Approved via Enter"))
-
-    def tick() -> None:
-        if closed[0]:
-            return
-        if cancel_event is not None and cancel_event.is_set():
-            finish("deny", "Resolved externally")
-            return
-        remaining[0] -= 1
-        if remaining[0] <= 0:
-            finish("timeout", f"Approval timed out after {req.timeout_s}s (fail-closed)")
-            return
-        timer_var.set(f"自动拒绝倒计时: {remaining[0]}s")
-        win.after(1000, tick)
-
-    def poll_cancel() -> None:
-        if closed[0]:
-            return
-        if cancel_event is not None and cancel_event.is_set():
-            finish("deny", "Resolved externally")
-            return
-        win.after(200, poll_cancel)
-
-    win.after(1000, tick)
-    if cancel_event is not None:
-        win.after(200, poll_cancel)
-    try:
-        win.lift()
-        win.focus_force()
-    except Exception:
-        pass
-
-    if standalone:
-        win.mainloop()
+def stable_hash(value: Any) -> str:
+    if isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     else:
-        win.grab_set()
-        win.wait_window()
-
-    return ApprovalResult(
-        outcome=decision_box["outcome"],
-        comment=decision_box["comment"],
-        decided_by="desktop_ui",
-    )
+        text = str(value)
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _run_subprocess_dialog(req: ApprovalRequest) -> ApprovalResult:
-    """Spawn a clean single-purpose tkinter process so Tk thread rules are never violated."""
-    payload = json.dumps(asdict(req), ensure_ascii=False)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "win_mcp_guard.approval"],
-            input=payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=req.timeout_s + 10,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return ApprovalResult(outcome="timeout", comment="Dialog process timed out (fail-closed)")
-    except OSError as exc:
-        return ApprovalResult(outcome="deny", comment=f"Failed to launch approval dialog: {exc}")
-
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return ApprovalResult(
-            outcome="deny",
-            comment=f"Approval dialog exited abnormally (code={proc.returncode})",
-        )
-    try:
-        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-        outcome = parsed.get("outcome", "deny")
-        if outcome not in {"allow_once", "allow_session", "allow_dir_session", "deny", "timeout"}:
-            outcome = "deny"
-        return ApprovalResult(
-            outcome=outcome,
-            comment=str(parsed.get("comment") or ""),
-            decided_by="desktop_ui",
-        )
-    except json.JSONDecodeError:
-        return ApprovalResult(outcome="deny", comment="Invalid JSON from approval dialog")
+def clean_preview(value: Any, limit: int = 8000) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+    text = _CONTROL_RE.sub("", text)
+    return text[:limit]
 
 
-ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalResult]]
+@dataclass
+class ApprovalTicket:
+    approval_id: str
+    session_id: str
+    workspace: str
+    tool: str
+    args_hash: str
+    risk: str
+    reason: str
+    preview: str
+    created_at: float
+    expires_at: float
+    decision: str = "pending"
+    decided_by: str = ""
+    comment: str = ""
 
-
-class ApprovalManager:
-    """Coordinates desktop HITL approval prompts, session grants, and pending status callbacks."""
-
-    def __init__(
-        self,
-        *,
-        timeout_s: int = 60,
-        handler: ApprovalHandler | None = None,
-        on_pending_change: Callable[[int], None] | None = None,
-    ):
-        self._timeout_s = max(5, timeout_s)
-        self._handler = handler
-        self._on_pending_change = on_pending_change
-        self._session_grants: set[tuple[str, str]] = set()
-        self._lock = threading.RLock()
-        self._pending_count = 0
-        self._seq = 0
-        self._pending_entries: dict[str, dict[str, Any]] = {}
-        self._pending_cancel_events: dict[str, threading.Event] = {}
-
-    def set_handler(self, handler: ApprovalHandler | None) -> None:
-        with self._lock:
-            self._handler = handler
-
-    def set_pending_listener(self, listener: Callable[[int], None] | None) -> None:
-        with self._lock:
-            self._on_pending_change = listener
-
-    def clear_session_grants(self) -> None:
-        with self._lock:
-            self._session_grants.clear()
+    def is_expired(self, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        return current >= self.expires_at
 
     @property
-    def pending_count(self) -> int:
-        with self._lock:
-            return self._pending_count
+    def expired(self) -> bool:
+        return self.is_expired()
 
-    def list_pending(self) -> list[dict[str, Any]]:
-        now = time.time()
-        with self._lock:
-            out: list[dict[str, Any]] = []
-            for entry in self._pending_entries.values():
-                req: ApprovalRequest = entry["request"]
-                deadline = float(entry["deadline"])
-                out.append({
-                    "request_id": req.request_id,
-                    "tool_name": req.tool_name,
-                    "risk": req.risk,
-                    "rule_id": req.rule_id,
-                    "reason": req.reason,
-                    "summary": req.summary,
-                    "arguments_preview": req.arguments_preview,
-                    "timeout_s": req.timeout_s,
-                    "remaining_s": max(0, int(round(deadline - now))),
-                    "allow_session_option": req.allow_session_option,
-                    "grant_dir_candidate": req.grant_dir_candidate,
-                })
-            return out
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "approval_id": self.approval_id,
+            "session_id": self.session_id,
+            "workspace": self.workspace,
+            "tool": self.tool,
+            "args_hash": self.args_hash,
+            "risk": self.risk,
+            "reason": self.reason,
+            "preview": self.preview,
+            "created_at": self.created_at,
+            "expires_at": time.time() + max(0.0, self.expires_at - time.monotonic()),
+            "decision": self.decision,
+            "decided_by": self.decided_by,
+            "comment": self.comment,
+        }
 
-    def get_cancel_event(self, request_id: str) -> threading.Event | None:
-        with self._lock:
-            return self._pending_cancel_events.get(request_id)
 
-    def resolve_pending(
-        self,
-        request_id: str,
-        outcome: ApprovalOutcome,
-        *,
-        comment: str = "",
-        decided_by: str = "web_console",
-    ) -> bool:
-        """Resolve an active pending approval from the local web console (closes any mirrored Tk popup)."""
-        with self._lock:
-            entry = self._pending_entries.get(request_id)
-            cancel_ev = self._pending_cancel_events.get(request_id)
-        if entry is None:
-            return False
-        if cancel_ev is not None:
-            cancel_ev.set()
-        loop: asyncio.AbstractEventLoop = entry["loop"]
-        fut: asyncio.Future[ApprovalResult] = entry["external_future"]
-        res = ApprovalResult(outcome=outcome, comment=comment, decided_by=decided_by)
+class ApprovalStore:
+    def __init__(self, ttl_s: int = 120, *, clock: Clock = SYSTEM_CLOCK):
+        self.ttl_s = max(1, int(ttl_s))
+        self.clock = clock
+        self._lock = threading.RLock()
+        self._tickets: dict[str, ApprovalTicket] = {}
+        self._approved: dict[tuple[str, str, str, str], ApprovalTicket] = {}
 
-        def _finish() -> None:
-            if not fut.done():
-                fut.set_result(res)
+    def _prune_locked(self) -> None:
+        now = self.clock.monotonic()
+        for key, ticket in list(self._tickets.items()):
+            if ticket.is_expired(now) and ticket.decision == "pending":
+                ticket.decision = "expired"
+            if ticket.is_expired(now) and ticket.decision != "pending":
+                # Keep decided tickets briefly for UI; approved grants are consumed on use.
+                if now - ticket.expires_at > 300:
+                    self._tickets.pop(key, None)
+        for key, ticket in list(self._approved.items()):
+            if ticket.is_expired(now):
+                self._approved.pop(key, None)
 
-        try:
-            loop.call_soon_threadsafe(_finish)
-            return True
-        except RuntimeError:
-            return False
-
-    def _bump_pending(self, delta: int) -> None:
-        with self._lock:
-            self._pending_count = max(0, self._pending_count + delta)
-            count = self._pending_count
-            cb = self._on_pending_change
-        if cb is not None:
-            try:
-                cb(count)
-            except Exception:
-                pass
-
-    async def request_approval(
+    def request(
         self,
         *,
-        tool_name: str,
+        session_id: str,
+        workspace: str,
+        tool: str,
         arguments: dict[str, Any] | None,
-        decision: PolicyDecision,
-        grant_dir_candidate: str | None = None,
-    ) -> ApprovalResult:
-        grant_key = (tool_name, decision.rule_id)
-        if decision.risk != "critical":
-            with self._lock:
-                if grant_key in self._session_grants:
-                    return ApprovalResult(
-                        outcome="allow_session",
-                        comment="Matched active session grant",
-                        decided_by="session_grant",
-                    )
-
+        risk: str,
+        reason: str,
+        preview: Any = None,
+    ) -> ApprovalTicket:
+        args_hash = stable_hash(arguments or {})
         with self._lock:
-            self._seq += 1
-            req_id = f"apr-{int(time.time())}-{self._seq}"
-            custom_handler = self._handler
-
-        req = ApprovalRequest(
-            request_id=req_id,
-            tool_name=tool_name,
-            risk=decision.risk,
-            rule_id=decision.rule_id,
-            reason=decision.reason,
-            summary=decision.summary,
-            arguments_preview=format_arguments_preview(arguments),
-            timeout_s=self._timeout_s,
-            allow_session_option=(decision.risk != "critical"),
-            grant_dir_candidate=grant_dir_candidate,
-        )
-
-        loop = asyncio.get_running_loop()
-        external_fut: asyncio.Future[ApprovalResult] = loop.create_future()
-        cancel_ev = threading.Event()
-        with self._lock:
-            self._pending_entries[req_id] = {
-                "request": req,
-                "deadline": time.time() + self._timeout_s,
-                "loop": loop,
-                "external_future": external_fut,
-            }
-            self._pending_cancel_events[req_id] = cancel_ev
-
-        self._bump_pending(1)
-        try:
-            if custom_handler is not None:
-                handler_task = asyncio.create_task(custom_handler(req))
-            else:
-                handler_task = asyncio.create_task(asyncio.to_thread(_run_subprocess_dialog, req))
-
-            done, pending = await asyncio.wait(
-                {handler_task, external_fut},
-                return_when=asyncio.FIRST_COMPLETED,
+            self._prune_locked()
+            for ticket in self._tickets.values():
+                if (
+                    ticket.decision == "pending"
+                    and ticket.session_id == session_id
+                    and ticket.workspace == workspace
+                    and ticket.tool == tool
+                    and ticket.args_hash == args_hash
+                ):
+                    return ticket
+            ticket = ApprovalTicket(
+                approval_id="approval-" + secrets.token_hex(8),
+                session_id=session_id,
+                workspace=workspace,
+                tool=tool,
+                args_hash=args_hash,
+                risk=risk,
+                reason=clean_preview(reason, 2000),
+                preview=clean_preview(preview if preview is not None else arguments),
+                created_at=time.time(),
+                expires_at=self.clock.monotonic() + self.ttl_s,
             )
-            if external_fut in done and not external_fut.cancelled():
-                cancel_ev.set()
-                result = external_fut.result()
-                for p in pending:
-                    p.cancel()
-            else:
-                result = handler_task.result()
-                if not external_fut.done():
-                    external_fut.cancel()
-        finally:
-            cancel_ev.set()
-            with self._lock:
-                self._pending_entries.pop(req_id, None)
-                self._pending_cancel_events.pop(req_id, None)
-            self._bump_pending(-1)
+            self._tickets[ticket.approval_id] = ticket
+            return ticket
 
-        if result.outcome == "allow_session" and decision.risk != "critical":
-            with self._lock:
-                self._session_grants.add(grant_key)
-        return result
+    def get(self, approval_id: str) -> ApprovalTicket | None:
+        with self._lock:
+            self._prune_locked()
+            return self._tickets.get(approval_id)
 
+    def pending(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            self._prune_locked()
+            return [
+                ticket.to_dict()
+                for ticket in self._tickets.values()
+                if ticket.decision == "pending" and (session_id is None or ticket.session_id == session_id)
+            ]
 
-def _cli_dialog_entry() -> None:
-    raw = sys.stdin.read()
-    data = json.loads(raw)
-    req = ApprovalRequest(**data)
-    res = show_tk_approval_dialog(req, parent=None)
-    print(json.dumps(asdict(res), ensure_ascii=False), flush=True)
+    def resolve(
+        self,
+        approval_id: str,
+        *,
+        approve: bool,
+        confirm: str = "",
+        decided_by: str = "local-console",
+        comment: str = "",
+    ) -> ApprovalTicket:
+        with self._lock:
+            self._prune_locked()
+            ticket = self._tickets.get(approval_id)
+            if ticket is None:
+                raise KeyError("approval not found")
+            if ticket.is_expired(self.clock.monotonic()):
+                ticket.decision = "expired"
+                raise TimeoutError("approval expired")
+            if ticket.decision != "pending":
+                raise RuntimeError("approval already decided")
+            if approve and ticket.risk in {"high", "critical"} and confirm.strip().upper() != "CONFIRM":
+                raise ValueError('high-risk approval requires confirm="CONFIRM"')
+            ticket.decision = "approved" if approve else "denied"
+            ticket.decided_by = decided_by
+            ticket.comment = clean_preview(comment, 2000)
+            if approve:
+                key = (ticket.session_id, ticket.workspace, ticket.tool, ticket.args_hash)
+                self._approved[key] = ticket
+            return ticket
 
+    def consume_ticket(self, approval_id: str) -> bool:
+        with self._lock:
+            ticket = self._tickets.pop(approval_id, None)
+            if ticket is None or ticket.decision != "approved":
+                return False
+            for key, approved in list(self._approved.items()):
+                if approved.approval_id == approval_id:
+                    self._approved.pop(key, None)
+            return True
 
-if __name__ == "__main__":
-    _cli_dialog_entry()
+    def consume_match(
+        self,
+        *,
+        session_id: str,
+        workspace: str,
+        tool: str,
+        arguments: dict[str, Any] | None,
+    ) -> bool:
+        key = (session_id, workspace, tool, stable_hash(arguments or {}))
+        with self._lock:
+            self._prune_locked()
+            ticket = self._approved.get(key)
+            if ticket is None or ticket.decision != "approved" or ticket.is_expired(self.clock.monotonic()):
+                return False
+            self._approved.pop(key, None)
+            self._tickets.pop(ticket.approval_id, None)
+            return True
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._tickets.clear()
+            self._approved.clear()
+
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            for key, ticket in list(self._tickets.items()):
+                if ticket.session_id == session_id:
+                    self._tickets.pop(key, None)
+            for key in list(self._approved):
+                if key[0] == session_id:
+                    self._approved.pop(key, None)

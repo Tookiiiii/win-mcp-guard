@@ -1,1265 +1,479 @@
 from __future__ import annotations
 
 import json
-import re
-import secrets
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
-
-StepStatus = Literal["pending", "in_progress", "done", "blocked", "skipped"]
-TaskStatus = Literal["active", "paused", "completed", "archived"]
-EntryKind = Literal["plan", "progress", "checkpoint", "blocker", "complete", "user_note", "ai_reply", "system"]
-SteeringMode = Literal["whisper", "reply", "pause"]
-
-_VALID_STEP_STATUSES = frozenset({"pending", "in_progress", "done", "blocked", "skipped"})
-_VALID_ENTRY_KINDS = frozenset({"plan", "progress", "checkpoint", "blocker", "complete", "user_note", "ai_reply", "system"})
-_VALID_STEERING_MODES = frozenset({"whisper", "reply", "pause"})
-_GATE_EXEMPT_TOOLS = frozenset({
-    "console_say",
-    "task_begin",
-    "task_report",
-    "task_context",
-    "desktop_notify",
-    "machine_profile",
-})
-_STOP_INTENT_RE = re.compile(
-    r"(?:停下|停一下|停止|暂停|别做了|别干了|先别做|先停|打住|中断|终止任务|先暂停|不要继续|"
-    r"\b(?:stop|pause|halt|abort|cancel\s+task|wait\s+stop)\b)",
-    re.IGNORECASE,
-)
-_NUDGE_INTERVAL = 4
-_MAX_TASKS = 40
-_MAX_ENTRIES_PER_TASK = 120
-_MAX_SPILLOVER_FILES = 40
+from typing import Any
 
 
-def detect_stop_intent(text: str) -> bool:
-    return bool(_STOP_INTENT_RE.search(text or ""))
+def _now() -> float:
+    return time.time()
+
+
+def _string_list(value: Any, *, max_items: int = 100) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in result:
+            result.append(text)
+        if len(result) >= max_items:
+            break
+    return result
 
 
 @dataclass
 class TaskStep:
-    title: str
-    status: StepStatus = "pending"
-    note: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"title": self.title, "status": self.status, "note": self.note}
-
-    @classmethod
-    def from_raw(cls, raw: Any) -> TaskStep | None:
-        if isinstance(raw, str):
-            title = raw.strip()
-            return cls(title=title) if title else None
-        if isinstance(raw, dict):
-            title = str(raw.get("title") or raw.get("name") or "").strip()
-            if not title:
-                return None
-            st = str(raw.get("status") or "pending").strip().lower()
-            if st not in _VALID_STEP_STATUSES:
-                st = "pending"
-            note = str(raw.get("note") or "").strip()
-            return cls(title=title, status=st, note=note)  # type: ignore[arg-type]
-        return None
-
-
-@dataclass
-class TaskProgressEntry:
-    entry_id: str
-    timestamp: float
-    kind: EntryKind
-    phase: str
-    message: str
-    delivered: bool = True
-    delivered_via_tool: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "entry_id": self.entry_id,
-            "timestamp": self.timestamp,
-            "kind": self.kind,
-            "phase": self.phase,
-            "message": self.message,
-            "delivered": self.delivered,
-            "delivered_via_tool": self.delivered_via_tool,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TaskProgressEntry:
-        kind = str(data.get("kind") or "progress")
-        if kind not in _VALID_ENTRY_KINDS:
-            kind = "progress"
-        return cls(
-            entry_id=str(data.get("entry_id") or secrets.token_hex(4)),
-            timestamp=float(data.get("timestamp") or time.time()),
-            kind=kind,  # type: ignore[arg-type]
-            phase=str(data.get("phase") or ""),
-            message=str(data.get("message") or ""),
-            delivered=bool(data.get("delivered", True)),
-            delivered_via_tool=str(data.get("delivered_via_tool") or ""),
-        )
-
-
-@dataclass
-class SteeringNote:
-    note_id: str
-    timestamp: float
+    index: int
     text: str
-    task_id: str | None = None
-    mode: SteeringMode = "whisper"
-    delivered: bool = False
-    replied: bool = False
-    delivered_at: float | None = None
-    delivered_via_tool: str = ""
+    status: str = "pending"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"index": self.index, "text": self.text, "status": self.status}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SteeringNote:
-        mode = str(data.get("mode") or "whisper").strip().lower()
-        if mode not in _VALID_STEERING_MODES:
-            mode = "whisper"
-        return cls(
-            note_id=str(data.get("note_id") or secrets.token_hex(4)),
-            timestamp=float(data.get("timestamp") or time.time()),
-            text=str(data.get("text") or ""),
-            task_id=data.get("task_id") if isinstance(data.get("task_id"), str) else None,
-            mode=mode,  # type: ignore[arg-type]
-            delivered=bool(data.get("delivered", False)),
-            replied=bool(data.get("replied", False)),
-            delivered_at=float(data["delivered_at"]) if data.get("delivered_at") is not None else None,
-            delivered_via_tool=str(data.get("delivered_via_tool") or ""),
-        )
+    def from_raw(cls, raw: Any) -> "TaskStep | None":
+        if isinstance(raw, str):
+            return cls(0, raw)
+        if not isinstance(raw, dict):
+            return None
+        try:
+            index = int(raw.get("index", 0))
+        except (TypeError, ValueError):
+            index = 0
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            return None
+        return cls(index, text, str(raw.get("status") or "pending"))
 
 
 @dataclass
 class TaskRecord:
     task_id: str
+    session_id: str
     title: str
     goal: str
-    workspace: str = ""
-    status: TaskStatus = "active"
+    workspace: str
     focus: str = ""
     steps: list[TaskStep] = field(default_factory=list)
-    key_facts: list[str] = field(default_factory=list)
-    ruled_out: list[str] = field(default_factory=list)
+    status: str = "active"
+    progress: str = ""
+    facts: list[str] = field(default_factory=list)
+    dead_ends: list[str] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
-    touched_files: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
     next_action: str = ""
-    entries: list[TaskProgressEntry] = field(default_factory=list)
-    created_at: float = field(default_factory=time.time)
-    updated_at: float = field(default_factory=time.time)
-    completed_at: float | None = None
-    tool_calls_count: int = 0
-
-    def progress_summary(self) -> dict[str, int]:
-        total = len(self.steps)
-        done = sum(1 for s in self.steps if s.status == "done")
-        in_progress = sum(1 for s in self.steps if s.status == "in_progress")
-        blocked = sum(1 for s in self.steps if s.status == "blocked")
-        return {
-            "total": total,
-            "done": done,
-            "in_progress": in_progress,
-            "blocked": blocked,
-            "percent": int(round((done / total) * 100)) if total else (100 if self.status == "completed" else 0),
-        }
+    created_at: float = field(default_factory=_now)
+    updated_at: float = field(default_factory=_now)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
+            "session_id": self.session_id,
             "title": self.title,
             "goal": self.goal,
             "workspace": self.workspace,
-            "status": self.status,
             "focus": self.focus,
-            "steps": [s.to_dict() for s in self.steps],
-            "progress": self.progress_summary(),
-            "key_facts": list(self.key_facts),
-            "ruled_out": list(self.ruled_out),
-            "decisions": list(self.decisions),
-            "touched_files": list(self.touched_files),
-            "blockers": list(self.blockers),
+            "steps": [step.to_dict() for step in self.steps],
+            "status": self.status,
+            "progress": self.progress,
+            "facts": self.facts,
+            "dead_ends": self.dead_ends,
+            "decisions": self.decisions,
+            "files": self.files,
+            "blockers": self.blockers,
             "next_action": self.next_action,
-            "entries": [e.to_dict() for e in self.entries],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "completed_at": self.completed_at,
-            "tool_calls_count": self.tool_calls_count,
         }
+
+    def to_ui_dict(self) -> dict[str, Any]:
+        data = self.to_dict()
+        steps = data["steps"]
+        done = sum(1 for step in steps if step["status"] == "done")
+        total = len(steps)
+        data["steps"] = [
+            {"title": step["text"], "status": step["status"], "note": ""}
+            for step in steps
+        ]
+        data["progress"] = {
+            "done": done,
+            "total": total,
+            "percent": int(done * 100 / total) if total else (100 if self.status == "completed" else 0),
+        }
+        data["key_facts"] = data.pop("facts")
+        data["ruled_out"] = data.pop("dead_ends")
+        data["touched_files"] = data.pop("files")
+        data["entries"] = []
+        data["tool_calls_count"] = 0
+        return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TaskRecord:
+    def from_dict(cls, data: dict[str, Any]) -> "TaskRecord | None":
+        task_id = str(data.get("task_id") or "").strip()
+        session_id = str(data.get("session_id") or "").strip()
+        title = str(data.get("title") or "").strip()
+        if not task_id or not title:
+            return None
         steps: list[TaskStep] = []
-        for raw_step in data.get("steps") or []:
-            st = TaskStep.from_raw(raw_step)
-            if st is not None:
-                steps.append(st)
-        entries = [
-            TaskProgressEntry.from_dict(item)
-            for item in (data.get("entries") or [])
-            if isinstance(item, dict)
-        ]
-        status = str(data.get("status") or "active")
-        if status not in {"active", "paused", "completed", "archived"}:
-            status = "active"
+        for raw in data.get("steps") or []:
+            step = TaskStep.from_raw(raw)
+            if step:
+                step.index = len(steps)
+                steps.append(step)
         return cls(
-            task_id=str(data.get("task_id") or f"t-{secrets.token_hex(3)}"),
-            title=str(data.get("title") or "Untitled Task"),
+            task_id=task_id,
+            session_id=session_id,
+            title=title,
             goal=str(data.get("goal") or ""),
             workspace=str(data.get("workspace") or ""),
-            status=status,  # type: ignore[arg-type]
             focus=str(data.get("focus") or ""),
             steps=steps,
-            key_facts=[str(x) for x in (data.get("key_facts") or []) if str(x).strip()],
-            ruled_out=[str(x) for x in (data.get("ruled_out") or []) if str(x).strip()],
-            decisions=[str(x) for x in (data.get("decisions") or []) if str(x).strip()],
-            touched_files=[str(x) for x in (data.get("touched_files") or []) if str(x).strip()],
-            blockers=[str(x) for x in (data.get("blockers") or []) if str(x).strip()],
+            status=str(data.get("status") or "active"),
+            progress=str(data.get("progress") or ""),
+            facts=_string_list(data.get("facts")),
+            dead_ends=_string_list(data.get("dead_ends")),
+            decisions=_string_list(data.get("decisions")),
+            files=_string_list(data.get("files")),
+            blockers=_string_list(data.get("blockers")),
             next_action=str(data.get("next_action") or ""),
-            entries=entries[-_MAX_ENTRIES_PER_TASK:],
-            created_at=float(data.get("created_at") or time.time()),
-            updated_at=float(data.get("updated_at") or time.time()),
-            completed_at=float(data["completed_at"]) if data.get("completed_at") is not None else None,
-            tool_calls_count=int(data.get("tool_calls_count") or 0),
+            created_at=float(data.get("created_at") or _now()),
+            updated_at=float(data.get("updated_at") or _now()),
         )
 
 
-def _merge_unique(target: list[str], additions: list[str] | str | None, max_items: int) -> None:
-    if not additions:
-        return
-    items = [additions] if isinstance(additions, str) else list(additions)
-    existing = set(target)
-    for raw in items:
-        text = str(raw).strip()
-        if not text or text in existing:
-            continue
-        target.append(text)
-        existing.add(text)
-    if len(target) > max_items:
-        del target[:-max_items]
-
-
-def build_mcp_server_instructions() -> str:
-    """Protocol-level instructions injected in MCP `initialize` for fast, continuous multi-step work."""
-    return (
-        "WinMCP Guard Fast Continuous Work, Live Console Chat & Interrupt Protocol:\n"
-        "1. Speed & minimal round-trips: Batch multi-file reads via `file_read(paths=[...])`, and combine multi-step "
-        "inspection/transforms into a single `run_python` script. NEVER rewrite >200-line documents verbatim via `file_write` "
-        "— process existing files locally with `run_python` instead.\n"
-        "2. Multi-step tasks (3+ calls): Call `task_begin` once to register goal & steps, and call `task_report` after each "
-        "wave with a brief Chinese update, step statuses, facts, and ruled-out paths.\n"
-        "3. Live console chat: Call `console_say(message=...)` to speak directly to the user in the local desktop console. "
-        "When a tool returns [LIVE USER MESSAGE], [USER PAUSED TASK], or `_console_user_notes`, respond immediately via `console_say`; "
-        "if paused, STOP calling execution tools so you also respond in web chat.\n"
-        "4. Continuity: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
-        "If large output spills to `state/spillover/...`, inspect only needed line ranges with `file_read`/`file_grep`."
-    )
-
-
-def build_gemini_user_prompt_snippet() -> str:
-    """Default editable global collaboration prompt for Gemini Web."""
-    return (
-        "你通过 WinMCP Guard 连接我的本地 Windows 电脑执行任务。请严格遵守以下高效连续工作与实时对话习惯：\n"
-        "1. 高速省轮次：读多个文件优先用 `file_read(paths=[...])` 一次读完；批量排查、文本清洗、排版或转 PDF 优先写一小段 `run_python` 在本地毫秒级完成，严禁靠嘴逐字重写超过 200 行的大文件塞进 `file_write`。\n"
-        "2. 任务看板与边做边汇报：多步骤任务先调用 `task_begin` 建目标和步骤，接续旧活先调 `task_context(action=\"resume\")`；每推进一轮或遇卡点立刻用 `task_report` 发 1~3 句中文进度；想直接对我说话或答疑时随时调 `console_say` 弹气泡。\n"
-        "3. 实时对讲与叫停：如果工具返回 `[WinMCP Guard LIVE USER MESSAGE]` 或 `[WinMCP Guard USER PAUSED TASK]`，请立刻先调 `console_say` 正面回复我；如果是叫停/切换话题，回复完立即停手并直接在网页主框与我沟通。\n"
-        "4. 保持轻上下文：长输出若落盘到 `state/spillover/...`，用 `file_grep` 或带 `start_line`/`end_line` 的 `file_read` 按需翻看；阶段收尾调 `task_context(action=\"checkpoint\")` 或 `complete`。"
-    )
-
-
-class TaskContinuityStore:
-    """Persistent task board, live progress stream, handoff snapshot builder, and steering queue."""
-
+class TaskStore:
     def __init__(self, state_dir: Path):
-        self._state_dir = state_dir
-        self._tasks_dir = state_dir / "tasks"
-        self._spillover_dir = state_dir / "spillover"
-        self._tasks_dir.mkdir(parents=True, exist_ok=True)
-        self._spillover_dir.mkdir(parents=True, exist_ok=True)
-        self._state_file = self._tasks_dir / "tasks_state.json"
-        self._handoff_file = self._tasks_dir / "active_handoff.md"
-        self._custom_prompt_file = self._tasks_dir / "custom_instructions.txt"
-
+        self.state_file = state_dir / "tasks" / "tasks_state.json"
+        self.handoffs_dir = state_dir / "tasks" / "handoffs"
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.handoffs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tasks: dict[str, TaskRecord] = {}
-        self._active_task_id: str | None = None
-        self._steering_notes: list[SteeringNote] = []
-        self._ai_paused: bool = False
-        self._pause_reason: str = ""
-        self._paused_at: float | None = None
-        self._unreported_tool_streak: int = 0
-        self._listeners: list[Callable[[dict[str, Any]], None]] = []
-
+        self._custom_instructions = ""
         self._load()
 
-    @property
-    def spillover_dir(self) -> Path:
-        return self._spillover_dir
-
-    def subscribe(self, callback: Callable[[dict[str, Any]], None]) -> None:
-        with self._lock:
-            if callback not in self._listeners:
-                self._listeners.append(callback)
-
-    def unsubscribe(self, callback: Callable[[dict[str, Any]], None]) -> None:
-        with self._lock:
-            if callback in self._listeners:
-                self._listeners.remove(callback)
-
-    def _emit_change(self, event_type: str, payload: dict[str, Any]) -> None:
-        with self._lock:
-            listeners = list(self._listeners)
-        msg = {"type": event_type, "timestamp": time.time(), **payload}
-        for cb in listeners:
-            try:
-                cb(msg)
-            except Exception:
-                pass
-
     def _load(self) -> None:
-        if not self._state_file.exists():
+        if not self.state_file.exists():
             return
         try:
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
         except Exception:
-            return
-        with self._lock:
-            self._tasks.clear()
-            for item in raw.get("tasks") or []:
-                if isinstance(item, dict):
-                    rec = TaskRecord.from_dict(item)
-                    self._tasks[rec.task_id] = rec
-            active_id = raw.get("active_task_id")
-            self._active_task_id = active_id if isinstance(active_id, str) and active_id in self._tasks else None
-            self._steering_notes = [
-                SteeringNote.from_dict(n)
-                for n in (raw.get("steering_notes") or [])
-                if isinstance(n, dict)
-            ][-100:]
-            self._ai_paused = bool(raw.get("ai_paused", False))
-            self._pause_reason = str(raw.get("pause_reason") or "")
-            self._paused_at = float(raw["paused_at"]) if raw.get("paused_at") is not None else None
-
-    def _save_locked(self) -> None:
-        # Keep bounded task history (most recently updated first)
-        if len(self._tasks) > _MAX_TASKS:
-            ordered = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-            keep_ids = {t.task_id for t in ordered[:_MAX_TASKS]}
-            if self._active_task_id:
-                keep_ids.add(self._active_task_id)
-            for tid in list(self._tasks.keys()):
-                if tid not in keep_ids:
-                    self._tasks.pop(tid, None)
-
-        ordered_tasks = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-        payload = {
-            "active_task_id": self._active_task_id,
-            "ai_paused": self._ai_paused,
-            "pause_reason": self._pause_reason,
-            "paused_at": self._paused_at,
-            "tasks": [t.to_dict() for t in ordered_tasks],
-            "steering_notes": [n.to_dict() for n in self._steering_notes[-100:]],
-        }
-        tmp = self._state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._state_file)
-
-        # Also maintain a readable Markdown handoff sheet for the active task
-        active = self._tasks.get(self._active_task_id) if self._active_task_id else None
-        if active is not None:
             try:
-                self._handoff_file.write_text(self._render_handoff_markdown_locked(active), encoding="utf-8")
+                self.state_file.replace(self.state_file.with_suffix(".broken"))
             except OSError:
                 pass
+            return
+        if not isinstance(raw, dict):
+            return
+        self._custom_instructions = str(raw.get("custom_instructions") or "")
+        records = raw.get("tasks")
+        if not isinstance(records, dict):
+            return
+        for value in records.values():
+            if not isinstance(value, dict):
+                continue
+            task = TaskRecord.from_dict(value)
+            if task:
+                # An MCP session never survives a server restart.
+                task.session_id = ""
+                self._tasks[task.task_id] = task
 
-    def _render_handoff_markdown_locked(self, task: TaskRecord) -> str:
-        prog = task.progress_summary()
+    def _save_locked(self) -> None:
+        payload = {
+            "version": 1,
+            "custom_instructions": self._custom_instructions,
+            "tasks": {task_id: task.to_dict() for task_id, task in self._tasks.items()},
+        }
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.state_file)
+        active_names: set[str] = set()
+        for task in self._tasks.values():
+            if task.status == "active":
+                active_names.add(self._handoff_path(task).name)
+                self._write_handoff_locked(task)
+            else:
+                self._handoff_path(task).unlink(missing_ok=True)
+        for old in self.handoffs_dir.glob("*.md"):
+            if old.name not in active_names:
+                old.unlink(missing_ok=True)
+
+    def _handoff_text(self, task: TaskRecord) -> str:
         lines = [
-            f"# 任务交接快照：{task.title}",
-            f"- **Task ID**: `{task.task_id}`",
-            f"- **状态**: `{task.status}` ({prog['done']}/{prog['total']} 步完成)",
+            f"# {task.title}",
+            "",
+            f"- Task: `{task.task_id}`",
+            f"- Status: {task.status}",
+            f"- Workspace: `{task.workspace}`",
+            f"- Goal: {task.goal}",
+            f"- Focus: {task.focus or '-'}",
+            f"- Progress: {task.progress or '-'}",
+            f"- Next: {task.next_action or '-'}",
+            "",
+            "## Steps",
         ]
-        if task.workspace:
-            lines.append(f"- **工作目录**: `{task.workspace}`")
-        if task.goal:
-            lines.append(f"- **总目标**: {task.goal}")
-        if task.focus:
-            lines.append(f"- **当前焦点**: {task.focus}")
+        for step in task.steps:
+            lines.append(f"{step.index + 1}. [{step.status}] {step.text}")
+        for name, values in (
+            ("Facts", task.facts),
+            ("Dead ends", task.dead_ends),
+            ("Decisions", task.decisions),
+            ("Files", task.files),
+            ("Blockers", task.blockers),
+        ):
+            lines += ["", f"## {name}"]
+            lines += [f"- {value}" for value in values] or ["-"]
+        lines += [
+            "",
+            f'> Continue this task with `task_context(Action="resume", TaskId="{task.task_id}")`, then report progress with `task_report`.',
+        ]
+        return "\n".join(lines) + "\n"
 
-        if task.steps:
-            lines.append("\n## 步骤进度")
-            icons = {"done": "[x]", "in_progress": "[~]", "blocked": "[!]", "skipped": "[-]", "pending": "[ ]"}
-            for i, s in enumerate(task.steps, 1):
-                note_part = f" — {s.note}" if s.note else ""
-                lines.append(f"{i}. {icons.get(s.status, '[ ]')} {s.title}{note_part}")
+    def _handoff_path(self, task: TaskRecord) -> Path:
+        safe_id = "".join(ch for ch in task.task_id if ch.isalnum() or ch in "-_")[:80] or "task"
+        return self.handoffs_dir / f"{safe_id}.md"
 
-        if task.key_facts:
-            lines.append("\n## 已验证的关键事实")
-            for f in task.key_facts[-12:]:
-                lines.append(f"- {f}")
+    def _write_handoff_locked(self, task: TaskRecord) -> None:
+        self._handoff_path(task).write_text(self._handoff_text(task), encoding="utf-8")
 
-        if task.ruled_out:
-            lines.append("\n## 已排除的假设/弯路")
-            for r in task.ruled_out[-8:]:
-                lines.append(f"- {r}")
+    def handoff(self, task: TaskRecord) -> str:
+        return self._handoff_text(task)
 
-        if task.decisions:
-            lines.append("\n## 已确认决策")
-            for d in task.decisions[-8:]:
-                lines.append(f"- {d}")
+    def _active_locked(self, session_id: str | None = None) -> TaskRecord | None:
+        candidates = [t for t in self._tasks.values() if t.status == "active" and (session_id is None or t.session_id == session_id)]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda t: t.updated_at)
 
-        if task.touched_files:
-            lines.append("\n## 已涉及/修改文件")
-            for p in task.touched_files[-16:]:
-                lines.append(f"- `{p}`")
-
-        if task.blockers:
-            lines.append("\n## 当前卡点")
-            for b in task.blockers[-6:]:
-                lines.append(f"- {b}")
-
-        if task.next_action:
-            lines.append(f"\n## 建议下一步\n{task.next_action}")
-
-        recent_progress = [e for e in task.entries if e.kind in {"progress", "checkpoint", "blocker", "user_note"}][-5:]
-        if recent_progress:
-            lines.append("\n## 最近进展摘录")
-            for e in recent_progress:
-                ts = time.strftime("%H:%M:%S", time.localtime(e.timestamp))
-                prefix = "用户插话" if e.kind == "user_note" else (e.phase or e.kind)
-                lines.append(f"- [{ts}] **{prefix}**: {e.message}")
-
-        lines.append(
-            f"\n> 请先调用 `task_context(action=\"resume\", task_id=\"{task.task_id}\")` 接续以上工作，并继续按阶段调用 `task_report` 实时汇报进度。"
-        )
-        return "\n".join(lines).strip() + "\n"
-
-    def begin_task(
+    def begin(
         self,
+        session_id: str,
         *,
         title: str,
-        goal: str = "",
-        steps: list[Any] | None = None,
+        goal: str,
+        steps: Any = None,
         workspace: str = "",
         focus: str = "",
         task_id: str | None = None,
-    ) -> dict[str, Any]:
-        clean_title = title.strip() or "未命名长任务"
-        clean_goal = goal.strip() or clean_title
-        parsed_steps: list[TaskStep] = []
-        for raw in steps or []:
-            st = TaskStep.from_raw(raw)
-            if st is not None:
-                parsed_steps.append(st)
-        if parsed_steps and not any(s.status == "in_progress" for s in parsed_steps):
-            if parsed_steps[0].status == "pending":
-                parsed_steps[0].status = "in_progress"
-
-        now = time.time()
+    ) -> TaskRecord:
+        title = title.strip()
+        if not title:
+            raise ValueError("Title is required")
         with self._lock:
-            # Pause previous active task if starting a distinct new one
-            if self._active_task_id and self._active_task_id != task_id:
-                prev = self._tasks.get(self._active_task_id)
-                if prev is not None and prev.status == "active":
-                    prev.status = "paused"
-                    prev.updated_at = now
-
-            if task_id and task_id in self._tasks:
-                rec = self._tasks[task_id]
-                rec.title = clean_title
-                rec.goal = clean_goal
-                if workspace.strip():
-                    rec.workspace = workspace.strip()
-                if parsed_steps:
-                    rec.steps = parsed_steps
-                rec.status = "active"
-                rec.focus = focus.strip() or rec.focus or (parsed_steps[0].title if parsed_steps else clean_title)
-                rec.updated_at = now
-                rec.completed_at = None
-            else:
-                tid = task_id.strip() if task_id and task_id.strip() else (
-                    f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
-                )
-                rec = TaskRecord(
-                    task_id=tid,
-                    title=clean_title,
-                    goal=clean_goal,
-                    workspace=workspace.strip(),
-                    status="active",
-                    focus=focus.strip() or (parsed_steps[0].title if parsed_steps else clean_title),
-                    steps=parsed_steps,
-                    created_at=now,
-                    updated_at=now,
-                )
-                self._tasks[tid] = rec
-
-            rec.entries.append(
-                TaskProgressEntry(
-                    entry_id=secrets.token_hex(4),
-                    timestamp=now,
-                    kind="plan",
-                    phase=rec.focus,
-                    message=f"已建立任务计划：{rec.goal}" + (f"（共 {len(rec.steps)} 步）" if rec.steps else ""),
-                )
+            existing = self._tasks.get(task_id or "")
+            if existing and existing.session_id != session_id:
+                raise PermissionError("task belongs to another session")
+            steps_list: list[TaskStep] = []
+            raw_steps = steps if isinstance(steps, list) else ([steps] if isinstance(steps, str) else [])
+            for raw in raw_steps:
+                step = TaskStep.from_raw(raw)
+                if step:
+                    step.index = len(steps_list)
+                    steps_list.append(step)
+            task = existing or TaskRecord(
+                task_id=task_id or "task-" + uuid.uuid4().hex[:12],
+                session_id=session_id,
+                title=title,
+                goal=goal,
+                workspace=workspace,
             )
-            self._active_task_id = rec.task_id
+            task.title = title
+            task.goal = goal
+            task.workspace = workspace or task.workspace
+            task.focus = focus or task.focus
+            if steps_list:
+                task.steps = steps_list
+            task.status = "active"
+            task.updated_at = _now()
+            self._tasks[task.task_id] = task
             self._save_locked()
-            snapshot = rec.to_dict()
+            return task
 
-        self._emit_change("task_updated", {"task": snapshot, "active_task_id": snapshot["task_id"]})
-        return snapshot
-
-    def report_progress(
+    def report(
         self,
+        session_id: str,
         *,
-        report: str = "",
-        focus: str = "",
-        steps: list[Any] | None = None,
-        step_index: int | None = None,
-        step_status: str | None = None,
-        step_note: str | None = None,
-        facts: list[str] | str | None = None,
-        ruled_out: list[str] | str | None = None,
-        decisions: list[str] | str | None = None,
-        touched_files: list[str] | str | None = None,
-        blockers: list[str] | str | None = None,
-        clear_blockers: bool = False,
+        task_id: str,
+        step_index: Any = None,
+        progress: str = "",
+        focus: str | None = None,
+        steps: Any = None,
+        facts: Any = None,
+        dead_ends: Any = None,
+        decisions: Any = None,
+        files: Any = None,
+        blockers: Any = None,
         next_action: str | None = None,
-        kind: str = "progress",
-        task_id: str | None = None,
-    ) -> dict[str, Any]:
-        now = time.time()
-        entry_kind: EntryKind = kind if kind in _VALID_ENTRY_KINDS else "progress"  # type: ignore[assignment]
-
+    ) -> TaskRecord:
         with self._lock:
-            target_id = task_id or self._active_task_id
-            rec = self._tasks.get(target_id) if target_id else None
-            if rec is None:
-                # Auto-create an active task so reporting never fails mid-flight
-                auto_title = focus.strip() or (report.strip()[:48] if report.strip() else "进行中的连续任务")
-                tid = f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
-                rec = TaskRecord(
-                    task_id=tid,
-                    title=auto_title,
-                    goal=report.strip() or auto_title,
-                    status="active",
-                    focus=focus.strip() or auto_title,
-                    created_at=now,
-                    updated_at=now,
-                )
-                self._tasks[tid] = rec
-                self._active_task_id = tid
-
-            if rec.status == "paused":
-                rec.status = "active"
-                self._active_task_id = rec.task_id
-
-            if focus.strip():
-                rec.focus = focus.strip()
-
+            task = self._tasks.get(task_id)
+            if task is None or task.session_id != session_id:
+                raise KeyError("task not found")
+            if step_index is not None:
+                try:
+                    index = int(step_index)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("StepIndex must be an integer") from exc
+                if index < 0 or index >= len(task.steps):
+                    raise ValueError("StepIndex is out of range")
+                task.steps[index].status = "done"
+                if index + 1 < len(task.steps):
+                    task.steps[index + 1].status = "in_progress"
+            if progress:
+                task.progress = str(progress)
+            if focus is not None:
+                task.focus = str(focus)
             if steps is not None:
-                parsed: list[TaskStep] = []
-                for raw in steps:
-                    st = TaskStep.from_raw(raw)
-                    if st is not None:
-                        parsed.append(st)
-                if parsed:
-                    rec.steps = parsed
-            elif step_index is not None and 1 <= step_index <= len(rec.steps):
-                target_step = rec.steps[step_index - 1]
-                if step_status and step_status.strip().lower() in _VALID_STEP_STATUSES:
-                    target_step.status = step_status.strip().lower()  # type: ignore[assignment]
-                if step_note is not None:
-                    target_step.note = step_note.strip()
-
-            _merge_unique(rec.key_facts, facts, max_items=24)
-            _merge_unique(rec.ruled_out, ruled_out, max_items=16)
-            _merge_unique(rec.decisions, decisions, max_items=16)
-            _merge_unique(rec.touched_files, touched_files, max_items=40)
-
-            if clear_blockers:
-                rec.blockers.clear()
-            if blockers:
-                _merge_unique(rec.blockers, blockers, max_items=10)
-                if entry_kind == "progress":
-                    entry_kind = "blocker"
-
+                replacements: list[TaskStep] = []
+                for raw in steps if isinstance(steps, list) else [steps]:
+                    step = TaskStep.from_raw(raw)
+                    if step:
+                        step.index = len(replacements)
+                        replacements.append(step)
+                if replacements:
+                    task.steps = replacements
+            for field_name, value, limit in (
+                ("facts", facts, 100),
+                ("dead_ends", dead_ends, 50),
+                ("decisions", decisions, 50),
+                ("files", files, 200),
+                ("blockers", blockers, 30),
+            ):
+                additions = _string_list(value, max_items=limit)
+                target: list[str] = getattr(task, field_name)
+                for item in additions:
+                    if item not in target:
+                        target.append(item)
+                if len(target) > limit:
+                    del target[: len(target) - limit]
             if next_action is not None:
-                rec.next_action = next_action.strip()
-
-            msg = report.strip()
-            if not msg and focus.strip():
-                msg = f"切换焦点：{focus.strip()}"
-            if msg:
-                rec.entries.append(
-                    TaskProgressEntry(
-                        entry_id=secrets.token_hex(4),
-                        timestamp=now,
-                        kind=entry_kind,
-                        phase=rec.focus,
-                        message=msg,
-                    )
-                )
-                if len(rec.entries) > _MAX_ENTRIES_PER_TASK:
-                    rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
-
-            rec.updated_at = now
-            self._unreported_tool_streak = 0
+                task.next_action = str(next_action)
+            task.updated_at = _now()
             self._save_locked()
-            snapshot = rec.to_dict()
+            return task
 
-        self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
-        return snapshot
-
-    def checkpoint_task(self, *, task_id: str | None = None, summary: str = "", next_action: str | None = None) -> dict[str, Any]:
+    def context(self, session_id: str, action: str, task_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        action = action.lower().strip()
+        limit = max(1, min(int(limit), 100))
         with self._lock:
-            target_id = task_id or self._active_task_id
-            rec = self._tasks.get(target_id) if target_id else None
-            if rec is None:
-                return {"ok": False, "error": "No active task found. Call task_begin first."}
-            now = time.time()
-            if next_action is not None:
-                rec.next_action = next_action.strip()
-            msg = summary.strip() or f"已保存阶段交接快照（当前进度 {rec.progress_summary()['done']}/{rec.progress_summary()['total']}）"
-            rec.entries.append(
-                TaskProgressEntry(
-                    entry_id=secrets.token_hex(4),
-                    timestamp=now,
-                    kind="checkpoint",
-                    phase=rec.focus or "阶段快照",
-                    message=msg,
-                )
-            )
-            rec.updated_at = now
-            self._save_locked()
-            handoff_md = self._render_handoff_markdown_locked(rec)
-            snapshot = rec.to_dict()
-
-        self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
-        return {
-            "ok": True,
-            "task": snapshot,
-            "handoff_file": str(self._handoff_file),
-            "handoff_prompt": handoff_md,
-        }
-
-    def complete_task(self, *, task_id: str | None = None, summary: str = "") -> dict[str, Any]:
-        with self._lock:
-            target_id = task_id or self._active_task_id
-            rec = self._tasks.get(target_id) if target_id else None
-            if rec is None:
-                return {"ok": False, "error": "No active task to complete."}
-            now = time.time()
-            rec.status = "completed"
-            rec.completed_at = now
-            rec.updated_at = now
-            rec.blockers.clear()
-            for step in rec.steps:
-                if step.status == "in_progress":
-                    step.status = "done"
-            msg = summary.strip() or f"任务已完成：{rec.title}"
-            rec.focus = "已完成"
-            rec.entries.append(
-                TaskProgressEntry(
-                    entry_id=secrets.token_hex(4),
-                    timestamp=now,
-                    kind="complete",
-                    phase="任务完结",
-                    message=msg,
-                )
-            )
-            self._save_locked()
-            snapshot = rec.to_dict()
-
-        self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
-        return {"ok": True, "task": snapshot}
-
-    def select_active_task(self, task_id: str | None) -> dict[str, Any] | None:
-        with self._lock:
-            if not task_id:
-                self._active_task_id = None
+            task = self._tasks.get(task_id or "") if task_id else self._active_locked(session_id)
+            if task and task.session_id != session_id and action != "resume":
+                raise KeyError("task not found")
+            if action == "list":
+                tasks = sorted(
+                    [t for t in self._tasks.values() if t.session_id == session_id],
+                    key=lambda t: t.updated_at,
+                    reverse=True,
+                )[:limit]
+                return {"ok": True, "action": "list", "tasks": [t.to_dict() for t in tasks]}
+            if task is None:
+                raise KeyError("no active task")
+            if action == "resume":
+                if task.session_id != session_id:
+                    task.session_id = session_id
+                    task.updated_at = _now()
+                    self._save_locked()
+                return {"ok": True, "action": "resume", "task": task.to_dict(), "handoff": self._handoff_text(task)}
+            if action == "checkpoint":
+                task.updated_at = _now()
                 self._save_locked()
-                snapshot = None
-            else:
-                rec = self._tasks.get(task_id)
-                if rec is None:
-                    return None
-                self._active_task_id = rec.task_id
-                if rec.status == "paused":
-                    rec.status = "active"
-                rec.updated_at = time.time()
+                return {"ok": True, "action": "checkpoint", "task": task.to_dict(), "handoff_path": str(self._handoff_path(task))}
+            if action == "complete":
+                task.status = "completed"
+                task.updated_at = _now()
                 self._save_locked()
-                snapshot = rec.to_dict()
-        self._emit_change("task_selected", {"task": snapshot, "active_task_id": self._active_task_id})
-        return snapshot
+                return {"ok": True, "action": "complete", "task": task.to_dict()}
+            raise ValueError("Action must be resume/checkpoint/complete/list")
 
-    def delete_task(self, task_id: str) -> bool:
+    def select(self, session_id: str, task_id: str) -> TaskRecord | None:
         with self._lock:
-            if task_id not in self._tasks:
+            task = self._tasks.get(task_id)
+            if task is None or task.session_id not in {"", session_id}:
+                return None
+            task.session_id = session_id
+            task.updated_at = _now()
+            self._save_locked()
+            return task
+
+    def get(self, session_id: str, task_id: str) -> TaskRecord | None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            return task if task and task.session_id in {"", session_id} else None
+
+    def active(self, session_id: str) -> TaskRecord | None:
+        with self._lock:
+            return self._active_locked(session_id)
+
+    def list(self, session_id: str, limit: int = 20, *, include_detached: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            owners = {"", session_id} if include_detached else {session_id}
+            tasks = sorted(
+                [t for t in self._tasks.values() if t.session_id in owners],
+                key=lambda t: t.updated_at,
+                reverse=True,
+            )[: max(1, min(int(limit), 100))]
+            return [t.to_dict() for t in tasks]
+
+    def record_file(self, session_id: str, raw_path: str) -> None:
+        task = self.active(session_id)
+        if task is None:
+            return
+        with self._lock:
+            if raw_path not in task.files:
+                task.files.append(raw_path)
+                if len(task.files) > 200:
+                    del task.files[: len(task.files) - 200]
+                task.updated_at = _now()
+                self._save_locked()
+
+    def delete(self, session_id: str, task_id: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.session_id not in {"", session_id}:
                 return False
             self._tasks.pop(task_id, None)
-            if self._active_task_id == task_id:
-                remaining = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-                self._active_task_id = remaining[0].task_id if remaining else None
             self._save_locked()
-        self._emit_change("task_deleted", {"task_id": task_id, "active_task_id": self._active_task_id})
-        return True
+            return True
 
-    def clear_completed_tasks(self) -> int:
+    def detach_session(self, session_id: str) -> None:
         with self._lock:
-            to_remove = [tid for tid, rec in self._tasks.items() if rec.status in {"completed", "archived"}]
-            if not to_remove:
-                return 0
-            for tid in to_remove:
-                self._tasks.pop(tid, None)
-            if self._active_task_id in to_remove:
-                remaining = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-                self._active_task_id = remaining[0].task_id if remaining else None
-            self._save_locked()
-        self._emit_change("task_deleted", {"cleared_count": len(to_remove), "active_task_id": self._active_task_id})
-        return len(to_remove)
-
-    # ---------- Editable Global Instructions ----------
-
-    def get_custom_instructions(self) -> tuple[str, bool]:
-        """Return (prompt_text, is_customized)."""
-        with self._lock:
-            if self._custom_prompt_file.exists():
-                try:
-                    raw = self._custom_prompt_file.read_text(encoding="utf-8").strip()
-                    if raw:
-                        return raw, True
-                except OSError:
-                    pass
-        return build_gemini_user_prompt_snippet(), False
-
-    def set_custom_instructions(self, text: str | None) -> tuple[str, bool]:
-        clean = (text or "").strip()
-        with self._lock:
-            if not clean:
-                if self._custom_prompt_file.exists():
-                    try:
-                        self._custom_prompt_file.unlink()
-                    except OSError:
-                        pass
-                result = (build_gemini_user_prompt_snippet(), False)
-            else:
-                self._custom_prompt_file.write_text(clean + "\n", encoding="utf-8")
-                result = (clean, True)
-        self._emit_change("instructions_updated", {"is_customized": result[1]})
-        return result
-
-    def build_effective_mcp_instructions(self) -> str:
-        base = build_mcp_server_instructions()
-        prompt_text, is_custom = self.get_custom_instructions()
-        if not is_custom:
-            return base
-        return base + "\n\nUser Custom Global Instructions:\n" + prompt_text
-
-    def get_resume_brief(self, task_id: str | None = None) -> dict[str, Any]:
-        with self._lock:
-            target_id = task_id or self._active_task_id
-            rec = self._tasks.get(target_id) if target_id else None
-            if rec is None and self._tasks:
-                # Fall back to most recently updated non-archived task
-                ordered = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-                rec = ordered[0]
-            if rec is None:
-                return {
-                    "ok": True,
-                    "has_active_task": False,
-                    "message": "No active or recent tasks yet. Call task_begin to start tracking a multi-step task.",
-                    "pending_user_notes": [n.to_dict() for n in self._steering_notes if not n.delivered],
-                }
-            handoff_md = self._render_handoff_markdown_locked(rec)
-            recent = [e.to_dict() for e in rec.entries[-8:]]
-            return {
-                "ok": True,
-                "has_active_task": True,
-                "task_id": rec.task_id,
-                "title": rec.title,
-                "goal": rec.goal,
-                "workspace": rec.workspace,
-                "status": rec.status,
-                "focus": rec.focus,
-                "progress": rec.progress_summary(),
-                "steps": [s.to_dict() for s in rec.steps],
-                "key_facts": rec.key_facts[-15:],
-                "ruled_out": rec.ruled_out[-10:],
-                "decisions": rec.decisions[-10:],
-                "touched_files": rec.touched_files[-20:],
-                "blockers": rec.blockers[-6:],
-                "next_action": rec.next_action,
-                "recent_entries": recent,
-                "handoff_file": str(self._handoff_file),
-                "handoff_prompt": handoff_md,
-            }
-
-    def list_tasks(self, limit: int = 25) -> list[dict[str, Any]]:
-        with self._lock:
-            ordered = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
-            out: list[dict[str, Any]] = []
-            for rec in ordered[: max(1, limit)]:
-                out.append({
-                    "task_id": rec.task_id,
-                    "title": rec.title,
-                    "goal": rec.goal,
-                    "workspace": rec.workspace,
-                    "status": rec.status,
-                    "focus": rec.focus,
-                    "progress": rec.progress_summary(),
-                    "updated_at": rec.updated_at,
-                    "created_at": rec.created_at,
-                    "tool_calls_count": rec.tool_calls_count,
-                    "is_active": rec.task_id == self._active_task_id,
-                })
-            return out
-
-    def get_task(self, task_id: str | None = None) -> dict[str, Any] | None:
-        with self._lock:
-            tid = task_id or self._active_task_id
-            rec = self._tasks.get(tid) if tid else None
-            return rec.to_dict() if rec is not None else None
-
-    def active_task_summary(self) -> dict[str, Any] | None:
-        with self._lock:
-            if not self._active_task_id:
-                return None
-            rec = self._tasks.get(self._active_task_id)
-            if rec is None:
-                return None
-            return {
-                "task_id": rec.task_id,
-                "title": rec.title,
-                "status": rec.status,
-                "focus": rec.focus,
-                "progress": rec.progress_summary(),
-                "next_action": rec.next_action,
-                "updated_at": rec.updated_at,
-            }
-
-    # ---------- Console Steering Queue, Live AI Reply & Execution Pause/Reply Gates ----------
-
-    def get_control_state(self) -> dict[str, Any]:
-        with self._lock:
-            unreplied = [n for n in self._steering_notes if n.mode in {"reply", "pause"} and not n.replied]
-            return {
-                "ai_paused": self._ai_paused,
-                "pause_reason": self._pause_reason,
-                "paused_at": self._paused_at,
-                "unreplied_count": len(unreplied),
-                "unreported_streak": self._unreported_tool_streak,
-            }
-
-    def pause_ai(self, reason: str = "") -> dict[str, Any]:
-        clean = reason.strip() or "用户在本地控制台暂停了任务执行"
-        now = time.time()
-        with self._lock:
-            self._ai_paused = True
-            self._pause_reason = clean
-            self._paused_at = now
-            task_snap: dict[str, Any] | None = None
-            if self._active_task_id and self._active_task_id in self._tasks:
-                rec = self._tasks[self._active_task_id]
-                rec.entries.append(
-                    TaskProgressEntry(
-                        entry_id=secrets.token_hex(4),
-                        timestamp=now,
-                        kind="system",
-                        phase="急刹车已开启",
-                        message=f"已锁定 AI 执行类工具：{clean}",
-                    )
-                )
-                rec.updated_at = now
-                task_snap = rec.to_dict()
-            self._save_locked()
-            ctrl = self.get_control_state()
-        self._emit_change("control_updated", {"control": ctrl, "task": task_snap})
-        return ctrl
-
-    def resume_ai(self, note: str = "") -> dict[str, Any]:
-        now = time.time()
-        with self._lock:
-            was_paused = self._ai_paused
-            self._ai_paused = False
-            self._pause_reason = ""
-            self._paused_at = None
-            # Also unlock any lingering reply-gates when user explicitly hits resume
-            for n in self._steering_notes:
-                if n.mode in {"reply", "pause"} and not n.replied:
-                    n.replied = True
-                    n.delivered = True
-                    n.delivered_at = now
-                    n.delivered_via_tool = n.delivered_via_tool or "user_resume"
-            task_snap: dict[str, Any] | None = None
-            if self._active_task_id and self._active_task_id in self._tasks and (was_paused or note.strip()):
-                rec = self._tasks[self._active_task_id]
-                rec.entries.append(
-                    TaskProgressEntry(
-                        entry_id=secrets.token_hex(4),
-                        timestamp=now,
-                        kind="system",
-                        phase="已恢复执行",
-                        message=note.strip() or "已解除工具执行锁定，Gemini 可继续推进任务。",
-                    )
-                )
-                rec.updated_at = now
-                task_snap = rec.to_dict()
-            self._save_locked()
-            ctrl = self.get_control_state()
-        self._emit_change("control_updated", {"control": ctrl, "task": task_snap})
-        return ctrl
-
-    def add_user_note(
-        self,
-        text: str,
-        *,
-        task_id: str | None = None,
-        mode: str = "whisper",
-    ) -> dict[str, Any]:
-        clean = text.strip()
-        if not clean:
-            raise ValueError("Steering note text cannot be empty.")
-
-        norm_mode = mode.strip().lower()
-        if norm_mode == "auto":
-            resolved_mode: SteeringMode = "pause" if detect_stop_intent(clean) else "reply"
-        elif norm_mode in _VALID_STEERING_MODES:
-            resolved_mode = norm_mode  # type: ignore[assignment]
-        else:
-            resolved_mode = "whisper"
-
-        now = time.time()
-        with self._lock:
-            tid = task_id or self._active_task_id
-            note = SteeringNote(
-                note_id=secrets.token_hex(4),
-                timestamp=now,
-                text=clean,
-                task_id=tid,
-                mode=resolved_mode,
-                delivered=False,
-                replied=(resolved_mode == "whisper"),
-            )
-            self._steering_notes.append(note)
-            if len(self._steering_notes) > 100:
-                self._steering_notes = self._steering_notes[-100:]
-
-            if resolved_mode == "pause":
-                self._ai_paused = True
-                self._pause_reason = clean
-                self._paused_at = now
-
-            task_snap: dict[str, Any] | None = None
-            if tid and tid in self._tasks:
-                rec = self._tasks[tid]
-                phase_label = {
-                    "pause": "紧急叫停并喊话",
-                    "reply": "控制台对话",
-                    "whisper": "后台耳返",
-                }[resolved_mode]
-                rec.entries.append(
-                    TaskProgressEntry(
-                        entry_id=note.note_id,
-                        timestamp=now,
-                        kind="user_note",
-                        phase=phase_label,
-                        message=clean,
-                        delivered=False,
-                    )
-                )
-                rec.updated_at = now
-                task_snap = rec.to_dict()
-            self._save_locked()
-            note_dict = note.to_dict()
-            ctrl = self.get_control_state()
-
-        self._emit_change("steering_added", {"note": note_dict, "task": task_snap, "control": ctrl})
-        return note_dict
-
-    def record_ai_reply(
-        self,
-        message: str,
-        *,
-        task_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Record a direct conversational reply from the AI into the desktop console and release reply-gates."""
-        clean = message.strip()
-        if not clean:
-            raise ValueError("message is required")
-        now = time.time()
-        with self._lock:
-            target_id = task_id or self._active_task_id
-            rec = self._tasks.get(target_id) if target_id else None
-            if rec is None:
-                tid = f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
-                rec = TaskRecord(
-                    task_id=tid,
-                    title="控制台实时对话",
-                    goal="与 Gemini 在本地桌面控制台实时沟通",
-                    status="active",
-                    focus="实时对话中",
-                    created_at=now,
-                    updated_at=now,
-                )
-                self._tasks[tid] = rec
-                self._active_task_id = tid
-
-            rec.entries.append(
-                TaskProgressEntry(
-                    entry_id=secrets.token_hex(4),
-                    timestamp=now,
-                    kind="ai_reply",
-                    phase="Gemini 回复",
-                    message=clean,
-                    delivered=True,
-                )
-            )
-            if len(rec.entries) > _MAX_ENTRIES_PER_TASK:
-                rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
-
-            # Mark all awaiting user messages as delivered & replied (unlocks reply-gate; pause lock remains until user resumes!)
-            answered_ids: set[str] = set()
-            for n in self._steering_notes:
-                if not n.replied or not n.delivered:
-                    n.delivered = True
-                    n.replied = True
-                    n.delivered_at = now
-                    n.delivered_via_tool = "console_say"
-                    answered_ids.add(n.note_id)
-            if answered_ids:
-                for entry in rec.entries:
-                    if entry.entry_id in answered_ids:
-                        entry.delivered = True
-                        entry.delivered_via_tool = "console_say"
-
-            self._unreported_tool_streak = 0
-            rec.updated_at = now
-            self._save_locked()
-            snapshot = rec.to_dict()
-            ctrl = self.get_control_state()
-
-        self._emit_change("ai_replied", {"task": snapshot, "control": ctrl, "active_task_id": self._active_task_id})
-        return {
-            "ok": True,
-            "task_id": snapshot["task_id"],
-            "ai_paused": ctrl["ai_paused"],
-            "answered_user_messages": len(answered_ids),
-            "next_guidance": (
-                "Your reply is now visible to the user in the local desktop console. "
-                + (
-                    "Execution tools remain PAUSED by the user. Do NOT call file/shell/browser tools — "
-                    "stop calling tools now and reply directly in the main web chat while waiting for the user to resume."
-                    if ctrl["ai_paused"]
-                    else "Tool permissions are unlocked. You may continue or adapt your plan based on the user's message."
-                )
-            ),
-        }
-
-    def _is_large_write_call(self, tool_name: str, arguments: dict[str, Any] | None) -> bool:
-        if not arguments:
-            return False
-        if tool_name == "file_write":
-            return len(str(arguments.get("content") or "")) >= 2000
-        if tool_name == "file_patch":
-            return len(str(arguments.get("patch") or "")) >= 2000
-        return False
-
-    def peek_unreplied_reply_notes(self) -> list[str]:
-        with self._lock:
-            return [n.text for n in self._steering_notes if n.mode == "reply" and not n.replied]
-
-    def check_execution_gate(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        """Gate non-communication tools when the user paused execution or sent a reply-required console message."""
-        if tool_name in _GATE_EXEMPT_TOOLS:
-            return None
-
-        now = time.time()
-        with self._lock:
-            if self._ai_paused:
-                unreplied_msgs = [n.text for n in self._steering_notes if n.mode in {"pause", "reply"} and not n.replied]
-                latest = unreplied_msgs[-1] if unreplied_msgs else self._pause_reason
-                msg = (
-                    f"[WinMCP Guard USER PAUSED TASK] Execution tool '{tool_name}' was NOT executed because the user "
-                    f"paused the current task from the local desktop console.\n"
-                    f"User's message: \"{latest}\"\n"
-                    "MANDATORY ACTION:\n"
-                    "1. STOP executing original task steps — all file/shell/python/gui/browser execution tools are LOCKED until the user clicks Resume.\n"
-                    "2. Call `console_say(message=\"...\")` right now to answer the user directly in the desktop console (e.g. acknowledge stopping, answer their question, or tell the requested joke).\n"
-                    "3. After calling `console_say` (or immediately), STOP calling tools so your text reply also appears in the main web chat, and wait for further instructions."
-                )
-                return {"blocked": True, "gate": "paused", "user_message": latest, "message": msg}
-
-            unreplied = [n for n in self._steering_notes if n.mode == "reply" and not n.replied]
-            if unreplied:
-                # Speed optimization: for non-pause chat questions, let large file writes (>=2000 chars)
-                # finish cleanly instead of discarding minutes of LLM output; reply-gate fires on the next call!
-                if self._is_large_write_call(tool_name, arguments):
-                    return None
-
-                # Mark as delivered (seen by AI), but keep replied=False until AI calls console_say
-                delivered_ids = {n.note_id for n in unreplied}
-                for n in unreplied:
-                    n.delivered = True
-                    n.delivered_at = now
-                    n.delivered_via_tool = f"gate:{tool_name}"
-                joined = "\n".join(f"- \"{n.text}\"" for n in unreplied)
-                msg = (
-                    f"[WinMCP Guard LIVE USER MESSAGE — NOT A SYSTEM ERROR] Your tool call '{tool_name}' was PAUSED "
-                    "(not executed yet) because the user just spoke to you in the local desktop console:\n"
-                    f"{joined}\n\n"
-                    "REQUIRED ACTION:\n"
-                    "1. First call `console_say(message=\"...\")` to directly reply to the user in the desktop console.\n"
-                    "2. If the user asked you to stop, pause, or switch topics, STOP calling execution tools after replying so you can speak directly in the main web chat.\n"
-                    "3. Otherwise, as soon as you call `console_say`, tool execution unlocks automatically and you may retry or adjust your next step."
-                )
-                if self._active_task_id and self._active_task_id in self._tasks:
-                    rec = self._tasks[self._active_task_id]
-                    for entry in rec.entries:
-                        if entry.entry_id in delivered_ids:
-                            entry.delivered = True
-                            entry.delivered_via_tool = f"等待回复"
+            detached = False
+            for task in self._tasks.values():
+                if task.session_id == session_id:
+                    task.session_id = ""
+                    detached = True
+            if detached:
                 self._save_locked()
-                return {"blocked": True, "gate": "reply_required", "user_message": unreplied[-1].text, "message": msg}
 
-        return None
-
-    def should_nudge_reporting(self, tool_name: str) -> str | None:
-        """Gently remind a silent web AI to speak/report to the console after N consecutive execution calls."""
+    def clear_completed(self, session_id: str) -> int:
         with self._lock:
-            if tool_name in _GATE_EXEMPT_TOOLS:
-                if tool_name in {"task_begin", "task_report", "console_say"}:
-                    self._unreported_tool_streak = 0
-                return None
-            self._unreported_tool_streak += 1
-            streak = self._unreported_tool_streak
-            if streak > 0 and streak % _NUDGE_INTERVAL == 0:
-                return (
-                    f"You have executed {streak} tool calls since your last desktop console update. "
-                    "Briefly update the user via `task_report` (step progress) or `console_say` (direct chat message) "
-                    "so they are not left waiting in silence."
-                )
-            return None
-
-    def pending_user_notes(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [
-                n.to_dict()
-                for n in self._steering_notes
-                if (n.mode == "whisper" and not n.delivered) or (n.mode in {"reply", "pause"} and not n.replied)
+            removed = [
+                task_id
+                for task_id, task in self._tasks.items()
+                if task.session_id in {"", session_id} and task.status == "completed"
             ]
+            for task_id in removed:
+                self._tasks.pop(task_id, None)
+            if removed:
+                self._save_locked()
+            return len(removed)
 
-    def recent_user_notes(self, limit: int = 20) -> list[dict[str, Any]]:
+    def custom_instructions(self) -> str:
         with self._lock:
-            return [n.to_dict() for n in self._steering_notes[-limit:]]
+            return self._custom_instructions
 
-    def pop_pending_user_notes(self, *, via_tool: str = "") -> list[dict[str, Any]]:
-        """Atomically consume undelivered whisper steering notes (reply/pause notes are handled via execution gate)."""
-        now = time.time()
-        delivered_batch: list[dict[str, Any]] = []
-        touched_task_snap: dict[str, Any] | None = None
+    def set_custom_instructions(self, text: str | None) -> str:
         with self._lock:
-            pending = [n for n in self._steering_notes if n.mode == "whisper" and not n.delivered]
-            if not pending:
-                return []
-            pending_ids = {n.note_id for n in pending}
-            for note in pending:
-                note.delivered = True
-                note.replied = True
-                note.delivered_at = now
-                note.delivered_via_tool = via_tool
-                delivered_batch.append({
-                    "note_id": note.note_id,
-                    "sent_at": time.strftime("%H:%M:%S", time.localtime(note.timestamp)),
-                    "message": note.text,
-                })
-                if note.task_id and note.task_id in self._tasks:
-                    rec = self._tasks[note.task_id]
-                    for entry in rec.entries:
-                        if entry.entry_id in pending_ids:
-                            entry.delivered = True
-                            entry.delivered_via_tool = via_tool
-                    touched_task_snap = rec.to_dict()
+            self._custom_instructions = (text or "").strip()[:20_000]
             self._save_locked()
-
-        self._emit_change(
-            "steering_delivered",
-            {"notes": delivered_batch, "via_tool": via_tool, "task": touched_task_snap},
-        )
-        return delivered_batch
-
-    def record_tool_activity(self, *, tool_name: str, touched_path: str | None = None) -> None:
-        with self._lock:
-            if not self._active_task_id:
-                return
-            rec = self._tasks.get(self._active_task_id)
-            if rec is None or rec.status != "active":
-                return
-            rec.tool_calls_count += 1
-            if touched_path:
-                _merge_unique(rec.touched_files, touched_path, max_items=40)
-            rec.updated_at = time.time()
-            self._save_locked()
-
-    # ---------- Context Spillover (Keep Gemini Web context lean!) ----------
-
-    def spill_oversized_text(
-        self,
-        text: str,
-        *,
-        tool_name: str,
-        inline_max_chars: int = 16_000,
-    ) -> tuple[str, Path | None]:
-        """If already-redacted tool output exceeds `inline_max_chars`, save full copy locally and return a compact preview."""
-        if inline_max_chars <= 0 or len(text) <= inline_max_chars:
-            return text, None
-
-        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-        safe_tool = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in tool_name)[:32] or "tool"
-        spill_path = self._spillover_dir / f"{ts}_{safe_tool}_{secrets.token_hex(3)}.txt"
-        try:
-            spill_path.write_text(text, encoding="utf-8")
-            self._prune_spillover_files()
-        except OSError:
-            return text, None
-
-        head_len = int(inline_max_chars * 0.62)
-        tail_len = max(1200, int(inline_max_chars * 0.26))
-        omitted_chars = max(0, len(text) - head_len - tail_len)
-        total_lines = text.count("\n") + 1
-        preview = (
-            text[:head_len]
-            + "\n\n"
-            + f"... [WinMCP Guard Context Saver: omitted {omitted_chars} chars ({total_lines} total lines) "
-              f"to keep Gemini Web context lean.\n"
-            + f"Full scrubbed output saved at: {spill_path}\n"
-            + "Use `file_read(path=..., start_line=..., end_line=...)` or `file_grep` to inspect specific sections.] ...\n\n"
-            + text[-tail_len:]
-        )
-        return preview, spill_path
-
-    def _prune_spillover_files(self) -> None:
-        try:
-            files = sorted(
-                self._spillover_dir.glob("*.txt"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in files[_MAX_SPILLOVER_FILES:]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        except OSError:
-            pass
+            return self._custom_instructions

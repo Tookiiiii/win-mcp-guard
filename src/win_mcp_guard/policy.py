@@ -1,1124 +1,426 @@
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
-import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from .config import PolicyConfig, PolicyMode
-
-DecisionAction = Literal["allow", "approve", "deny"]
-RiskLevel = Literal["low", "medium", "high", "critical"]
-
-# Classification of upstream local-shell-mcp tools + native tools
-READONLY_NO_PATH_TOOLS = frozenset({
-    "environment_get",
-    "skill_list",
-    "skill_load",
-    "skill_read",
-    "shell_read",
-    "shell_list",
-    "job_list",
-    "job_get",
-    "job_tail",
-    "gui_list",
-    "gui_state",
-    "link_list",
-    "session_manage",
-    "plan_manage",
-    "audit_tail",
-    "mcp_tool_search",
-    "mcp_tool_inspect",
-    "browser_snapshot",
-    "remote_list",
-    "workspace_open",
-    "open_live_workspace",
-    "live_workspace_reconnect",
-    # Native read-only / notify / continuous-task / live-console-chat tools
-    "everything_search",
-    "desktop_notify",
-    "machine_profile",
-    "task_begin",
-    "task_report",
-    "task_context",
-    "console_say",
-})
-
-READONLY_PATH_TOOLS: dict[str, tuple[str, ...]] = {
-    "file_list": ("path",),
-    "file_tree": ("cwd",),
-    "file_glob": ("cwd",),
-    "file_grep": ("cwd",),
-    "file_read": ("path", "paths"),
-    "image_view": ("path",),
-    "secret_scan": ("cwd",),
-    "git_checkpoint": ("cwd",),
-}
-
-WRITE_PATH_TOOLS: dict[str, tuple[str, ...]] = {
-    "file_write": ("path",),
-    "file_edit": ("path",),
-    "remote_transfer": ("source_path", "destination_path"),
-}
-
-DELETE_PATH_TOOLS = frozenset({"file_delete"})
-PATCH_TOOLS = frozenset({"file_patch"})
-LINK_CREATE_TOOLS = frozenset({"link_create"})
-LINK_REVOKE_TOOLS = frozenset({"link_revoke"})
-
-SHELL_COMMAND_TOOLS = frozenset({"run_shell", "job_start", "shell_start"})
-SHELL_INPUT_TOOLS = frozenset({"shell_send"})
-SHELL_STOP_TOOLS = frozenset({"shell_stop", "job_stop", "job_retry"})
-PYTHON_CODE_TOOLS = frozenset({"run_python"})
-GUI_MUTATION_TOOLS = frozenset({"gui_action"})
-BROWSER_INTERACT_TOOLS = frozenset({"browser_session", "browser_open", "browser_act", "browser_close"})
-BROWSER_SCRIPT_TOOLS = frozenset({"browser_run_script"})
-DYNAMIC_MCP_ADMIN_TOOLS = frozenset({"mcp_manage", "remote_manage"})
-DYNAMIC_MCP_CALL_TOOLS = frozenset({"mcp_tool_call"})
-
-# Safe single-command executables allowed without popup in guarded_workspace mode
-# (only when there are no shell chaining/redirection/mutation/forbidden-path signals).
-SAFE_READONLY_EXECUTABLES = frozenset({
-    "pwd", "whoami", "hostname", "uname", "ver", "echo", "date",
-    "ls", "dir", "gci", "get-childitem", "get-location", "get-date",
-    "cat", "type", "get-content", "gc", "head", "tail", "wc", "sort", "uniq",
-    "rg", "findstr", "select-string", "grep", "where", "where.exe", "which", "get-command",
-    "tree", "stat", "file", "certutil", "get-filehash",
-    "get-process", "ps", "tasklist", "get-service", "ipconfig", "netstat",
-    "pytest", "ruff", "flake8", "mypy", "tsc", "eslint",
-})
-
-SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
-    "status", "log", "diff", "show", "branch", "tag", "rev-parse", "ls-files", "blame", "remote",
-})
-
-SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
-
-_SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|\||&&|\|\||;|\r|\n|`|\$\()")
-_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
-_WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
-_PYTHON_SYSTEM_DANGER_RE = re.compile(
-    r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|subprocess\.(?:run|popen|call|check_output))"
+from .browser_tools import browser_action, browser_navigation_url
+from .config import AgentMode, PolicyConfig, PolicyEffect, PolicyRule
+from .path_utils import (
+    final_path,
+    has_bad_windows_syntax,
+    is_hardlink,
+    is_under,
+    lexical_under,
+    path_has_forbidden,
 )
-_TURBO_SYSTEM_APPROVAL_RE = re.compile(
-    r"(?i)(?:\breg\s+(?:add|delete|import)\b|\bschtasks\b|\bregister-scheduledtask\b|\bsc\.exe\b|"
-    r"\bnet\s+(?:user|localgroup)\b|\bset-executionpolicy\b|\bshutdown\b|\brestart-computer\b|"
-    r"(?:^|\s)-(?:e|ec|en|enc|encodedcommand)\b|"
-    r"\b(?:invoke-webrequest|iwr|curl|wget)\b.*(?:\||iex|invoke-expression))"
-)
+from .tool_specs import ToolSpec
 
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    action: DecisionAction
-    risk: RiskLevel
-    rule_id: str
+    effect: PolicyEffect
+    tool: str
+    action: str
+    resource: str
     reason: str
-    summary: str
-    targets: tuple[str, ...] = field(default_factory=tuple)
+    risk: str = "safe"
+    rule_id: str = "default"
+    summary: str = ""
+
+    @property
+    def allowed(self) -> bool:
+        return self.effect == "allow"
+
+    @property
+    def needs_approval(self) -> bool:
+        return self.effect == "ask"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "effect": self.effect,
+            "tool": self.tool,
             "action": self.action,
+            "resource": self.resource,
+            "reason": self.reason,
             "risk": self.risk,
             "rule_id": self.rule_id,
-            "reason": self.reason,
             "summary": self.summary,
-            "targets": list(self.targets),
         }
-
-
-def _norm_slash(value: str) -> str:
-    return value.replace("\\", "/").casefold()
-
-
-def _expand_windows_vars(raw: str) -> str:
-    expanded = os.path.expandvars(os.path.expanduser(raw))
-    # Also expand PowerShell $env:VAR style references
-    def _repl(match: re.Match[str]) -> str:
-        name = match.group(1)
-        return os.environ.get(name, match.group(0))
-
-    return re.sub(r"(?i)\$env:([A-Za-z_][A-Za-z0-9_]*)", _repl, expanded)
 
 
 class PolicyEngine:
-    """Deterministic Windows-first security policy evaluator for MCP tool calls."""
-
-    def __init__(self, config: PolicyConfig):
-        self._config = config
-        self._mode: PolicyMode = config.mode
-        self._session_writable_roots: list[Path] = []
-        self._compile()
-
-    def _compile(self) -> None:
-        self._default_workspace = self._canonical_path(self._config.default_workspace)
-        self._writable_roots = [self._canonical_path(p) for p in self._config.writable_roots]
-        self._extra_forbidden = [self._canonical_path(p) for p in self._config.extra_forbidden_paths]
-        self._system_write_roots = [
-            self._canonical_path(p) for p in self._config.system_write_protected_roots
-        ]
-        self._forbidden_segments = [
-            _norm_slash(seg).strip("/") for seg in self._config.forbidden_segments if seg.strip()
-        ]
-        self._forbidden_filenames = {
-            name.casefold() for name in self._config.forbidden_filenames if name.strip()
-        }
-        self._always_deny_res = [re.compile(p) for p in self._config.always_deny_command_patterns]
-        self._approval_res = [re.compile(p) for p in self._config.approval_command_patterns]
+    def __init__(self, config: PolicyConfig, workspace: Path | None = None, *, mode: AgentMode = "guarded_workspace"):
+        self.config = config
+        self._workspace = Path(workspace or config.default_workspace).resolve(strict=False)
+        self.mode: AgentMode = mode
+        self._deny_res = [re.compile(p, re.IGNORECASE) for p in config.always_deny_command_patterns]
+        self._ask_res = [re.compile(p, re.IGNORECASE) for p in config.ask_command_patterns]
+        self.protected_roots: list[Path] = []
+        self.spill_root: Path | None = None
+        self._extra_forbidden = [Path(item).expanduser().resolve(strict=False) for item in config.extra_forbidden_paths]
+        self._system_write_roots = [Path(item).expanduser().resolve(strict=False) for item in config.system_write_protected_roots]
 
     @property
-    def mode(self) -> PolicyMode:
-        return self._mode
+    def workspace(self) -> Path:
+        return self._workspace
 
-    def set_mode(self, mode: PolicyMode) -> None:
-        self._mode = mode
-        self._config.mode = mode
+    def set_mode(self, mode: AgentMode) -> None:
+        self.mode = mode
 
-    @property
-    def default_workspace(self) -> Path:
-        return self._default_workspace
+    def _under_roots(self, path: Path, roots: list[Path]) -> bool:
+        return any(lexical_under(path, root) for root in roots)
 
-    @property
-    def writable_roots(self) -> list[Path]:
-        return list(self._writable_roots)
+    def is_system_write_protected(self, *paths: Path) -> bool:
+        return any(is_under(path, root) for path in paths for root in self._system_write_roots)
 
-    @property
-    def session_writable_roots(self) -> list[Path]:
-        return list(self._session_writable_roots)
+    def _target(self, raw: str | Path) -> Path:
+        text = os.path.expandvars(os.path.expanduser(str(raw)))
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = self._workspace / candidate
+        return candidate
 
-    @property
-    def all_writable_roots(self) -> list[Path]:
-        return [*self._writable_roots, *self._session_writable_roots]
-
-    def add_session_writable_root(self, raw_path: str | Path) -> Path:
-        target = self._canonical_path(raw_path)
-        reason = self.forbidden_reason(str(target))
-        if reason:
-            raise PermissionError(f"Cannot grant forbidden path: {reason}")
-        if self._is_system_protected(str(target)):
-            raise PermissionError(f"Cannot hot-grant Windows system/program directory: {target}")
-        if not any(os.path.normcase(str(p)) == os.path.normcase(str(target)) for p in self._session_writable_roots):
-            self._session_writable_roots.append(target)
-        return target
-
-    def remove_session_writable_root(self, raw_path: str | Path) -> bool:
-        target = os.path.normcase(str(self._canonical_path(raw_path)))
-        before = len(self._session_writable_roots)
-        self._session_writable_roots = [
-            p for p in self._session_writable_roots if os.path.normcase(str(p)) != target
-        ]
-        return len(self._session_writable_roots) < before
-
-    def clear_session_writable_roots(self) -> None:
-        self._session_writable_roots.clear()
-
-    def suggested_grant_directory(self, decision: PolicyDecision) -> str | None:
-        if decision.rule_id not in {
-            "outside_writable_root_approval",
-            "patch_outside_writable_root",
-            "shell_outside_writable_root",
-            "python_outside_writable_root",
-        }:
-            return None
-        if not decision.targets:
-            return None
-        _, resolved = self.resolve_tool_paths(decision.targets[0])
-        candidate = resolved if resolved.is_dir() else resolved.parent
-        if self.is_forbidden_path(str(candidate)) or self._is_system_protected(str(candidate)):
-            return None
-        return str(candidate)
-
-    def _canonical_path(self, raw: str | Path) -> Path:
-        expanded = Path(_expand_windows_vars(str(raw)))
-        if not expanded.is_absolute():
-            expanded = Path.cwd() / expanded
-        try:
-            return expanded.resolve(strict=False)
-        except OSError:
-            return Path(os.path.abspath(str(expanded)))
-
-    def resolve_tool_paths(self, raw: str, base: Path | None = None) -> tuple[Path, Path]:
-        """Return (lexical_path, resolved_symlink_path) so symlink escapes cannot bypass rules."""
-        anchor = base or self._default_workspace
-        expanded = Path(_expand_windows_vars(str(raw or ".")))
-        if not expanded.is_absolute():
-            combined = anchor / expanded
-        else:
-            combined = expanded
-        lexical = Path(os.path.abspath(str(combined)))
-        try:
-            resolved = combined.resolve(strict=False)
-        except OSError:
-            resolved = lexical
-        return lexical, resolved
-
-    def _is_under(self, path: Path, root: Path) -> bool:
-        try:
-            p_norm = os.path.normcase(os.path.normpath(str(path)))
-            r_norm = os.path.normcase(os.path.normpath(str(root)))
-            return os.path.commonpath([p_norm, r_norm]) == r_norm
-        except ValueError:
-            # Different Windows drives (e.g. C:\ vs D:\)
-            return False
-
-    def forbidden_reason(self, raw_path: str, base: Path | None = None) -> str | None:
-        lexical, resolved = self.resolve_tool_paths(raw_path, base=base)
-        for candidate in (lexical, resolved):
-            # 1. Explicit forbidden absolute paths
-            for forbidden_root in self._extra_forbidden:
-                if self._is_under(candidate, forbidden_root):
-                    return f"Path hits forbidden directory: {forbidden_root}"
-
-            norm_str = _norm_slash(str(candidate))
-            # 2. Exact filename matches
-            if candidate.name.casefold() in self._forbidden_filenames:
-                return f"Filename is in forbidden list: {candidate.name}"
-
-            # 3. Forbidden segments / subpaths (matched on boundary)
-            for seg in self._forbidden_segments:
-                if "/" in seg:
-                    if f"/{seg}/" in f"{norm_str}/" or norm_str.endswith(f"/{seg}"):
-                        return f"Path matches forbidden subpath: {seg}"
-                else:
-                    parts = [p.casefold() for p in candidate.parts]
-                    if seg in parts:
-                        return f"Path matches forbidden segment: {seg}"
-        return None
-
-    def is_forbidden_path(self, raw_path: str, base: Path | None = None) -> bool:
-        return self.forbidden_reason(raw_path, base=base) is not None
-
-    def is_writable_path(self, raw_path: str, base: Path | None = None) -> bool:
-        if self.is_forbidden_path(raw_path, base=base):
-            return False
-        lexical, resolved = self.resolve_tool_paths(raw_path, base=base)
-        for candidate in (lexical, resolved):
-            for sys_root in self._system_write_roots:
-                if self._is_under(candidate, sys_root):
-                    return False
-        # Both lexical and symlink-resolved targets must stay inside writable roots (config + session hot-grants)
-        roots = self.all_writable_roots
-        return all(
-            any(self._is_under(candidate, root) for root in roots)
-            for candidate in (lexical, resolved)
-        )
-
-    def _is_system_protected(self, raw_path: str, base: Path | None = None) -> bool:
-        lexical, resolved = self.resolve_tool_paths(raw_path, base=base)
-        return any(
-            self._is_under(candidate, sys_root)
-            for candidate in (lexical, resolved)
-            for sys_root in self._system_write_roots
-        )
-
-    def _text_mentions_forbidden(self, text: str) -> str | None:
-        folded = _norm_slash(_expand_windows_vars(text))
-        for seg in self._forbidden_segments:
-            if len(seg) <= 3:
-                continue
-            if seg in folded:
-                return f"Command/code references forbidden path pattern: {seg}"
-        for fname in self._forbidden_filenames:
-            if fname in {".env"}:
-                if re.search(r"(?:^|[\s/\\'\"])\.env(?:\.local|\.production)?(?:$|[\s'\"])", folded):
-                    return f"Command/code references forbidden file: {fname}"
-            elif fname in folded:
-                return f"Command/code references forbidden file: {fname}"
-        for match in _WIN_PATH_IN_TEXT_RE.finditer(text):
-            reason = self.forbidden_reason(match.group(0))
-            if reason:
-                return reason
-        return None
-
-    def _is_safe_readonly_command(self, command: str) -> bool:
-        stripped = command.strip()
-        if not stripped:
-            return True
-        if _SHELL_CHAIN_OR_REDIR_RE.search(stripped):
-            return False
-        try:
-            tokens = shlex.split(stripped, posix=False)
-        except ValueError:
-            return False
-        if not tokens:
-            return True
-        exe = Path(tokens[0].strip("\"'")).name.casefold()
-        if exe.endswith(".exe"):
-            exe_stem = exe[:-4]
-        else:
-            exe_stem = exe
-
-        args = [t.strip("\"'") for t in tokens[1:]]
-        if exe_stem in {"python", "python3", "py", "node", "npm", "pnpm", "uv", "pip", "cargo", "go"}:
-            if len(args) == 1 and args[0].casefold() in SAFE_VERSION_FLAGS:
-                return True
-            if exe_stem in {"pip", "uv"} and args[:1] == ["list"]:
-                return True
-            return False
-
-        if exe_stem == "git":
-            if not args:
-                return True
-            sub = args[0].casefold()
-            if sub in SAFE_GIT_READONLY_SUBCOMMANDS:
-                # Guard against `git branch -D` / `git tag -d` / `git remote add`
-                if sub in {"branch", "tag"} and any(
-                    a in {"-d", "-D", "-m", "-M", "--delete", "--move"} for a in args[1:]
-                ):
-                    return False
-                if sub == "remote" and any(a not in {"-v", "--verbose"} for a in args[1:]):
-                    return False
-                return True
-            return False
-
-        if exe_stem == "certutil":
-            return any(a.casefold() == "-hashfile" for a in args)
-
-        return exe_stem in SAFE_READONLY_EXECUTABLES or exe in SAFE_READONLY_EXECUTABLES
-
-    def _extract_patch_paths(self, patch_text: str, cwd_path: Path) -> list[str]:
-        found: list[str] = []
-        for match in _DIFF_HEADER_RE.finditer(patch_text):
-            candidate = match.group(1).strip().strip('"')
-            if candidate in {"/dev/null", "dev/null", ""}:
-                continue
-            found.append(candidate)
-        return list(dict.fromkeys(found))
-
-    def _extract_path_list(self, value: Any) -> list[str]:
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, list):
-            return [str(item) for item in value if item is not None]
-        return []
-
-    def evaluate(self, tool_name: str, arguments: dict[str, Any] | None) -> PolicyDecision:
-        args = arguments or {}
-
-        # 1. Pure read-only tools without host paths
-        if tool_name in READONLY_NO_PATH_TOOLS:
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="readonly_tool",
-                reason="Safe read-only or notification tool.",
-                summary=f"{tool_name}",
-            )
-
-        # 2. Read-only tools that take filesystem paths
-        if tool_name in READONLY_PATH_TOOLS:
-            paths: list[str] = []
-            for key in READONLY_PATH_TOOLS[tool_name]:
-                if key in args and args.get(key) is not None:
-                    paths.extend(self._extract_path_list(args.get(key)))
-            if not paths:
-                paths = ["."]
-            for raw in paths:
-                reason = self.forbidden_reason(raw)
-                if reason:
-                    return PolicyDecision(
-                        action="deny",
-                        risk="critical",
-                        rule_id="forbidden_path_read",
-                        reason=reason,
-                        summary=f"{tool_name}({raw})",
-                        targets=tuple(paths),
-                    )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="readonly_path_allowed",
-                reason="Whole-PC read-only access allowed outside forbidden zones.",
-                summary=f"{tool_name}({', '.join(paths[:3])})",
-                targets=tuple(paths),
-            )
-
-        # 3. Link revoke (low-risk cleanup)
-        if tool_name in LINK_REVOKE_TOOLS:
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="link_revoke",
-                reason="Revoking public file link reduces exposure.",
-                summary=f"{tool_name}",
-            )
-
-        # 4. Public download link creation -> always check forbidden + require approval
-        if tool_name in LINK_CREATE_TOOLS:
-            raw_path = str(args.get("path", ""))
-            reason = self.forbidden_reason(raw_path)
-            if reason:
-                return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="forbidden_link_create",
-                    reason=reason,
-                    summary=f"link_create({raw_path})",
-                    targets=(raw_path,),
-                )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks creating public download links.",
-                    summary=f"link_create({raw_path})",
-                    targets=(raw_path,),
-                )
-            if self._config.link_create_requires_approval or self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="link_create_approval",
-                    reason="Creating a public download URL exposes a local file externally.",
-                    summary=f"link_create({raw_path})",
-                    targets=(raw_path,),
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="medium",
-                rule_id="link_create_allowed",
-                reason="Link creation permitted by policy.",
-                summary=f"link_create({raw_path})",
-                targets=(raw_path,),
-            )
-
-        # 5. File write / edit / transfer
-        if tool_name in WRITE_PATH_TOOLS:
-            paths = []
-            for key in WRITE_PATH_TOOLS[tool_name]:
-                if key in args:
-                    paths.extend(self._extract_path_list(args.get(key)))
-            for raw in paths:
-                reason = self.forbidden_reason(raw)
-                if reason:
-                    return PolicyDecision(
-                        action="deny",
-                        risk="critical",
-                        rule_id="forbidden_path_write",
-                        reason=reason,
-                        summary=f"{tool_name}({raw})",
-                        targets=tuple(paths),
-                    )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks file modifications.",
-                    summary=f"{tool_name}({', '.join(paths)})",
-                    targets=tuple(paths),
-                )
-
-            write_targets = (
-                self._extract_path_list(args.get("destination_path"))
-                if tool_name == "remote_transfer"
-                else paths
-            )
-            for raw in write_targets:
-                if self._is_system_protected(raw):
-                    return PolicyDecision(
-                        action="approve",
-                        risk="critical",
-                        rule_id="system_path_write_approval",
-                        reason=f"Target is inside a Windows system/program directory: {raw}",
-                        summary=f"{tool_name}({raw})",
-                        targets=tuple(write_targets),
-                    )
-                if self._mode != "turbo" and not self.is_writable_path(raw):
-                    return PolicyDecision(
-                        action="approve",
-                        risk="high",
-                        rule_id="outside_writable_root_approval",
-                        reason=f"Write target is outside configured writable_roots: {raw}",
-                        summary=f"{tool_name}({raw})",
-                        targets=tuple(write_targets),
-                    )
-
-            if self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="approval_all_write",
-                    reason="approval_all mode requires confirmation for file writes.",
-                    summary=f"{tool_name}({', '.join(write_targets)})",
-                    targets=tuple(write_targets),
-                )
-
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="turbo_write_allowed" if self._mode == "turbo" else "writable_root_allowed",
-                reason="Write allowed by active policy.",
-                summary=f"{tool_name}({', '.join(write_targets)})",
-                targets=tuple(write_targets),
-            )
-
-        # 6. Unified diff file_patch
-        if tool_name in PATCH_TOOLS:
-            cwd_raw = str(args.get("cwd", "."))
-            _, cwd_resolved = self.resolve_tool_paths(cwd_raw)
-            patch_text = str(args.get("patch", ""))
-            patch_targets = self._extract_patch_paths(patch_text, cwd_resolved) or [cwd_raw]
-            for raw in patch_targets:
-                reason = self.forbidden_reason(raw, base=cwd_resolved)
-                if reason:
-                    return PolicyDecision(
-                        action="deny",
-                        risk="critical",
-                        rule_id="forbidden_patch_target",
-                        reason=reason,
-                        summary=f"file_patch({raw})",
-                        targets=tuple(patch_targets),
-                    )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks applying patches.",
-                    summary=f"file_patch({', '.join(patch_targets[:3])})",
-                    targets=tuple(patch_targets),
-                )
-            for raw in patch_targets:
-                if self._is_system_protected(raw, base=cwd_resolved):
-                    return PolicyDecision(
-                        action="approve",
-                        risk="critical",
-                        rule_id="system_patch_approval",
-                        reason=f"Patch target is inside a Windows system directory: {raw}",
-                        summary=f"file_patch({raw})",
-                        targets=tuple(patch_targets),
-                    )
-                if self._mode != "turbo" and not self.is_writable_path(raw, base=cwd_resolved):
-                    return PolicyDecision(
-                        action="approve",
-                        risk="high",
-                        rule_id="patch_outside_writable_root",
-                        reason=f"Patch target is outside writable_roots: {raw}",
-                        summary=f"file_patch({', '.join(patch_targets[:3])})",
-                        targets=tuple(patch_targets),
-                    )
-            if self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="approval_all_patch",
-                    reason="approval_all mode requires confirmation for file_patch.",
-                    summary=f"file_patch({', '.join(patch_targets[:3])})",
-                    targets=tuple(patch_targets),
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="turbo_patch_allowed" if self._mode == "turbo" else "patch_writable_root_allowed",
-                reason="All patch targets allowed by active policy.",
-                summary=f"file_patch({', '.join(patch_targets[:3])})",
-                targets=tuple(patch_targets),
-            )
-
-        # 7. File delete
-        if tool_name in DELETE_PATH_TOOLS:
-            raw_path = str(args.get("path", ""))
-            recursive = bool(args.get("recursive", False))
-            reason = self.forbidden_reason(raw_path)
-            if reason:
-                return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="forbidden_path_delete",
-                    reason=reason,
-                    summary=f"file_delete({raw_path}, recursive={recursive})",
-                    targets=(raw_path,),
-                )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks file deletion.",
-                    summary=f"file_delete({raw_path})",
-                    targets=(raw_path,),
-                )
-            if self._is_system_protected(raw_path):
-                return PolicyDecision(
-                    action="approve",
-                    risk="critical",
-                    rule_id="system_path_delete_approval",
-                    reason=f"Deleting inside Windows system/program directory: {raw_path}",
-                    summary=f"file_delete({raw_path}, recursive={recursive})",
-                    targets=(raw_path,),
-                )
-            if self._mode == "turbo":
-                if recursive and not self.is_writable_path(raw_path):
-                    return PolicyDecision(
-                        action="approve",
-                        risk="critical",
-                        rule_id="turbo_recursive_delete_outside_workspace",
-                        reason=f"Recursive delete outside writable_roots requires confirmation: {raw_path}",
-                        summary=f"file_delete({raw_path}, recursive=True)",
-                        targets=(raw_path,),
-                    )
-                return PolicyDecision(
-                    action="allow",
-                    risk="medium",
-                    rule_id="turbo_delete_allowed",
-                    reason="Turbo mode allows non-system file deletion.",
-                    summary=f"file_delete({raw_path}, recursive={recursive})",
-                    targets=(raw_path,),
-                )
-            risk: RiskLevel = "critical" if (recursive or not self.is_writable_path(raw_path)) else "high"
-            if self._config.file_delete_requires_approval or recursive or not self.is_writable_path(raw_path) or self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk=risk,
-                    rule_id="file_delete_approval",
-                    reason=f"Deleting local file/folder (recursive={recursive}) requires confirmation.",
-                    summary=f"file_delete({raw_path}, recursive={recursive})",
-                    targets=(raw_path,),
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="medium",
-                rule_id="file_delete_allowed",
-                reason="Delete inside writable root allowed by policy.",
-                summary=f"file_delete({raw_path})",
-                targets=(raw_path,),
-            )
-
-        # 8. Shell execution tools
-        if tool_name in SHELL_COMMAND_TOOLS:
-            return self._evaluate_shell(
-                tool_name=tool_name,
-                command=str(args.get("command") or ""),
-                cwd=str(args.get("cwd") or "."),
-            )
-
-        if tool_name in SHELL_INPUT_TOOLS:
-            text = str(args.get("input_text") or "")
-            return self._evaluate_shell(
-                tool_name=tool_name,
-                command=text,
-                cwd=".",
-                is_interactive_input=True,
-            )
-
-        if tool_name in SHELL_STOP_TOOLS:
-            if self._mode == "strict_readonly" and tool_name == "job_retry":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks retrying jobs.",
-                    summary=f"{tool_name}",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="shell_lifecycle",
-                reason="Stopping/managing existing shell or job.",
-                summary=f"{tool_name}",
-            )
-
-        # 9. Python execution
-        if tool_name in PYTHON_CODE_TOOLS:
-            code = str(args.get("code") or "")
-            cwd = str(args.get("cwd") or ".")
-            cwd_forbidden = self.forbidden_reason(cwd)
-            if cwd_forbidden:
-                return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="forbidden_python_cwd",
-                    reason=cwd_forbidden,
-                    summary=f"run_python(cwd={cwd})",
-                    targets=(cwd,),
-                )
-            code_forbidden = self._text_mentions_forbidden(code)
-            if code_forbidden:
-                return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="forbidden_python_code",
-                    reason=code_forbidden,
-                    summary=f"run_python({code[:80]!r})",
-                    targets=(cwd,),
-                )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks arbitrary Python execution.",
-                    summary=f"run_python(cwd={cwd})",
-                )
-            if self._mode == "turbo":
-                return PolicyDecision(
-                    action="allow",
-                    risk="low",
-                    rule_id="turbo_python_allowed",
-                    reason="Turbo mode allows Python outside forbidden zones.",
-                    summary=f"run_python(cwd={cwd})",
-                    targets=(cwd,),
-                )
-            if _PYTHON_SYSTEM_DANGER_RE.search(code):
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="python_side_effect_approval",
-                    reason="Python code contains recursive delete, subprocess, winreg, or Win32 ctypes calls.",
-                    summary=f"run_python({code.strip().splitlines()[0][:80] if code.strip() else ''})",
-                    targets=(cwd,),
-                )
-            if self._config.shell_outside_writable_requires_approval and not self.is_writable_path(cwd):
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="python_outside_writable_root",
-                    reason=f"run_python cwd is outside writable_roots: {cwd}",
-                    summary=f"run_python(cwd={cwd})",
-                    targets=(cwd,),
-                )
-            if self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="approval_all_python",
-                    reason="approval_all mode requires confirmation for run_python.",
-                    summary=f"run_python(cwd={cwd})",
-                    targets=(cwd,),
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="python_workspace_allowed",
-                reason="Python execution inside writable workspace allowed.",
-                summary=f"run_python(cwd={cwd})",
-                targets=(cwd,),
-            )
-
-        # 10. Desktop GUI action
-        if tool_name in GUI_MUTATION_TOOLS:
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks desktop mouse/keyboard input.",
-                    summary=f"gui_action(window={args.get('window_id')})",
-                )
-            if self._mode == "turbo":
-                return PolicyDecision(
-                    action="allow",
-                    risk="medium",
-                    rule_id="turbo_gui_allowed",
-                    reason="Turbo mode allows desktop GUI actions.",
-                    summary=f"gui_action({args.get('action')})",
-                )
-            if self._config.gui_action_requires_approval or self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="gui_action_approval",
-                    reason="Desktop GUI automation performs live mouse/keyboard actions on your PC.",
-                    summary=f"gui_action(window={args.get('window_id')}, actions={len(args.get('actions') or [])})",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="medium",
-                rule_id="gui_action_allowed",
-                reason="Desktop GUI action allowed by policy.",
-                summary=f"gui_action(window={args.get('window_id')})",
-            )
-
-        # 11. Browser tools
-        if tool_name in BROWSER_SCRIPT_TOOLS:
-            script = str(args.get("script") or "")
-            forbidden = self._text_mentions_forbidden(script)
-            if forbidden:
-                return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="forbidden_browser_script",
-                    reason=forbidden,
-                    summary="browser_run_script",
-                )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks Playwright script execution.",
-                    summary="browser_run_script",
-                )
-            if self._config.browser_script_requires_approval or self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="browser_script_approval",
-                    reason="browser_run_script runs arbitrary Python Playwright code on your host.",
-                    summary=f"browser_run_script(cwd={args.get('cwd', '.')})",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="medium",
-                rule_id="browser_script_allowed",
-                reason="Browser script allowed by policy.",
-                summary="browser_run_script",
-            )
-
-        if tool_name in BROWSER_INTERACT_TOOLS:
-            # Block local file:// or dangerous URL schemes from bypassing filesystem forbidden zones!
-            raw_url = str(args.get("url") or "").strip()
-            if raw_url:
-                scheme = raw_url.split(":", 1)[0].casefold() if ":" in raw_url else ""
-                if scheme not in {"http", "https", "about", "data"}:
-                    return PolicyDecision(
-                        action="deny",
-                        risk="critical",
-                        rule_id="forbidden_browser_url_scheme",
-                        reason=f"Browser navigation only allows http/https/about/data URLs (blocked: {scheme or 'unknown'}://).",
-                        summary=f"{tool_name}({raw_url[:80]})",
-                    )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="medium",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks interactive browser control.",
-                    summary=f"{tool_name}",
-                )
-            if self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="approval_all_browser",
-                    reason="approval_all mode requires confirmation for browser interaction.",
-                    summary=f"{tool_name}",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="browser_interact_allowed",
-                reason="Browser session/interaction allowed.",
-                summary=f"{tool_name}",
-            )
-
-        # 12. Dynamic MCP / Remote admin
-        if tool_name in DYNAMIC_MCP_ADMIN_TOOLS:
-            action_val = str(args.get("action") or "")
-            if action_val in {"list", "status", "inspect", "get"}:
-                return PolicyDecision(
-                    action="allow",
-                    risk="low",
-                    rule_id="mcp_manage_readonly",
-                    reason="Read-only MCP/remote inspection.",
-                    summary=f"{tool_name}(action={action_val})",
-                )
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="deny",
-                    risk="high",
-                    rule_id="strict_readonly_block",
-                    reason="Strict read-only mode blocks modifying MCP/remote servers.",
-                    summary=f"{tool_name}(action={action_val})",
-                )
-            if self._config.mcp_manage_requires_approval or self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="critical",
-                    rule_id="mcp_manage_approval",
-                    reason="Registering or modifying external MCP servers can execute arbitrary binaries.",
-                    summary=f"{tool_name}(action={action_val}, name={args.get('name')})",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="high",
-                rule_id="mcp_manage_allowed",
-                reason="MCP management allowed by policy.",
-                summary=f"{tool_name}(action={action_val})",
-            )
-
-        if tool_name in DYNAMIC_MCP_CALL_TOOLS:
-            nested = str(args.get("name") or "")
-            if self._mode == "strict_readonly":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="strict_readonly_nested_mcp",
-                    reason=f"Nested Dynamic MCP call requires confirmation in strict_readonly mode: {nested}",
-                    summary=f"mcp_tool_call({nested})",
-                )
-            if self._mode == "approval_all":
-                return PolicyDecision(
-                    action="approve",
-                    risk="medium",
-                    rule_id="approval_all_nested_mcp",
-                    reason=f"approval_all mode requires confirmation for nested MCP tool: {nested}",
-                    summary=f"mcp_tool_call({nested})",
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="medium",
-                rule_id="nested_mcp_allowed",
-                reason="Dynamic MCP tool call allowed.",
-                summary=f"mcp_tool_call({nested})",
-            )
-
-        # 13. Unknown future tool -> fail-safe require approval!
-        return PolicyDecision(
-            action="approve",
-            risk="high",
-            rule_id="unknown_tool_approval",
-            reason=f"Unclassified MCP tool '{tool_name}' requires manual confirmation (fail-safe).",
-            summary=f"{tool_name}",
-        )
-
-    def _evaluate_shell(
+    def check_path(
         self,
+        raw: str | Path,
         *,
-        tool_name: str,
-        command: str,
-        cwd: str,
-        is_interactive_input: bool = False,
+        action: str,
+        allow_outside: bool = False,
+        session_roots: list[Path] | None = None,
     ) -> PolicyDecision:
-        short_cmd = (command.strip().splitlines()[0][:100] if command.strip() else "<empty>")
+        tool = "read_file" if action == "read" else "write_file" if action == "edit" else "run_command"
+        syntax = has_bad_windows_syntax(raw)
+        if syntax:
+            return PolicyDecision("deny", tool, action, str(raw), syntax, "high", "windows_path")
+        target = self._target(raw)
+        if action == "read" and self.spill_root is not None and is_under(target.resolve(strict=False), self.spill_root) and target.resolve(strict=False) != self.spill_root:
+            try:
+                resolved = final_path(target)
+            except OSError as exc:
+                return PolicyDecision("deny", tool, action, str(target), f"cannot resolve path: {exc}", "high", "path_resolve")
+            if not is_hardlink(resolved) and is_under(resolved, self.spill_root):
+                return PolicyDecision("allow", tool, action, str(resolved), "guard-generated spill output is readable", "safe", "spill_read")
+        roots = [self._workspace, *(session_roots or [])]
+        inside = self._under_roots(target, roots)
+        if any(is_under(target, root) for root in self._extra_forbidden):
+            return PolicyDecision("deny", tool, action, str(target), "path hits extra_forbidden_paths", "high", "extra_forbidden")
+        if path_has_forbidden(target, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames):
+            reason = path_has_forbidden(target, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames) or "forbidden path"
+            return PolicyDecision("deny", tool, action, str(target), reason, "high", "forbidden_path")
+        if action == "read" and not inside:
+            try:
+                resolved = final_path(target)
+            except OSError as exc:
+                return PolicyDecision("deny", tool, action, str(target), f"cannot resolve path: {exc}", "high", "path_resolve")
+            if is_hardlink(resolved):
+                return PolicyDecision("deny", tool, action, str(resolved), "hardlink aliases are not allowed", "high", "hardlink")
+            reason = path_has_forbidden(resolved, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames)
+            if reason:
+                return PolicyDecision("deny", tool, action, str(resolved), reason, "high", "forbidden_path")
+            return PolicyDecision("allow", tool, action, str(resolved), "whole-PC read is allowed", "safe", "whole_pc_read")
+        if not inside:
+            if action == "read" and self.mode == "turbo":
+                try:
+                    resolved = final_path(target)
+                except OSError as exc:
+                    return PolicyDecision("deny", tool, action, str(target), f"cannot resolve path: {exc}", "high", "path_resolve")
+                if is_hardlink(resolved):
+                    return PolicyDecision("deny", tool, action, str(resolved), "hardlink aliases are not allowed", "high", "hardlink")
+                reason = path_has_forbidden(resolved, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames)
+                if reason:
+                    return PolicyDecision("deny", tool, action, str(resolved), reason, "high", "forbidden_path")
+                return PolicyDecision("allow", tool, action, str(resolved), "turbo mode allows full-disk reads", "moderate", "turbo_read")
+            if not allow_outside:
+                return PolicyDecision("deny", tool, action, str(target), "path is outside the workspace", "high", "workspace")
+            if self.mode == "strict_readonly":
+                return PolicyDecision("deny", tool, action, str(target), "read-only mode", "high", "read_only")
+            try:
+                resolved = final_path(target)
+            except OSError as exc:
+                return PolicyDecision("deny", tool, action, str(target), f"cannot resolve path: {exc}", "high", "path_resolve")
+            if is_hardlink(resolved):
+                return PolicyDecision("deny", tool, action, str(resolved), "hardlink aliases are not allowed", "high", "hardlink")
+            reason = path_has_forbidden(resolved, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames)
+            if reason:
+                return PolicyDecision("deny", tool, action, str(resolved), reason, "high", "forbidden_path")
+            if action == "edit" and self.is_system_write_protected(target, resolved):
+                return PolicyDecision("ask", tool, action, str(resolved), "target is inside a Windows system/program directory", "critical", "system_path_write_approval")
+            if self.mode == "turbo":
+                effect = "allow"
+            elif self.mode == "approval_all":
+                effect = "ask"
+            elif action == "edit":
+                effect = self.config.write_outside_workspace
+            else:
+                effect = self.config.shell_outside_workspace
+            return PolicyDecision(effect, tool, action, str(resolved), "path is outside the workspace", "high", "workspace")
+        if action == "edit" and self.mode == "strict_readonly":
+            return PolicyDecision("deny", tool, action, str(target), "read-only mode", "high", "read_only")
+        try:
+            resolved = final_path(target)
+        except OSError as exc:
+            return PolicyDecision("deny", tool, action, str(target), f"cannot resolve path: {exc}", "high", "path_resolve")
+        if not self._under_roots(resolved, roots):
+            return PolicyDecision("deny", tool, action, str(resolved), "resolved path escapes the allowed roots", "high", "workspace")
+        if is_hardlink(resolved):
+            return PolicyDecision("deny", tool, action, str(resolved), "hardlink aliases are not allowed", "high", "hardlink")
+        if any(is_under(resolved, root) for root in self._extra_forbidden):
+            return PolicyDecision("deny", tool, action, str(resolved), "path hits extra_forbidden_paths", "high", "extra_forbidden")
+        if path_has_forbidden(resolved, self._workspace, self.config.forbidden_segments, self.config.forbidden_filenames):
+            return PolicyDecision("deny", tool, action, str(resolved), "resolved path is forbidden", "high", "forbidden_path")
+        if action == "edit" and self.is_system_write_protected(target, resolved):
+            return PolicyDecision("ask", tool, action, str(resolved), "target is inside a Windows system/program directory", "critical", "system_path_write_approval")
+        if action == "edit" and self.mode == "approval_all":
+            return PolicyDecision("ask", tool, action, str(resolved), "approval mode requires confirmation for every write", "high", "approval_mode")
+        return PolicyDecision("allow", tool, action, str(resolved), "path is inside the allowed roots", "safe", "workspace")
 
-        # 1. CWD forbidden check
-        cwd_reason = self.forbidden_reason(cwd)
-        if cwd_reason:
-            return PolicyDecision(
-                action="deny",
-                risk="critical",
-                rule_id="forbidden_shell_cwd",
-                reason=cwd_reason,
-                summary=f"{tool_name}(cwd={cwd})",
-                targets=(cwd,),
-            )
+    def set_protected_roots(self, roots: list[Path]) -> None:
+        self.protected_roots = list(roots)
 
-        # 2. Catastrophic command hard deny
-        for pattern in self._always_deny_res:
-            if pattern.search(command):
+    def set_spill_root(self, root: Path) -> None:
+        self.spill_root = root.resolve(strict=False)
+
+    @staticmethod
+    def _shell_path(raw: str, cwd: Path) -> Path | None:
+        value = raw.strip().strip('"\'')
+        if not value or value.startswith("-"):
+            return None
+        try:
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            return candidate.resolve(strict=False)
+        except (OSError, ValueError):
+            return None
+
+    def _protected_path(self, path: Path | None) -> Path | None:
+        if path is None:
+            return None
+        for root in self.protected_roots:
+            if path == root or is_under(path, root):
+                return root
+        return None
+
+    def _forbidden_shell_reason(self, text: str) -> str | None:
+        cwd = self._workspace
+        for segment in re.split(r"\s*(?:;|&&|\|\||\r?\n)\s*", text):
+            segment = segment.strip()
+            if not segment:
+                continue
+            cd = re.match(r"^(?:cd|chdir|set-location|sl|push-location|pushd)\b\s*(?:(?:/d|-path)\s+)?(.+)$", segment, re.IGNORECASE)
+            if cd:
+                target = self._shell_path(cd.group(1), cwd)
+                root = self._protected_path(target)
+                if root is not None:
+                    return f"command enters guard state/log path: {root}"
+                if target is not None and target.exists() and target.is_dir():
+                    cwd = target
+                continue
+            root = self._protected_path(cwd)
+            if root is not None:
+                return f"command runs inside guard state/log path: {root}"
+            if re.search(r"(?i)\b(?:get-content|gc|type)\b[^|;\r\n]*[*?]", segment):
+                return "wildcard content reads are not allowed; name the file explicitly"
+            if re.search(r"(?i)\b(?:get-childitem|gci|dir|ls)\b[^\r\n]*\|[^\r\n]*\b(?:get-content|gc|type)\b", segment):
+                return "piped wildcard content reads are not allowed; use grep_search"
+            for token in re.findall(r'[^\s"\'`|&;<>]+', segment):
+                resolved = self._shell_path(token, cwd)
+                root = self._protected_path(resolved)
+                if root is not None:
+                    return f"command references guard state/log path: {root}"
+        return None
+
+    def _forbidden_text_reason(self, text: str) -> str | None:
+        normalized = text.replace("\\", "/").lower()
+        for root in self.protected_roots:
+            root_text = str(root).replace("\\", "/").lower()
+            if root_text and root_text in normalized:
+                return f"command references guard state/log path: {root}"
+            try:
+                rel = root.relative_to(self._workspace).as_posix().lower()
+            except ValueError:
+                continue
+            if rel and (rel + "/" in normalized or rel + "\\" in text.lower()):
+                return f"command references guard state/log path: {root}"
+        for token in re.findall(r'[^\s"\'`|&;<>]+', text):
+            token = token.strip("()[]{},;")
+            if not token or token.startswith("-") or "://" in token:
+                continue
+            if "\\" not in token and "/" not in token:
+                continue
+            try:
+                candidate = Path(token)
+                if not candidate.is_absolute():
+                    candidate = self._workspace / candidate
+                resolved = candidate.resolve(strict=False)
+            except (OSError, ValueError):
+                continue
+            for root in self.protected_roots:
+                if resolved == root or is_under(resolved, root):
+                    return f"command references guard state/log path: {root}"
+        for segment in self.config.forbidden_segments:
+            part = str(segment).replace("\\", "/").strip("/").lower()
+            if not part:
+                continue
+            if "/" in part:
+                if part in normalized:
+                    return f"command references forbidden path: {part}"
+            elif re.search(r"(?<![\w.-])" + re.escape(part) + r"(?![\w.-])", normalized):
+                return f"command references forbidden path: {part}"
+        for name in self.config.forbidden_filenames:
+            part = str(name).strip().lower()
+            if part and re.search(r"(?<![\w.-])" + re.escape(part) + r"(?![\w.-])", normalized):
+                return f"command references forbidden file: {part}"
+        return None
+
+    def _shell_decision(self, command: str) -> PolicyDecision:
+        text = command.strip()
+        if not text:
+            return PolicyDecision("deny", "run_command", "shell", "", "empty command", "high", "shell_empty")
+        forbidden = self._forbidden_shell_reason(text) or self._forbidden_text_reason(text)
+        if forbidden:
+            return PolicyDecision("deny", "run_command", "shell", text, forbidden, "high", "shell_forbidden")
+        for pattern, regex in zip(self.config.always_deny_command_patterns, self._deny_res, strict=False):
+            if regex.search(text):
+                return PolicyDecision("deny", "run_command", "shell", text, f"blocked command pattern: {pattern}", "high", "shell_deny")
+        if self.mode == "strict_readonly":
+            return PolicyDecision("deny", "run_command", "shell", text, "read-only mode", "high", "read_only")
+        if self.mode == "approval_all":
+            return PolicyDecision("ask", "run_command", "shell", text, "approval mode requires confirmation for every command", "high", "approval_mode")
+        if self.mode == "turbo":
+            return PolicyDecision("allow", "run_command", "shell", text, "turbo mode allows the command", "moderate", "turbo_shell")
+        for pattern, regex in zip(self.config.ask_command_patterns, self._ask_res, strict=False):
+            if regex.search(text):
+                return PolicyDecision("ask", "run_command", "shell", text, f"command needs approval: {pattern}", "high", "shell_ask")
+        # Absolute paths outside the workspace in a command line are an approval boundary.
+        for token in re.findall(r"(?:[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+)", text):
+            target = Path(token)
+            if not is_under(target, self._workspace):
                 return PolicyDecision(
-                    action="deny",
-                    risk="critical",
-                    rule_id="catastrophic_command_deny",
-                    reason=f"Command matched catastrophic deny rule: {pattern.pattern}",
-                    summary=f"{tool_name}: {short_cmd}",
-                    targets=(cwd,),
+                    self.config.shell_outside_workspace,
+                    "run_command",
+                    "shell",
+                    text,
+                    f"command references a path outside the workspace: {token}",
+                    "high",
+                    "shell_outside",
                 )
+        return PolicyDecision("allow", "run_command", "shell", text, "command is allowed", "moderate", "shell_allow")
 
-        # 3. Forbidden path references inside command text
-        forbidden_ref = self._text_mentions_forbidden(command)
-        if forbidden_ref:
+    def _browser_decision(self, tool: str, args: dict[str, Any]) -> PolicyDecision:
+        url = ""
+        if tool == "browser_open" or (tool == "browser_act" and browser_action(args) == "goto"):
+            try:
+                url = browser_navigation_url(args)
+            except ValueError as exc:
+                return PolicyDecision("deny", tool, "browser", "", str(exc), "high", "browser_url")
+        if self.mode == "strict_readonly":
+            return PolicyDecision("deny", tool, "browser", url, "read-only mode", "high", "read_only")
+        if self.mode == "approval_all":
             return PolicyDecision(
-                action="deny",
-                risk="critical",
-                rule_id="forbidden_path_in_command",
-                reason=forbidden_ref,
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
+                "ask", tool, "browser", url, "approval_all mode requires confirmation for browser interaction",
+                "moderate", "approval_all_browser",
             )
+        return PolicyDecision("allow", tool, "browser", url, "browser interaction is allowed", "safe", "browser_interact_allowed")
 
-        # 4. Strict read-only mode
-        if self._mode == "strict_readonly":
-            if not is_interactive_input and self._config.auto_allow_readonly_commands and self._is_safe_readonly_command(command):
-                return PolicyDecision(
-                    action="allow",
-                    risk="low",
-                    rule_id="strict_readonly_safe_cmd",
-                    reason="Whitelisted read-only command allowed in strict_readonly mode.",
-                    summary=f"{tool_name}: {short_cmd}",
-                    targets=(cwd,),
-                )
-            return PolicyDecision(
-                action="deny",
-                risk="high",
-                rule_id="strict_readonly_shell_block",
-                reason="Strict read-only mode blocks mutating/unverified shell commands.",
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
-            )
+    def _rule_decision(self, action: str, resource: str) -> PolicyEffect | None:
+        effect: PolicyEffect | None = None
+        denied = False
+        for rule in self.config.rules:
+            if rule.action != action:
+                continue
+            resource_norm = resource.replace("\\", "/").lower()
+            pattern = rule.resource.replace("\\", "/").lower()
+            matched = fnmatch.fnmatch(resource_norm, pattern) or pattern in resource_norm
+            if not matched:
+                continue
+            if rule.effect == "deny":
+                denied = True
+            effect = rule.effect
+        return "deny" if denied else effect
 
-        # 4b. Turbo mode: smooth developer flow — only prompt on genuine system/registry/download-exec dangers!
-        if self._mode == "turbo":
-            if _TURBO_SYSTEM_APPROVAL_RE.search(command):
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="turbo_system_command_approval",
-                    reason="System-level, registry, obfuscated, or download-and-execute command requires confirmation.",
-                    summary=f"{tool_name}: {short_cmd}",
-                    targets=(cwd,),
-                )
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="turbo_shell_allowed",
-                reason="Turbo mode allows developer shell commands outside forbidden zones.",
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
-            )
+    def _combine(self, decisions: list[PolicyDecision], tool: str, action: str) -> PolicyDecision:
+        if not decisions:
+            return PolicyDecision("allow", tool, action, "", "no path arguments", "safe", "default")
+        denied = [d for d in decisions if d.effect == "deny"]
+        if denied:
+            return denied[0]
+        asked = [d for d in decisions if d.effect == "ask"]
+        if asked:
+            return asked[0]
+        return decisions[0]
 
-        # 5. High-risk approval patterns (destructive / obfuscated / system / push)
-        for pattern in self._approval_res:
-            if pattern.search(command):
-                return PolicyDecision(
-                    action="approve",
-                    risk="high",
-                    rule_id="high_risk_command_approval",
-                    reason=f"Command matched high-risk Windows rule: {pattern.pattern}",
-                    summary=f"{tool_name}: {short_cmd}",
-                    targets=(cwd,),
-                )
+    def evaluate(
+        self,
+        tool: str,
+        arguments: dict[str, Any] | None,
+        spec: ToolSpec | None,
+        *,
+        session_roots: list[Path] | None = None,
+    ) -> PolicyDecision:
+        args = arguments or {}
+        if spec is None or spec.name != tool:
+            return PolicyDecision("deny", tool, "read", "", "tool is not registered", "high", "unknown_tool")
+        if spec.action == "task":
+            return PolicyDecision("allow", tool, "task", "", "task/console tool", "safe", "task")
+        if spec.action == "browser":
+            return self._browser_decision(tool, args)
+        if spec.action == "edit":
+            raw = args.get("Path")
+            if not isinstance(raw, str) or not raw.strip():
+                return PolicyDecision("deny", tool, "edit", "", "Path is required", "high", "args")
+            decision = self.check_path(raw, action="edit", allow_outside=True, session_roots=session_roots)
+            rule_effect = self._rule_decision("edit", decision.resource)
+            if rule_effect == "deny" or (rule_effect and decision.rule_id != "system_path_write_approval"):
+                decision = PolicyDecision(rule_effect, tool, "edit", decision.resource, "matched policy rule", decision.risk, "policy_rule")
+            if self.mode == "approval_all" and decision.effect == "allow":
+                decision = PolicyDecision("ask", tool, "edit", decision.resource, "approval mode requires confirmation for every write", "high", "approval_mode")
+            allowed_roots = [self._workspace, *(session_roots or [])]
+            if (
+                self.mode == "guarded_workspace"
+                and decision.effect == "allow"
+                and self.config.write_outside_workspace == "ask"
+                and not self._under_roots(self._target(raw), allowed_roots)
+            ):
+                decision = PolicyDecision("ask", tool, "edit", decision.resource, "write outside workspace requires approval", "high", "workspace_write")
+            return decision
+        if spec.action == "shell":
+            if not isinstance(args.get("CommandLine"), str):
+                return PolicyDecision("deny", tool, "shell", "", "CommandLine is required", "high", "args")
+            decision = self._shell_decision(str(args["CommandLine"]))
+            rule_effect = self._rule_decision("shell", decision.resource)
+            if rule_effect:
+                decision = PolicyDecision(rule_effect, tool, "shell", decision.resource, "matched policy rule", decision.risk, "policy_rule")
+            return decision
+        raw = args.get("Path") or args.get("Url") or args.get("url") or ""
+        if spec.requires_approval:
+            if self.mode == "strict_readonly":
+                return PolicyDecision("deny", tool, "read", "", "read-only mode", "high", "read_only")
+            if raw:
+                decision = self.check_path(str(raw), action="read", allow_outside=False, session_roots=session_roots)
+                if decision.effect == "deny":
+                    return decision
+            if self.mode == "turbo":
+                return PolicyDecision("allow", tool, "read", str(raw), "turbo mode suppresses optional-tool approval", "moderate", "turbo_optional")
+            return PolicyDecision("ask", tool, "read", str(raw), "high-risk capability requires approval", "high", "optional_ask")
+        paths = self._read_paths(args)
+        decisions = [self.check_path(p, action="read", session_roots=session_roots) for p in paths]
+        decision = self._combine(decisions, tool, "read") if decisions else PolicyDecision("allow", tool, "read", "", "no path arguments", "safe", "read")
+        rule_effect = self._rule_decision("read", decision.resource)
+        if rule_effect:
+            decision = PolicyDecision(rule_effect, tool, "read", decision.resource, "matched policy rule", decision.risk, "policy_rule")
+        return decision
 
-        # 6. Safe whitelisted read-only command -> smooth UX
-        if (
-            not is_interactive_input
-            and self._mode == "guarded_workspace"
-            and self._config.auto_allow_readonly_commands
-            and self._is_safe_readonly_command(command)
-        ):
-            return PolicyDecision(
-                action="allow",
-                risk="low",
-                rule_id="readonly_shell_allowed",
-                reason="Whitelisted single-step read-only command.",
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
-            )
-
-        # 7. Outside writable roots -> require approval
-        if self._config.shell_outside_writable_requires_approval and not self.is_writable_path(cwd):
-            return PolicyDecision(
-                action="approve",
-                risk="high",
-                rule_id="shell_outside_writable_root",
-                reason=f"Shell execution outside writable_roots requires approval (cwd={cwd}).",
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
-            )
-
-        # 8. approval_all or interactive shell_send
-        if self._mode == "approval_all" or is_interactive_input:
-            return PolicyDecision(
-                action="approve",
-                risk="medium",
-                rule_id="shell_approval_required",
-                reason="Shell input/command requires confirmation under current policy.",
-                summary=f"{tool_name}: {short_cmd}",
-                targets=(cwd,),
-            )
-
-        # 9. Non-destructive developer command inside a whitelisted writable workspace
-        return PolicyDecision(
-            action="allow",
-            risk="medium",
-            rule_id="workspace_shell_allowed",
-            reason="Command inside writable workspace with no high-risk signals.",
-            summary=f"{tool_name}: {short_cmd}",
-            targets=(cwd,),
-        )
+    def _read_paths(self, args: dict[str, Any]) -> list[str]:
+        raw = args.get("Path")
+        paths = args.get("Paths")
+        result: list[str] = []
+        if isinstance(raw, str) and raw.strip():
+            result.append(raw)
+        if isinstance(paths, list):
+            result.extend(str(p) for p in paths if isinstance(p, str) and p.strip())
+        return result

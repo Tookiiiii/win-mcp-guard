@@ -7,33 +7,22 @@
 
 **一个 美妙绝伦、开箱即用的 Windows MCP 桥接与安全守护框架**-------将网页端的AI对话助手鞭策成可以在你电脑上工作的agent
 
-且全程无反代,意味着封号的风险几乎没有
+内置 **OAuth 2.1 + PKCE**、**MCP Streamable HTTP**、**12 个核心 Agent 工具**、**workspace 与会话目录热授权**、**四档权限与交互式审批**、**本地控制台和桌面审批窗**、**出站脱敏和超长输出保存**、**Cloudflare Tunnel** 与**托盘熔断**。Windows 和浏览器工具按需启用。`proxy` 模式可连接一个已运行的 MCP 服务。
 
-其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**30 个原生 Windows Agent 工具（含长任务连续工作、控制台实时对讲与硬刹车引擎）**、**全盘策略防火墙与会话级目录热授权**、**仿 Gemini 桌面端暗/亮双主题本地控制台 + 双向联动 HITL 审批**、**出站密钥脱敏盾与 16KB 上下文自动落盘瘦身**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
-
-无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
+独立模式不依赖第三方 MCP 服务。网页模型直接连接 WinMCP Guard 的 MCP 端点。
 
 需要注意的是,如果想方便地使用本项目,最好拥有一个自己的域名,否则每次使用都需要一次授权,还是挺麻烦的
 
 ---
 
-## v0.4.1 / v0.4.0 重磅更新
+## 长任务协作
 
-- **真·实时双向对讲 & 硬刹车急停（v0.4.1 新增）**：
-  - 彻底解决网页端后台循环“闷头跑不听话、发消息也不停、全程不说话”的痛点：
-  - 新增第 30 项免审内置工具 **`console_say`**：让 AI 无需结束后台工具链即可直接在本地桌面控制台以 Gemini 气泡形式和你实时聊天、答疑或汇报；
-  - **必回对话闸门（Reply-Gate）**：在控制台默认发话后，暂缓 AI 下一次执行类工具，强制它先用 `console_say` 正面回复，回复完自动解锁继续；
-  - **硬刹车急停（Pause-Gate）**：点击顶栏/底部「暂停 AI」或直接输入包含“停下/暂停/别做了/stop”的消息，**立即锁定全部执行类工具**并要求 AI 停手回复（逼迫网页端结束循环在对话框与控制台双端开口），直到你点击「恢复执行」才解锁；
-  - **4 步防沉默提醒（Nudge）**：AI 连续静默执行 4 次业务工具未汇报时自动温和催促，彻底治好哑巴毛病。
-- **长任务连续工作 & 边做边汇报引擎**（补齐网页端与本地 Agent IDE 的核心体验差）：
-  - 新增 `task_begin`、`task_report`、`task_context` 三个免审内置工具，持久化记录任务总目标、步骤清单、阶段性中文进度汇报、已验证事实、已排除弯路与涉及文件；
-  - **跨窗口无损续传**：网页对话超时、上下文接近上限或新开窗口时，调一次 `task_context(action="resume")` 或粘贴控制台一键生成的交接单（`state/tasks/active_handoff.md`），3 秒恢复工作记忆；
-  - **上下文瘦身与自动落盘（Spillover）**：大对象紧凑序列化，单次输出超过 `16,000` 字符先脱敏再自动落盘到 `state/spillover/`，只回传头尾精炼预览与路径供模型按需翻页，告别长任务几轮就撑爆窗口；
-  - **MCP 协议级协作引导 + 双向实时“耳返”纠偏**：在 `initialize` 下发 `instructions`，同时支持在控制台底部输入框随时向后台干活的 Gemini 发送实时纠偏留言，随下一次任意工具返回自动送达（无需强行打断对话）。
-- **仿 Gemini 桌面端暗/亮双主题现代化控制台**：
-  - 由本机 FastAPI 直接托管并通过独立隔离 Profile 的 Edge/Chrome `--app` 无地址栏窗口启动，支持暗/亮双主题一键切换、星云径向光晕、左侧历史任务列表、实时 SSE 进度时间线、分段胶囊模式切换、热授权目录可视化管理与统一视觉的 OAuth 授权页；
-  - **三重防公网穿透安全锁**：拒绝一切带 Cloudflare/代理转发头的请求、强制本机 Host + 256-bit 内存一次性会话令牌（并自动纳入脱敏库），公网隧道访问 `/ui` 直接 `403`；
-  - **控制台 ↔ 桌面弹窗双端联动审批**：高危审批在控制台顶部与桌面置顶窗同步弹出，哪边先点算哪边，另一边自动关闭。
+- `task_begin` 建立任务，`task_report` 更新进度。换窗口时，在新会话用 `task_context(Action="resume", TaskId="原任务 ID")` 接续，再按原 ID 汇报。控制台可以复制交接单；关闭旧 MCP 会话不会删掉任务记录。
+- 控制台显示任务步骤、工具事件和审批。模型可用 `console_say` 回复。必回消息需要先回复；「暂停 AI」阻止新的执行调用。
+- `run_command` 转入后台后，同一会话可用 `manage_task` 读取增量日志或停止进程。换窗不转移后台进程；本机控制台的「实时日志 → 本机命令」可跨会话停止单个进程，暂停或切到严格只读也可用。
+- 需要审批时可在控制台或桌面审批窗决定。`run_command` 的审批等待和前台等待共用默认 45 秒的预算。有空余后台槽时，超时后原进程继续运行；审批超时则返回一次性票据，批准后用相同参数重试。
+
+历次发布记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -47,40 +36,35 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
         │
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                     WinMCP Guard（独立完全体 v0.4）                      │
+│                     WinMCP Guard（独立完全体 v0.5）                      │
 │                                                                         │
 │  [1] 内置 OAuth 2.1 授权服务端（RFC 9728 / 8414 / 7591 / 7636 PKCE）     │
-│      • 暗/亮自适应 PIN 授权页 + IP 爆破限流 + Refresh Token 轮换         │
-│      • 鉴权优先闸门：未登录请求直接 401（绝不误弹桌面审批窗口）          │
-│      • SSE 保活心跳（每 12s）：长耗时工具不触发 Cloudflare 524 超时      │
+│      • PIN 授权页 + IP 爆破限流 + refresh token 轮换与撤销              │
+│      • 鉴权优先闸门：未登录请求直接 401（绝不误弹审批）                  │
 │                                                                         │
-│  [2] 策略防火墙、会话目录热授权 & 双端联动 HITL 审批                     │
-│      • 全盘只读 + 白名单目录可写 + 实时会话级临时目录热授权              │
+│  [2] workspace 路径策略与审批                                           │
+│      • 词法路径 + 最终 NT 路径 + reparse point 检查                     │
 │      • 永久 Windows 禁区（.ssh / 浏览器 Cookie / 密钥 / .env）           │
-│      • 控制台审批卡片 ↔ 置顶 Tk 审批窗双端抢答 + 60s 超时自动拒绝        │
+│      • 控制台审批卡片 + 一次性审批票据                                  │
 │                                                                         │
-│  [3] 30 个原生内置 Windows Agent 工具                                   │
-│      • 连续工作与实时对讲（4）：task_begin / task_report / task_context  │
-│        / console_say 持久化步骤板、气泡实时对讲、硬刹车急停与跨窗交接单  │
-│      • 文件与办公（10）：文本/PDF/Word/Excel(.xlsx)/PPT(.pptx) 原生直读、│
-│        读写/精确编辑/Unified Diff 补丁/删除/列目录/树/ripgrep/看图、     │
-│        git_checkpoint（大重构前无损 Git 快照）                           │
-│      • 命令与脚本（6）：UTF-8 PowerShell、自动路由宿主机 Python、        │
-│        可控后台任务（启动/列举/抓日志/终止）                             │
-│      • Windows 特色能力（3）：Everything 毫秒级全盘 IPC 搜索、           │
-│        Windows Toast 桌面通知、本机环境画像（machine_profile）           │
-│      • 桌面 GUI 操控（3）：UIAutomation 按控件名点击/设值、              │
-│        中文输入法免疫粘贴（自动备份并还原用户剪贴板）、窗口截图          │
-│      • 本地浏览器（4）：Playwright Chromium，支持独立隔离持久登录态      │
-│        Profile 与自动提取可见交互元素 CSS 选择器                         │
+│  [3] 12 个核心 Agent 工具 + 可选 Windows/浏览器包                        │
+│      • 连续工作与对讲（4）：task_begin / task_report / task_context     │
+│        / console_say                                                    │
+│      • 文件与办公（6）：read_file / write_file / edit_file /            │
+│        find_files / grep_search / context                               │
+│      • 命令与后台（2）：run_command / manage_task                       │
+│      • Windows 可选（5）：everything_search / gui_state / gui_action /  │
+│        run_python / image_view                                          │
+│      • 本地浏览器（4）：browser_open / browser_snapshot /               │
+│        browser_act / browser_close                                      │
 │                                                                         │
 │  [4] 出站密钥脱敏盾 + 上下文自动落盘瘦身（Spillover）                    │
 │      • 自动擦除私钥 PEM、JWT、常见云/AI Token 及本机 OAuth PIN/令牌      │
 │      • 超 16KB 输出脱敏落盘并回传精炼头尾预览，保护网页端长上下文        │
 │                                                                         │
-│  [5] 仿 Gemini 桌面端本地控制台（Edge App 独立窗）+ 系统托盘熔断         │
+│  [5] 本地控制台与系统托盘熔断                                            │
 │      • 三重防公网穿透锁（仅本机可访问，公网隧道访问 /ui 直接 403）       │
-│      • 暗/亮双主题、SSE 实时进度与日志流、耳返纠偏、一键紧急熔断         │
+│      • SSE 实时进度与日志流、耳返纠偏、一键紧急熔断                     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -90,12 +74,22 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
 
 - **独立完全体**：不依附外部上游 MCP 服务，不夹带未知黑盒依赖，所有鉴权、工具执行、审批、脱敏与隧道代码全部清晰可读、可控可审计。
 - **为 Windows 中文日常开发与办公量身打造**：
-  - 全链路强制 UTF-8（PowerShell / Python / 日志不乱码）；
-  - `file_read` 零额外依赖即可直读 `.xlsx` 多工作表与 `.pptx` 幻灯片，加上 PDF / `.docx` 覆盖绝大多数办公文件；
-  - `run_python` 自动绕开自身 `.venv` 和微软商店空壳，直接调用你宿主机已装满常用库的 Python；
-  - `gui_action` 输入中文时自动走「备份剪贴板 → UTF-16 粘贴 → 还原剪贴板」，彻底告别中文输入法吞字乱码；
-  - 浏览器 `profile` 与你日常主浏览器（Chrome / Edge）**100% 物理隔离**，既能保存工作后台登录态，又不碰主浏览器任何 Cookie 和密码。
-- **顺手与安全兼得**：支持从极速无打扰的 **Turbo 模式** 到 **严格只读** 的 4 档策略热切换，无论切到哪一档，敏感禁区拦截、出站脱敏盾、一键紧急熔断永远在线。
+  - 命令默认使用 PowerShell 7。显式启用 `agent.allow_windows_powershell_5_1` 后可回退 5.1，工具结果和审计日志会标记回退；
+  - `read_file` 零额外依赖即可直读 `.xlsx` 多工作表与 `.pptx` 幻灯片，加上 PDF / `.docx` 覆盖绝大多数办公文件；
+  - `run_python` 默认使用 Guard 的 Python 解释器，也可用 `windows.python_executable` 指定其他解释器。
+  - `gui_action` 可对 UI Automation 控件执行点击、聚焦和输入。
+  - 浏览器包使用独立的 Playwright profile，可保存网站登录状态。
+- **顺手与安全兼得**：支持 `turbo`、`guarded_workspace`、`approval_all`、`strict_readonly` 四档模式，控制台可热切换；无论哪一档，敏感禁区拦截、出站脱敏盾、一键紧急熔断永远在线。
+
+---
+
+## 从 v0.4.1 升级
+
+0.5 开发版更换了工具名、配置结构和 OAuth scope，不能直接复用 v0.4.1 的配置或状态。
+
+1. 正常退出旧版。在单独的检出目录安装新版，用下面的 `init` 生成配置和密钥。保留旧目录，不复制旧 `config.local.yaml`、密钥、`state/` 或浏览器 profile。`init` 不会覆盖已有配置。
+2. 在新配置中填写 `policy.default_workspace`，按需设置可写目录、隧道和工具包。启动前运行 `check`，确认报告中的 `shell` 为 PowerShell 7，或为已显式配置的 5.1 回退。
+3. 在网页端重新注册并授权 MCP 连接，更新保存的协作指令。旧的 `file_read`、`run_shell`、`job_*` 等工具名不再可用。旧 `file_delete`、`file_patch`、`git_checkpoint` 已移除，Shell 删除走独立命令策略，单文件快照不覆盖 Shell 操作或整个仓库。
 
 ---
 
@@ -121,21 +115,16 @@ python -m venv .venv
 ```
 
 该命令会自动在本地生成以下文件（均已加入 `.gitignore`，**不会被 Git 提交**）：
-- `config.local.yaml` — 安全策略、可写目录白名单、Cloudflare Tunnel 模式（默认 `quick` 免域名即开即用，也可改 `named` 接自己的域名）
-- `profile.local.yaml` — 提供给 `machine_profile` 工具的非敏感工作区与工具链说明
-- `secrets.local.json` — 自动生成的强随机 `oauth_admin_pin` 与 256-bit `oauth_jwt_secret`
+- `config.local.yaml`: workspace、四档模式、Cloudflare Tunnel 模式（模板默认 `quick`，免域名即开即用；也可改 `named` 接自己的域名）
+- `secrets.local.json`: 自动生成的强随机 `oauth_admin_pin` 与 256-bit `oauth_jwt_secret`
 
-### 3. 本地自检与弹窗预览
+需要使用 Windows 或浏览器工具时，在 `config.local.yaml` 中打开所需的 `windows.*` 或 `browser.enabled` 开关。
+
+### 3. 本地自检
 
 ```powershell
-# 全项体检（配置、OAuth、30 个内置工具、宿主机 Python、Everything 检索）
+# 纯只读体检（配置、工具面、OAuth 开关、PowerShell）；不会创建 state/secrets
 .\.venv\Scripts\win-mcp-guard check --config config.local.yaml
-
-# 预览桌面高危审批弹窗（仅演示，不会执行任何操作）
-.\.venv\Scripts\win-mcp-guard test-dialog
-
-# 测试 Windows 桌面 Toast 通知
-.\.venv\Scripts\win-mcp-guard test-toast
 ```
 
 ### 4. 启动托盘守护并接入 Gemini Web
@@ -146,64 +135,73 @@ python -m venv .venv
 .\.venv\Scripts\win-mcp-guard tray --config config.local.yaml
 ```
 
-在弹出的 **本地桌面控制台** 中：
+托盘通过默认浏览器打开本地控制台。在控制台中完成接入：
+
 1. 点击 **「复制 MCP 地址」**（如免域名隧道 `https://xxxx.trycloudflare.com/mcp` 或你的自定义域名 `https://mcp.example.com/mcp`）；
 2. 打开 **Gemini Web (`gemini.google.com`)** → **Settings → Connected Apps → Custom Apps → Add custom app**，粘贴 MCP 地址；
 3. 跳转到 WinMCP Guard OAuth 授权页后，点击控制台的 **「复制 OAuth 管理员 PIN」** 粘贴确认即可完成配对；
-4. （强烈推荐）在控制台「接入与指令」页点击 **「一键复制指令」**，粘贴到 Gemini 的 Saved Info 或 Gem 中，即可稳定开启**边做边汇报、长任务实时看板与跨窗口无损续传**！
+4. 在控制台「接入与指令」页复制协作指令，更新 Gemini 的 Saved Info 或 Gem。换窗时可粘贴控制台的任务交接单，凭原任务 ID 接续。
 
 ---
 
-## 30 个内置工具一览
+## 12 个核心工具 + 可选包
 
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
-| **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |
-| **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX、精确 diff 修改、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
-| **命令与脚本（6）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取 |
-| **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |
-| **桌面 GUI（3）** | `gui_list` `gui_state` `gui_action` | UIAutomation 窗口控件树、按控件名点击/设值、中文防输入法乱码粘贴、实时截屏 |
-| **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium，支持独立隔离持久 `profile`、页面截图、自动提取交互元素 CSS 选择器 |
+| **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 实时进度与气泡对讲、跨对话交接（`resume`/`checkpoint`/`complete`） |
+| **文件与办公（6）** | `read_file` `write_file` `edit_file` `find_files` `grep_search` `context` | 文本/PDF/DOCX/XLSX/PPTX 直读、精确编辑、文件名/内容搜索、workspace 上下文 |
+| **命令与后台（2）** | `run_command` `manage_task` | UTF-8 PowerShell、45 秒软超时转后台、后台任务列表/日志/终止 |
+| **Windows 可选（5）** | `everything_search` `gui_state` `gui_action` `run_python` `image_view` | Everything 索引、UI Automation、Python 和图片读取。索引结果和图片路径限 workspace、永久白名单及会话授权目录 |
+| **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium、命名会话和持久 profile。打开和 `goto` 支持 `http:`、`https:`、`about:`、`data:`。全审批模式下，打开、操作、关闭均需审批。 |
 
 ---
 
-## 四档安全策略（实时监控台一键热切换）
+## 四档启动模式（控制台可热切换）
 
-| 策略模式 | 全盘只读（禁区外） | 日常写文件 / Shell / Python / GUI | 危及系统的操作（`C:\Windows`、`reg delete`、`iwr\|iex` 等） |
+| 模式 | `read_file` | 写文件 / 命令 | 越界写入或高危命令 |
 |---|---|---|---|
-| **⚡ 极速 Turbo** (`turbo`) | 自动放行 | **自动放行（低摩擦流畅开发）** | **弹出桌面审批确认** |
-| **🛡️ 白名单护栏** (`guarded_workspace`，默认) | 自动放行 | `writable_roots` 及临时热授权目录内放行；目录外弹窗（支持一键本会话放行） | **弹出桌面审批确认** |
-| **🔒 严格只读** (`strict_readonly`) | 自动放行 | **全部拦截** | **全部拦截** |
-| **✋ 全审批** (`approval_all`) | 自动放行 | **全部弹出桌面审批确认** | **弹出桌面审批确认** |
+| **`turbo`** | 全盘读取 | 常规写入与命令放行，GUI/Python/浏览器不弹审批 | 文件工具写系统目录仍要审批；敏感禁区与匹配的灾难命令仍拒绝 |
+| **`guarded_workspace`**（默认） | 全盘读取 | workspace、永久白名单与本会话授权目录可写 | 越界写入、文件工具写系统目录和匹配的高风险命令需审批 |
+| **`approval_all`** | 全盘读取 | **每次写入/命令都审批** | 审批；灾难命令拒绝 |
+| **`strict_readonly`** | 全盘读取 | **全部拦截**（无 `manage_task`） | **全部拦截** |
+
+在控制台添加的热授权目录随会话生效，切模式、熔断或会话过期时清空。永久白名单用 `policy.writable_roots` 配置。`policy.system_write_protected_roots` 下的系统目录不可热授权；文件写入只能逐次审批。Shell 仍走独立的命令策略。
 
 ### 永不关闭的底层安全红线
-1. **永久禁区（读写全禁）**：`.ssh`、`.cloudflared`、`.aws`、`.gnupg`、Chrome/Edge/Firefox `User Data` 与 Profiles、`.env`、`secrets.json`、`secrets.local.json`、`config.local.yaml`、`oauth_clients.json`、`oauth_refresh.json`、Windows 注册表 SAM/Config 等路径——无论任何模式、即使通过符号链接或 unified-diff 补丁或浏览器 `file://` 协议均强制拦截。
-2. **出站密钥脱敏盾**：所有返回给远端 AI 的工具输出自动经过正则与精确密钥池双重脱敏，确保私钥、JWT、云/AI API Token 以及本机 OAuth PIN/密钥绝不流出本机。
-3. **一键紧急熔断**：控制台左下角或托盘右键点击熔断，立即对所有 MCP 请求返回 `503`、清空全部会话临时目录热授权、终止所有运行中的后台任务并关闭 Cloudflare Tunnel 进程树。
-4. **本地控制台三重防穿透锁**：桌面控制台（`/ui` 与 `/api/local/*`）拒绝一切含代理/Cloudflare 转发头的请求、校验本机 `Host` 与高熵内存一次性会话令牌（并自动纳入脱敏库），绝不向公网隧道暴露管理界面。
+1. **文件工具禁区（读写全禁）**：`.ssh`、`.cloudflared`、`.aws`、`.gnupg`、Chrome/Edge/Firefox `User Data` 与 Profiles、`.env`、`secrets.json`、`secrets.local.json`、`config.local.yaml`、`oauth_clients.json`、`oauth_refresh.json`、`oauth_revoked.json`、Windows 注册表 SAM/Config 等路径，经符号链接或 junction 也按最终路径拦截。shell 仍受命令文本策略约束，不能替代 OS 沙箱。
+2. **出站密钥脱敏盾**：返回给远端 AI 的文本和 JSON 输出经过正则与精确密钥池双重脱敏，覆盖私钥、JWT、云/AI API Token 和本机 OAuth 密钥。图片和未知二进制不在此范围内。
+3. **一键紧急熔断**：控制台左下角或托盘右键点击熔断，立即对所有 MCP 请求返回 `503`、终止已登记的后台和前台命令，并停止 Cloudflare Tunnel 进程树。
+4. **本地控制台访问检查**：`/ui` 与 `/api/local/*` 校验请求来自本机。页面从 `/ui#token=…` 获取临时令牌，并换取 HttpOnly cookie 后访问本机 API。
 
 ---
 
 ## Cloudflare Tunnel 模式说明
 
-在 `config.local.yaml` 的 `tunnel.mode` 中可选三种接入方式：
-- `quick`（默认）：**零域名开箱即用**，启动时自动拉起 Cloudflare Quick Tunnel 生成 `https://*.trycloudflare.com` 并自动同步给 OAuth 元数据；
+在 `config.local.yaml` 的 `tunnel.mode` 中可选：
+- `quick`（模板默认）：**零域名开箱即用**，启动时自动拉起 Cloudflare Quick Tunnel 生成 `https://*.trycloudflare.com` 并自动同步给 OAuth 元数据；未提供配置文件时使用 `none`。
 - `named`：使用你自己的 Cloudflare 托管域名与本地 `cloudflared-config.yml`，固定长期 URL（如 `https://mcp.yourdomain.com/mcp`）；
 - `none`：不托管隧道，自行使用 Nginx / Caddy / Tailscale Funnel 等反向代理转发到 `http://127.0.0.1:8765`。
 
-> **安全免责声明**：赋予任何 AI Agent 本地终端或桌面操作能力都伴随真实的主机级安全风险（尤其是访问不可信网页时的 Prompt Injection 风险）。WinMCP Guard 提供了多层纵深防护（OAuth 2.1 + 策略防火墙 + 桌面 HITL 确认 + 出站脱敏 + 一键熔断），但任何用户态程序都不是硬件虚拟化边界。处理不可信外部任务时请保持护栏/审批模式，分析可疑样本请使用虚拟机或沙箱环境。
+> **安全免责声明**：赋予任何 AI Agent 本地终端或桌面操作能力都伴随真实的主机级安全风险（尤其是访问不可信网页时的 Prompt Injection 风险）。WinMCP Guard 提供了多层纵深防护（OAuth 2.1 + workspace 路径策略 + 审批 + 出站脱敏 + 一键熔断），但任何用户态程序都不是硬件虚拟化边界。处理不可信外部任务时请保持 `guarded_workspace` 模式审批，分析可疑样本请使用虚拟机或沙箱环境。
 
 ---
 
-## 可选 Proxy 防火墙模式
+## 可选 Proxy Gateway 模式
 
-如果你想把 WinMCP Guard 的策略防火墙、桌面审批弹窗、Everything 搜索和出站脱敏盾挂载到**其他** StreamableHTTP MCP 服务之前，只需在 `config.local.yaml` 中将 `server.mode` 改为 `"proxy"` 并填写 `server.upstream_url` 即可。
+把 `server.mode` 设为 `"proxy"`，并填写 `server.upstream_url`（例如 `http://127.0.0.1:8766/mcp`）。此时 WinMCP Guard 作为独立网关监听 `/mcp`：
+
+- Proxy 将当前模式可用的本机工具与上游的 `tools/list` 合并。同名工具由本机执行，列表显示本机 schema。
+- 默认不信任上游自报的 `annotations.readOnlyHint`。只将本机核实的只读工具名填入 `server.upstream_readonly_tools`。其余上游工具以及资源读取、prompt 获取在 `guarded_workspace` 和 `approval_all` 下需审批，`turbo` 下放行，`strict_readonly` 下拒绝。
+- `require_upstream_auth` 控制调用前的上游鉴权探测。启用本地 OAuth 时，请求还需要通过本地鉴权。
+- Proxy 转发批量 POST、GET SSE 和 DELETE。SSE 按事件处理多行数据并脱敏；熔断后停止转发已有 GET SSE 流的数据。
+
+---
 
 ## 运行自动化测试
 
 ```powershell
 .\.venv\Scripts\pip install -e ".[all,dev]"
-.\.venv\Scripts\pytest -v
+.\.venv\Scripts\python -m pytest -v
 ```
 
 ## 开源协议

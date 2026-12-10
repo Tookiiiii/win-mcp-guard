@@ -1,93 +1,99 @@
-# WinMCP Guard v0.4 — Public Sanitized Configuration Template (Standalone All-in-One)
-# Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
+# WinMCP Guard configuration
+# version: 0.5.0.dev0
+# Copy to config.local.yaml; paths are resolved relative to this file.
 
 server:
-  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 29 built-in Windows tools.
-  # "proxy": Optional reverse-proxy firewall mode sitting in front of another MCP server.
-  mode: "standalone"
+  mode: "standalone"              # standalone | proxy（proxy 为独立 gateway 模式）
   listen_host: "127.0.0.1"
   listen_port: 8765
-  # Set to your custom HTTPS domain when using tunnel.mode="named" or Nginx/Caddy.
-  # Leave null when using tunnel.mode="quick" (auto-detected trycloudflare.com URL).
   public_base_url: null
-  # Localhost-only Gemini-Desktop-styled control console (/ui, triple-locked against public tunnel access)
   console_enabled: true
+  desktop_approval: true          # 控制台审批票据同步弹出原生桌面窗口
+  upstream_url: "http://127.0.0.1:8766/mcp"  # 仅 proxy 模式使用
+  upstream_timeout_s: 60
+  require_upstream_auth: true
+  upstream_readonly_tools: []     # 仅 proxy；本机确认过的只读上游工具名，不信任上游自报标记
+  console_session_minutes: 120
+  allowed_origins: []
+  instructions: ""
+  rate_limit:
+    per_minute: 60
+    per_hour: 300
+    per_day: 2000
+
+agent:
+  approval_ttl_s: 120
+  approval_wait_s: 45               # 先阻塞等待即时审批；超时才返回票据让模型重试
+  command_timeout_s: 45             # run_command 前台等待预算；现场审批也计入同一次预算
+  max_write_bytes: 10000000
+  max_foreground_commands: 2
+  max_concurrent_jobs: 8
+  max_job_log_bytes: 5000000
+  history_max_snapshots: 20
+  session_idle_timeout_s: 1800
+  spill_ttl_s: 604800
+  cache_ttl_s: 86400
+  task_tools_enabled: true
+  allow_windows_powershell_5_1: false
+
+policy:
+  mode: "guarded_workspace"      # turbo | guarded_workspace | strict_readonly | approval_all
+  default_workspace: "."
+  writable_roots: []             # 永久可写目录（workspace 之外）
+  extra_forbidden_paths: []
+  system_write_protected_roots:
+    - "C:\\Windows"
+    - "C:\\Program Files"
+    - "C:\\Program Files (x86)"
+    - "C:\\ProgramData"
+  write_outside_workspace: "ask"
+  shell_outside_workspace: "ask"
+  # 安全默认值由代码提供；rules 只放自定义规则。
+  # 若要覆盖 forbidden_* 或命令模式，必须完整复制代码默认项，否则会丢失默认保护。
+  rules: []
 
 oauth:
   enabled: true
-  # Auto-generated with strong random PIN & JWT secret on first run (gitignored!)
-  secrets_file: "secrets.local.json"
   state_dir: "state"
-  access_token_ttl_s: 604800      # 7 days
-  refresh_token_ttl_s: 2592000    # 30 days
+  secrets_file: "secrets.local.json"
   code_ttl_s: 300
+  access_token_ttl_s: 604800          # 7 days，减少网页端频繁重连
+  refresh_token_ttl_s: 2592000
+  refresh_grace_s: 300
+  token_cache_ttl_s: 30
+  token_cache_max: 256
+  max_clients: 256
   allow_localhost_no_auth: false
+  owner_password: ""
 
 tunnel:
-  # "quick": Zero-domain instant HTTPS via Cloudflare Quick Tunnel (*.trycloudflare.com)
-  # "named": Permanent custom domain via your cloudflared-config.yml
-  # "none":  Bring your own reverse proxy (Nginx, Caddy, Tailscale Funnel, etc.)
-  mode: "quick"
+  mode: "quick"                  # none | quick | named（模板默认 quick；无配置文件时代码默认 none）
   cloudflared_exe: null
   cloudflared_config: null
   protocol: "http2"
-
-policy:
-  # Modes (switchable live from the Windows System Tray):
-  #   turbo:                           Fast low-friction mode (auto-allows PC dev/file/shell/Python/GUI;
-  #                                    still hard-blocks forbidden zones, catastrophic commands, system writes,
-  #                                    registry/download-exec, and keeps outbound secret redaction active!)
-  #   guarded_workspace (Recommended): Whole-PC read-only + writable_roots allow writes/scripts
-  #                                    + desktop HITL approval for outside writes/recursive deletes/system cmds
-  #   strict_readonly:                 Blocks all mutations, shells, Python, GUI actions
-  #   approval_all:                    Prompts desktop approval for almost every non-readonly call
-  mode: "guarded_workspace"
-  default_workspace: "C:\\Users\\YOUR_USER\\Desktop\\workspace"
-  writable_roots:
-    - "C:\\Users\\YOUR_USER\\Desktop\\workspace"
-  extra_forbidden_paths: []
-  auto_allow_readonly_commands: true
-  shell_outside_writable_requires_approval: true
-  file_delete_requires_approval: true
-  gui_action_requires_approval: true
-  browser_script_requires_approval: true
-  link_create_requires_approval: true
-  mcp_manage_requires_approval: true
-  approval_timeout_s: 60
+  public_base_url: null
 
 redactor:
   enabled: true
   max_response_chars: 120000
-  # Auto-spill tool outputs exceeding this char budget to state/spillover/ and return a compact head/tail preview
-  # so Gemini Web long tasks stay lean without blowing up the context window (set 0 to disable)
   inline_spillover_chars: 16000
-  # Additional local secret files whose exact values will never be allowed to leave your PC
-  secret_files: []
+  secret_files:
+    - "secrets.local.json"
 
-native_tools:
-  enabled: true
-  enable_gui_tools: true
-  enable_browser_tools: true
-  # Optional explicit Python executable for `run_python`. Leave null to auto-detect the host Python (skipping Guard's .venv & WindowsApps stub).
+windows:
+  everything: false
+  gui: false
+  python: false
+  image: false
+  everything_exe: "C:\\Program Files (x86)\\Everything\\Everything.exe"
+  es_exe: null
   python_executable: null
-  # Isolated directory for Playwright persistent work profiles (`browser_open(profile=...)`), completely separate from daily Chrome/Edge.
-  browser_profiles_dir: "state/browser_profiles"
-  shell_default_timeout_s: 30
-  shell_max_timeout_s: 600
-  everything:
-    enabled: true
-    es_path: null
-    everything_exe_path: "C:\\Program Files (x86)\\Everything\\Everything.exe"
-    auto_start_everything: true
-    max_results: 100
-    fallback_scan_roots:
-      - "C:\\Users\\YOUR_USER\\Desktop\\workspace"
-  desktop_notify:
-    enabled: true
-    app_id: "WinMCP Guard"
-  machine_profile:
-    enabled: true
-    profile_path: "profile.local.yaml"
+
+browser:
+  enabled: false
+  headless: true
+  profiles_dir: "state/browser_profiles"
+  navigation_timeout_s: 30
 
 audit:
   log_path: "logs/guard_audit.jsonl"

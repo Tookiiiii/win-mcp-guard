@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-mcp-guard"
-version = "0.4.1"
-description = "Standalone Windows MCP bridge & security guardian for remote AI agents (Gemini Web Task Mode, ChatGPT, Claude) — built-in OAuth 2.1, StreamableHTTP MCP, whole-PC policy firewall, HITL desktop approval, Everything IPC search, GUI/Playwright automation, outbound secret redaction, Cloudflare Tunnel & System Tray Kill Switch."
+version = "0.5.0.dev0"
+description = "Windows MCP bridge for local files, PowerShell, task handoff, and interactive approvals."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -36,7 +36,6 @@ dependencies = [
     "python-multipart>=0.0.9",
     "pystray>=0.19.5",
     "pillow>=10.3.0",
-    "winotify>=1.1.0; platform_system == 'Windows'",
 ]
 
 [project.urls]
@@ -45,25 +44,24 @@ Repository = "https://github.com/Tookiiiii/win-mcp-guard"
 Issues = "https://github.com/Tookiiiii/win-mcp-guard/issues"
 
 [project.optional-dependencies]
-gui = [
+documents = [
+    "pypdf>=5.0.0",
+]
+windows = [
     "uiautomation>=2.0.29; platform_system == 'Windows'",
 ]
 browser = [
     "playwright>=1.44.0",
 ]
-docs = [
-    "pypdf>=5.0.0",
-    "python-docx>=1.1.0",
-]
 all = [
+    "pypdf>=5.0.0",
     "uiautomation>=2.0.29; platform_system == 'Windows'",
     "playwright>=1.44.0",
-    "pypdf>=5.0.0",
-    "python-docx>=1.1.0",
 ]
 dev = [
     "pytest>=8.2.0",
     "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
 ]
 
 [project.scripts]
@@ -76,3 +74,11 @@ where = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+  "core: default in-process suite",
+  "windows: Windows integration",
+  "browser: Playwright integration",
+  "e2e: real port or tunnel smoke",
+  "pwsh: real PowerShell process",
+  "slow: test takes longer than 5 seconds",
+]

@@ -29,6 +29,7 @@ _CONSOLE_HTML = r"""<!doctype html>
     })();
   </script>
   <style>
+    [hidden] { display: none !important; }
     :root {
       --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
       --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
@@ -1477,6 +1478,22 @@ _CONSOLE_HTML = r"""<!doctype html>
       color: var(--text-primary);
     }
 
+    #commandList {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    #commandList .btn-secondary {
+      flex: none;
+      min-height: 36px;
+    }
+
+    #commandList [aria-disabled="true"] {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
     .inline-form {
       display: flex;
       align-items: center;
@@ -1787,7 +1804,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         </button>
       </nav>
 
-      <div class="sidebar-section-head">
+      <div class="sidebar-section-head" id="taskSidebarHead">
         <span>长任务记录</span>
         <div class="sidebar-section-actions">
           <button class="icon-btn" id="clearCompletedTasksBtn" title="清空已完成记录" aria-label="清空已完成记录" style="width:26px;height:26px;">
@@ -1879,7 +1896,7 @@ _CONSOLE_HTML = r"""<!doctype html>
           <div class="idle-stage" id="idleStage">
             <h1 class="idle-heading">今天想交给 Gemini 做什么？</h1>
 
-            <div class="capsule-composer">
+            <div class="capsule-composer" id="idleComposer">
               <textarea
                 id="idleInput"
                 class="capsule-textarea"
@@ -1912,11 +1929,15 @@ _CONSOLE_HTML = r"""<!doctype html>
               </div>
             </div>
 
+            <p class="section-desc" id="taskToolsDisabledNotice" hidden>
+              当前配置关闭了 task / console 工具；任务板、对话和审批等待区不会出现。你仍可使用文件工具和权限目录。
+            </p>
+
             <div class="idle-mode-wrap">
               <div class="segmented-control" role="radiogroup" aria-label="安全护栏模式" id="idleModeSegment">
                 <button class="seg-btn" data-mode="turbo" type="button">极速 Turbo</button>
-                <button class="seg-btn" data-mode="guarded_workspace" type="button">白名单护栏</button>
-                <button class="seg-btn" data-mode="strict_readonly" type="button">仅只读</button>
+                <button class="seg-btn" data-mode="guarded_workspace" type="button">默认护栏</button>
+                <button class="seg-btn" data-mode="strict_readonly" type="button">严格只读</button>
                 <button class="seg-btn" data-mode="approval_all" type="button">全审批</button>
               </div>
             </div>
@@ -1994,7 +2015,7 @@ _CONSOLE_HTML = r"""<!doctype html>
               </div>
             </div>
 
-            <div class="steering-dock">
+            <div class="steering-dock" id="steeringDock">
               <div class="capsule-composer">
                 <textarea
                   id="steeringInput"
@@ -2041,6 +2062,11 @@ _CONSOLE_HTML = r"""<!doctype html>
                 <button class="seg-btn" data-filter="redacted" type="button">脱敏</button>
               </div>
             </div>
+            <div class="section-block">
+              <h2 class="section-h2" id="commandHeading" tabindex="-1">本机命令</h2>
+              <p class="section-desc" id="commandStatus" role="status"></p>
+              <ul class="dir-list" id="commandList" aria-labelledby="commandHeading"></ul>
+            </div>
             <div class="activity-list" id="activityList"></div>
           </div>
         </section>
@@ -2060,8 +2086,8 @@ _CONSOLE_HTML = r"""<!doctype html>
               <div>
                 <div class="segmented-control" id="accessModeSegment">
                   <button class="seg-btn" data-mode="turbo" type="button">极速 Turbo</button>
-                  <button class="seg-btn" data-mode="guarded_workspace" type="button">白名单护栏</button>
-                  <button class="seg-btn" data-mode="strict_readonly" type="button">仅只读</button>
+                  <button class="seg-btn" data-mode="guarded_workspace" type="button">默认护栏</button>
+                  <button class="seg-btn" data-mode="strict_readonly" type="button">严格只读</button>
                   <button class="seg-btn" data-mode="approval_all" type="button">全审批</button>
                 </div>
               </div>
@@ -2107,7 +2133,7 @@ _CONSOLE_HTML = r"""<!doctype html>
                 </div>
                 <button class="btn-secondary" id="connectCopyMcpBtn" type="button">复制地址</button>
               </div>
-              <div class="kv-row">
+              <div class="kv-row" id="oauthPinRow">
                 <div>
                   <div class="kv-label">OAuth 管理员 PIN（按需复制，不在界面明文常驻）</div>
                   <div class="kv-value">••••••••••••</div>
@@ -2179,15 +2205,15 @@ _CONSOLE_HTML = r"""<!doctype html>
     (() => {
       const MODE_LABELS = {
         turbo: "极速 Turbo",
-        guarded_workspace: "白名单护栏",
-        strict_readonly: "仅只读",
+        guarded_workspace: "默认护栏",
+        strict_readonly: "严格只读",
         approval_all: "全审批",
       };
       const MODE_DESCRIPTIONS = {
         turbo: "极速开发模式：自由读写与执行常规开发命令，仅拦截敏感禁区与系统破坏操作。",
-        guarded_workspace: "白名单护栏模式：全盘只读放行，仅白名单与热授权目录允许写入，高危操作弹窗确认。",
-        strict_readonly: "严格只读模式：禁止全部文件写入、删除、命令执行与桌面操作。",
-        approval_all: "全审批模式：所有非只读操作均需人工桌面或控制台确认后放行。",
+        guarded_workspace: "默认护栏模式：全盘读取，workspace 与本会话授权目录可写，越界写入与高危命令要求审批。",
+        strict_readonly: "严格只读模式：全盘读取，禁止全部文件写入、删除、命令执行与桌面操作。",
+        approval_all: "全审批模式：全盘读取，所有写入与命令执行均需人工桌面或控制台确认后放行。",
       };
 
       const state = {
@@ -2203,8 +2229,12 @@ _CONSOLE_HTML = r"""<!doctype html>
         forceIdle: false,
         activityFilter: "all",
         chatMode: "auto",
+        sessionId: "",
         sse: null,
       };
+      const stoppingCommands = new Set();
+      let commandMarkup = "";
+      let loadingCommands = false;
 
       const $ = (id) => document.getElementById(id);
 
@@ -2231,8 +2261,12 @@ _CONSOLE_HTML = r"""<!doctype html>
       async function api(path, options = {}) {
         const res = await fetch(path, {
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json", ...(options.headers || {}) },
           ...options,
+          headers: {
+            "Content-Type": "application/json",
+            ...(state.sessionId ? { "x-guard-session": state.sessionId } : {}),
+            ...(options.headers || {}),
+          },
         });
         if (!res.ok) {
           let detail = "请求失败 (" + res.status + ")";
@@ -2293,6 +2327,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         const target = $(map[viewName] || "viewWorkspace");
         if (target) target.classList.add("active");
         $("appShell").classList.remove("mobile-drawer-open");
+        if (viewName === "activity") loadCommands();
       }
 
       function renderGuardChrome() {
@@ -2354,6 +2389,18 @@ _CONSOLE_HTML = r"""<!doctype html>
         $("pickDirBtn").style.display = g.can_pick_directory ? "inline-flex" : "none";
         $("idlePickDirBtn").style.display = g.can_pick_directory ? "inline-flex" : "none";
 
+        const gates = !!g.gates_enabled;
+        ["taskSidebarHead", "taskHistoryList", "topbarPauseBtn", "dockPauseBtn", "steeringDock", "idleComposer", "quickNewTaskBtn"].forEach((id) => {
+          const el = $(id);
+          if (el) el.hidden = !gates;
+        });
+        const disabledNotice = $("taskToolsDisabledNotice");
+        if (disabledNotice) disabledNotice.hidden = gates;
+        ["oauthPinRow", "connectCopyPinBtn", "sugCopyPinBtn"].forEach((id) => {
+          const el = $(id);
+          if (el) el.hidden = !g.oauth_enabled;
+        });
+
         renderDirectories();
         renderApprovals();
       }
@@ -2378,6 +2425,7 @@ _CONSOLE_HTML = r"""<!doctype html>
                 '<div class="approval-timer">倒计时 ' + esc(req.remaining_s) + 's</div>' +
               '</div>' +
               '<p class="approval-reason">' + esc(req.reason) + '</p>' +
+              (req.grant_dir_candidate ? '<p class="approval-reason">将放行目录：<code>' + esc(req.grant_dir_candidate) + '</code></p>' : '') +
               '<pre class="approval-code">' + esc(req.arguments_preview) + '</pre>' +
               '<div class="approval-actions">' +
                 '<button class="btn-primary" data-apr-id="' + esc(req.request_id) + '" data-outcome="allow_once" type="button">放行本次</button>' +
@@ -2586,6 +2634,44 @@ _CONSOLE_HTML = r"""<!doctype html>
         )).join("");
       }
 
+      async function loadCommands() {
+        if (loadingCommands) return;
+        loadingCommands = true;
+        const status = $("commandStatus");
+        try {
+          const { jobs } = await api("/api/local/jobs");
+          const labels = { running: "运行中", completed: "已退出", killed: "已停止", lost: "已失联" };
+          const list = $("commandList");
+          const nextMarkup = jobs.map((job) => {
+            const id = esc(job.task_id);
+            const stopping = stoppingCommands.has(job.task_id);
+            const label = labels[job.status] || job.status;
+            return '<li class="dir-row">' +
+              '<div><div class="dir-path">' + esc(job.command) + '</div>' +
+              '<small>' + id + ' · ' + esc(label) + '</small></div>' +
+              (job.status === "running" ? '<button class="btn-secondary" type="button" data-stop-command="' +
+                id + '" aria-label="停止命令 ' + id + '"' + (stopping ? ' aria-disabled="true"' : '') + '>停止</button>' : '') +
+              '</li>';
+          }).join("");
+          if (nextMarkup !== commandMarkup) {
+            const focused = document.activeElement?.dataset.stopCommand;
+            list.innerHTML = nextMarkup;
+            commandMarkup = nextMarkup;
+            if (focused) {
+              const button = list.querySelector('[data-stop-command="' + CSS.escape(focused) + '"]');
+              (button || $("commandHeading")).focus();
+            }
+          }
+          const text = jobs.length ? "" : "暂无命令记录。";
+          if (status.textContent !== text) status.textContent = text;
+        } catch (err) {
+          const text = "无法读取本机命令：" + err.message;
+          if (status.textContent !== text) status.textContent = text;
+        } finally {
+          loadingCommands = false;
+        }
+      }
+
       function renderDirectories() {
         const g = state.guard;
         if (!g) return;
@@ -2619,17 +2705,24 @@ _CONSOLE_HTML = r"""<!doctype html>
         renderActivity();
       }
 
+      function applyConsoleState(data) {
+        if (data.session_id && data.session_id !== state.sessionId) {
+          state.sessionId = data.session_id;
+          state.forceIdle = false;
+        }
+        state.guard = data.guard;
+        state.control = data.control;
+        state.activeTask = data.active_task;
+        state.tasks = data.tasks;
+        state.pendingNotes = data.pending_notes;
+        state.events = data.events;
+        state.prompts = data.prompts;
+        renderAll();
+      }
+
       async function loadInitialState() {
         try {
-          const data = await api("/api/local/state");
-          state.guard = data.guard;
-          if (data.control) state.control = data.control;
-          state.activeTask = data.active_task;
-          state.tasks = data.tasks || [];
-          state.pendingNotes = data.pending_notes || [];
-          state.events = data.events || [];
-          state.prompts = data.prompts || state.prompts;
-          renderAll();
+          applyConsoleState(await api("/api/local/state"));
         } catch (err) {
           toast("加载状态失败：" + err.message);
         }
@@ -2650,6 +2743,11 @@ _CONSOLE_HTML = r"""<!doctype html>
               renderGuardChrome();
             }
           } catch (_) {}
+        });
+
+        es.addEventListener("state", (e) => {
+          const data = JSON.parse(e.data);
+          applyConsoleState(data.state || data);
         });
 
         es.addEventListener("guard_status", (e) => {
@@ -3053,6 +3151,25 @@ _CONSOLE_HTML = r"""<!doctype html>
         renderActivity();
       });
 
+      $("commandList").addEventListener("click", async (e) => {
+        const button = e.target.closest("[data-stop-command]");
+        if (!button) return;
+        const id = button.dataset.stopCommand;
+        if (stoppingCommands.has(id)) return;
+        stoppingCommands.add(id);
+        button.setAttribute("aria-disabled", "true");
+        try {
+          const result = await api("/api/local/jobs/" + encodeURIComponent(id) + "/stop", { method: "POST" });
+          toast(result.status === "killed" ? "已停止命令" : "命令已退出");
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          stoppingCommands.delete(id);
+          $("commandList").querySelector('[data-stop-command="' + CSS.escape(id) + '"]')?.removeAttribute("aria-disabled");
+          loadCommands();
+        }
+      });
+
       // Directory management
       async function pickNativeDir() {
         try {
@@ -3117,20 +3234,48 @@ _CONSOLE_HTML = r"""<!doctype html>
         const reqId = btn.dataset.aprId;
         const outcome = btn.dataset.outcome;
         try {
-          await api("/api/local/approvals/" + encodeURIComponent(reqId), {
+          const result = await api("/api/local/approvals/" + encodeURIComponent(reqId), {
             method: "POST",
-            body: JSON.stringify({ outcome }),
+            body: JSON.stringify({ outcome, confirm: outcome === 'deny' ? '' : 'CONFIRM' }),
           });
-          toast(outcome === "deny" ? "已拒绝该操作" : "已批准该操作");
+          if (outcome !== "deny" && result && result.grant_error) {
+            toast("已批准，但目录授权失败：" + result.grant_error);
+          } else {
+            toast(outcome === "deny" ? "已拒绝该操作" : "已批准该操作");
+          }
           await loadInitialState();
         } catch (err) {
           toast(err.message);
         }
       });
 
+      async function bootstrapToken() {
+        const match = (location.hash || "").match(/(?:^#|&)token=([^&]+)/);
+        if (!match) return true;
+        try {
+          const res = await fetch("/api/local/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: decodeURIComponent(match[1]) }),
+          });
+          if (!res.ok) throw new Error("本地控制台令牌无效或已过期");
+          history.replaceState(null, "", location.pathname + location.search);
+          return true;
+        } catch (err) {
+          toast(err.message || "本地控制台令牌无效");
+          return false;
+        }
+      }
+
       updateThemeIcon();
-      loadInitialState();
-      connectSse();
+      bootstrapToken().then(async (ok) => {
+        if (!ok) return;
+        await loadInitialState();
+        connectSse();
+        setInterval(() => {
+          if (state.currentView === "activity" && !document.hidden) loadCommands();
+        }, 2000);
+      });
     })();
   </script>
 </body>

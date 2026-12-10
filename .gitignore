@@ -33,3 +33,12 @@ state/
 Thumbs.db
 .vscode/
 .idea/
+
+# WinMCP Guard generated workspace artifacts
+.winmcp-spill/
+.winmcp-cache/
+.winmcp-history/
+
+# Local-only agent/workspace folders and design notes; never commit
+.*/
+docs/
