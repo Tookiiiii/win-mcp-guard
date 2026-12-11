@@ -101,7 +101,22 @@ class SecretRedactor:
             self._exact_secrets.append(cleaned)
             self._exact_secrets.sort(key=len, reverse=True)
 
-    def scrub_text(self, text: str) -> tuple[str, RedactionReport]:
+    def truncate_text(self, text: str, limit: int | None = None) -> tuple[str, bool]:
+        """Truncate oversized text (head + tail) to protect remote chat context windows."""
+        cap = self._config.max_response_chars if limit is None else limit
+        if cap <= 0 or len(text) <= cap:
+            return text, False
+        head_len = int(cap * 0.7)
+        tail_len = max(0, cap - head_len - 160)
+        omitted = len(text) - head_len - tail_len
+        trimmed = (
+            text[:head_len]
+            + f"\n\n... [WinMCP Guard truncated {omitted} chars to protect Gemini context window] ...\n\n"
+            + (text[-tail_len:] if tail_len > 0 else "")
+        )
+        return trimmed, True
+
+    def scrub_text(self, text: str, *, truncate: bool = True) -> tuple[str, RedactionReport]:
         if not self._config.enabled or not text:
             return text, RedactionReport(0, (), False)
 
@@ -139,23 +154,14 @@ class SecretRedactor:
 
                 result = pattern.sub(_repl_full, result)
 
-        # 3. Context-bloat truncation guard for Gemini Web
+        # 3. Context-bloat truncation guard for Gemini Web (skipped when caller spills full output first)
         truncated = False
-        limit = self._config.max_response_chars
-        if limit > 0 and len(result) > limit:
-            head_len = int(limit * 0.7)
-            tail_len = max(0, limit - head_len - 160)
-            omitted = len(result) - head_len - tail_len
-            result = (
-                result[:head_len]
-                + f"\n\n... [WinMCP Guard truncated {omitted} chars to protect Gemini context window] ...\n\n"
-                + (result[-tail_len:] if tail_len > 0 else "")
-            )
-            truncated = True
+        if truncate:
+            result, truncated = self.truncate_text(result)
 
         return result, RedactionReport(count, tuple(matched), truncated)
 
-    def scrub_json(self, obj: Any) -> tuple[Any, RedactionReport]:
+    def scrub_json(self, obj: Any, *, truncate: bool = True) -> tuple[Any, RedactionReport]:
         if not self._config.enabled:
             return obj, RedactionReport(0, (), False)
 
@@ -166,7 +172,7 @@ class SecretRedactor:
         def _walk(node: Any) -> Any:
             nonlocal total_count, any_truncated
             if isinstance(node, str):
-                scrubbed, rep = self.scrub_text(node)
+                scrubbed, rep = self.scrub_text(node, truncate=truncate)
                 total_count += rep.redacted_count
                 any_truncated = any_truncated or rep.truncated
                 for rule in rep.matched_rules:

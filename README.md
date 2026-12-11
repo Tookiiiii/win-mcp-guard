@@ -159,8 +159,8 @@ python -m venv .venv
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
 | **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |
-| **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX、精确 diff 修改、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
-| **命令与脚本（7）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` `job_cleanup` | UTF-8 PowerShell、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取、已完成任务清理 |
+| **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX（支持批量 `paths` 与行/字符偏移分页）、原子多文件 diff 补丁、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
+| **命令与脚本（7）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` `job_cleanup` | UTF-8 PowerShell（支持单会话 `commands` 顺序批跑）、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取、已完成任务清理 |
 | **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |
 | **桌面 GUI（3）** | `gui_list` `gui_state` `gui_action` | UIAutomation 窗口控件树、按控件名点击/设值、中文防输入法乱码粘贴、实时截屏 |
 | **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium，支持独立隔离持久 `profile`、页面截图、自动提取交互元素 CSS 选择器 |

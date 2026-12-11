@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import json
 import re
 import secrets
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -250,16 +252,16 @@ def build_mcp_server_instructions() -> str:
     """Protocol-level instructions injected in MCP `initialize` for fast, continuous multi-step work."""
     return (
         "WinMCP Guard Fast Continuous Work, Live Console Chat & Interrupt Protocol:\n"
-        "1. Speed & minimal round-trips: Batch multi-file reads via `file_read(paths=[...])`, and combine multi-step "
-        "inspection/transforms into a single `run_python` script. NEVER rewrite >200-line documents verbatim via `file_write` "
-        "— process existing files locally with `run_python` instead.\n"
+        "1. Speed & minimal round-trips: Batch multi-file reads via `file_read(paths=[...])`, batch short commands via "
+        "`run_shell(commands=[...])`, and combine multi-step inspection/transforms into a single `run_python` script. "
+        "NEVER rewrite >200-line documents verbatim via `file_write` — process existing files locally with `run_python` instead.\n"
         "2. Multi-step tasks (3+ calls): Call `task_begin` once to register goal & steps, and call `task_report` after each "
         "wave with a brief Chinese update, step statuses, facts, and ruled-out paths.\n"
         "3. Live console chat: Call `console_say(message=...)` to speak directly to the user in the local desktop console. "
         "When a tool returns [LIVE USER MESSAGE], [USER PAUSED TASK], or `_console_user_notes`, respond immediately via `console_say`; "
         "if paused, STOP calling execution tools so you also respond in web chat.\n"
         "4. Continuity: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
-        "If large output spills to `state/spillover/...`, inspect only needed line ranges with `file_read`/`file_grep`."
+        "If large output spills to `state/spillover/...`, inspect only needed sections with `file_read(start_line/end_line or char_offset/max_chars)` or `file_grep`."
     )
 
 
@@ -277,7 +279,7 @@ def build_gemini_user_prompt_snippet() -> str:
 class TaskContinuityStore:
     """Persistent task board, live progress stream, handoff snapshot builder, and steering queue."""
 
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, flush_interval_s: float = 2.5):
         self._state_dir = state_dir
         self._tasks_dir = state_dir / "tasks"
         self._spillover_dir = state_dir / "spillover"
@@ -296,8 +298,26 @@ class TaskContinuityStore:
         self._paused_at: float | None = None
         self._unreported_tool_streak: int = 0
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._custom_prompt_cache: tuple[str, bool] | None = None
+
+        self._flush_interval_s: float = max(0.05, float(flush_interval_s))
+        self._dirty: bool = False
+        self._dirty_handoff: bool = False
+        self._flush_timer: threading.Timer | None = None
 
         self._load()
+
+        self_ref = weakref.ref(self)
+
+        def _flush_at_exit() -> None:
+            inst = self_ref()
+            if inst is not None:
+                try:
+                    inst.flush()
+                except Exception:
+                    pass
+
+        atexit.register(_flush_at_exit)
 
     @property
     def spillover_dir(self) -> Path:
@@ -347,7 +367,44 @@ class TaskContinuityStore:
             self._pause_reason = str(raw.get("pause_reason") or "")
             self._paused_at = float(raw["paused_at"]) if raw.get("paused_at") is not None else None
 
-    def _save_locked(self) -> None:
+    def _cancel_flush_timer_locked(self) -> None:
+        timer = self._flush_timer
+        self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_flush_locked(self) -> None:
+        if self._flush_timer is not None:
+            return
+        self_ref = weakref.ref(self)
+
+        def _timer_cb() -> None:
+            inst = self_ref()
+            if inst is not None:
+                try:
+                    inst.flush()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(self._flush_interval_s, _timer_cb)
+        timer.daemon = True
+        timer.name = "wmg-task-flush"
+        self._flush_timer = timer
+        timer.start()
+
+    def flush(self) -> bool:
+        """Persist any pending debounced activity counters immediately."""
+        with self._lock:
+            self._cancel_flush_timer_locked()
+            if not self._dirty:
+                return False
+            self._save_locked(write_handoff=self._dirty_handoff)
+            return True
+
+    def _save_locked(self, *, write_handoff: bool = True) -> None:
+        self._cancel_flush_timer_locked()
+        should_write_handoff = write_handoff or self._dirty_handoff
+
         # Keep bounded task history (most recently updated first)
         if len(self._tasks) > _MAX_TASKS:
             ordered = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
@@ -370,14 +427,17 @@ class TaskContinuityStore:
         tmp = self._state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._state_file)
+        self._dirty = False
 
-        # Also maintain a readable Markdown handoff sheet for the active task
-        active = self._tasks.get(self._active_task_id) if self._active_task_id else None
-        if active is not None:
-            try:
-                self._handoff_file.write_text(self._render_handoff_markdown_locked(active), encoding="utf-8")
-            except OSError:
-                pass
+        # Maintain readable Markdown handoff sheet only when handoff-relevant fields changed
+        if should_write_handoff:
+            active = self._tasks.get(self._active_task_id) if self._active_task_id else None
+            if active is not None:
+                try:
+                    self._handoff_file.write_text(self._render_handoff_markdown_locked(active), encoding="utf-8")
+                except OSError:
+                    pass
+            self._dirty_handoff = False
 
     def _render_handoff_markdown_locked(self, task: TaskRecord) -> str:
         prog = task.progress_summary()
@@ -729,16 +789,20 @@ class TaskContinuityStore:
     # ---------- Editable Global Instructions ----------
 
     def get_custom_instructions(self) -> tuple[str, bool]:
-        """Return (prompt_text, is_customized)."""
+        """Return (prompt_text, is_customized) using in-memory cache."""
         with self._lock:
+            if self._custom_prompt_cache is not None:
+                return self._custom_prompt_cache
             if self._custom_prompt_file.exists():
                 try:
                     raw = self._custom_prompt_file.read_text(encoding="utf-8").strip()
                     if raw:
-                        return raw, True
+                        self._custom_prompt_cache = (raw, True)
+                        return self._custom_prompt_cache
                 except OSError:
                     pass
-        return build_gemini_user_prompt_snippet(), False
+            self._custom_prompt_cache = (build_gemini_user_prompt_snippet(), False)
+            return self._custom_prompt_cache
 
     def set_custom_instructions(self, text: str | None) -> tuple[str, bool]:
         clean = (text or "").strip()
@@ -753,6 +817,7 @@ class TaskContinuityStore:
             else:
                 self._custom_prompt_file.write_text(clean + "\n", encoding="utf-8")
                 result = (clean, True)
+            self._custom_prompt_cache = result
         self._emit_change("instructions_updated", {"is_customized": result[1]})
         return result
 
@@ -763,7 +828,16 @@ class TaskContinuityStore:
             return base
         return base + "\n\nUser Custom Global Instructions:\n" + prompt_text
 
-    def get_resume_brief(self, task_id: str | None = None) -> dict[str, Any]:
+    def get_handoff_markdown(self, task_id: str | None = None) -> str:
+        """Render copyable Markdown handoff sheet for the desktop console without building a full resume payload."""
+        with self._lock:
+            target_id = task_id or self._active_task_id
+            rec = self._tasks.get(target_id) if target_id else None
+            if rec is None:
+                return ""
+            return self._render_handoff_markdown_locked(rec)
+
+    def get_resume_brief(self, task_id: str | None = None, *, include_handoff: bool = False) -> dict[str, Any]:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
@@ -778,9 +852,8 @@ class TaskContinuityStore:
                     "message": "No active or recent tasks yet. Call task_begin to start tracking a multi-step task.",
                     "pending_user_notes": [n.to_dict() for n in self._steering_notes if not n.delivered],
                 }
-            handoff_md = self._render_handoff_markdown_locked(rec)
             recent = [e.to_dict() for e in rec.entries[-8:]]
-            return {
+            brief: dict[str, Any] = {
                 "ok": True,
                 "has_active_task": True,
                 "task_id": rec.task_id,
@@ -799,8 +872,10 @@ class TaskContinuityStore:
                 "next_action": rec.next_action,
                 "recent_entries": recent,
                 "handoff_file": str(self._handoff_file),
-                "handoff_prompt": handoff_md,
             }
+            if include_handoff:
+                brief["handoff_prompt"] = self._render_handoff_markdown_locked(rec)
+            return brief
 
     def list_tasks(self, limit: int = 25) -> list[dict[str, Any]]:
         with self._lock:
@@ -1208,9 +1283,13 @@ class TaskContinuityStore:
                 return
             rec.tool_calls_count += 1
             if touched_path:
+                before_len = len(rec.touched_files)
                 _merge_unique(rec.touched_files, touched_path, max_items=40)
+                if len(rec.touched_files) != before_len:
+                    self._dirty_handoff = True
             rec.updated_at = time.time()
-            self._save_locked()
+            self._dirty = True
+            self._schedule_flush_locked()
 
     # ---------- Context Spillover (Keep Gemini Web context lean!) ----------
 
@@ -1220,8 +1299,9 @@ class TaskContinuityStore:
         *,
         tool_name: str,
         inline_max_chars: int = 16_000,
+        source_truncated: bool = False,
     ) -> tuple[str, Path | None]:
-        """If already-redacted tool output exceeds `inline_max_chars`, save full copy locally and return a compact preview."""
+        """Save FULL already-redacted tool output locally and return a compact preview with pagination pointers."""
         if inline_max_chars <= 0 or len(text) <= inline_max_chars:
             return text, None
 
@@ -1234,17 +1314,25 @@ class TaskContinuityStore:
         except OSError:
             return text, None
 
-        head_len = int(inline_max_chars * 0.62)
-        tail_len = max(1200, int(inline_max_chars * 0.26))
+        # Keep first-turn inline preview lean (<= 4000 chars) while preserving exact head + tail visibility
+        preview_budget = min(inline_max_chars, 4000)
+        head_len = max(400, int(preview_budget * 0.62))
+        tail_len = max(300, int(preview_budget * 0.26))
         omitted_chars = max(0, len(text) - head_len - tail_len)
         total_lines = text.count("\n") + 1
+        trunc_note = (
+            "\nNote: the underlying tool had already truncated its capture (source_truncated=true)."
+            if source_truncated
+            else ""
+        )
         preview = (
             text[:head_len]
             + "\n\n"
-            + f"... [WinMCP Guard Context Saver: omitted {omitted_chars} chars ({total_lines} total lines) "
-              f"to keep Gemini Web context lean.\n"
-            + f"Full scrubbed output saved at: {spill_path}\n"
-            + "Use `file_read(path=..., start_line=..., end_line=...)` or `file_grep` to inspect specific sections.] ...\n\n"
+            + f"... [WinMCP Guard Context Saver: full scrubbed output ({len(text)} chars, {total_lines} lines) saved to disk; "
+            + f"omitted {omitted_chars} middle chars from this inline preview.{trunc_note}\n"
+            + f"Full file: {spill_path}\n"
+            + "Inspect on demand via `file_read(path=..., start_line=..., end_line=...)`, "
+            + "`file_read(path=..., char_offset=..., max_chars=...)`, or `file_grep`.] ...\n\n"
             + text[-tail_len:]
         )
         return preview, spill_path

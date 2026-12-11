@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import difflib
 import io
+import json
 import mimetypes
 import os
 import re
@@ -578,7 +579,7 @@ class BuiltinToolset:
         schemas: list[dict[str, Any]] = [
             {
                 "name": "file_read",
-                "description": "Read one file (`path`) or batch-read up to 20 files (`paths`) in a single call. Supports text/PDF/DOCX/XLSX/PPTX and line ranges.",
+                "description": "Read one file (`path`) or batch-read up to 20 files (`paths`). Supports text/PDF/DOCX/XLSX/PPTX, line ranges (`start_line`/`end_line`), and char pagination (`char_offset`/`max_chars`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -590,6 +591,8 @@ class BuiltinToolset:
                         },
                         "start_line": {"type": "integer"},
                         "end_line": {"type": "integer"},
+                        "char_offset": {"type": "integer", "description": "0-based char offset for paginating long/single-line files."},
+                        "max_chars": {"type": "integer", "description": "Max chars to return from char_offset (default 4000, max 60000)."},
                     },
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
@@ -730,16 +733,21 @@ class BuiltinToolset:
             },
             {
                 "name": "run_shell",
-                "description": "Run Windows PowerShell command (UTF-8).",
+                "description": "Run a Windows PowerShell command (`command`) or an ordered batch of up to 20 short commands (`commands`) in a single shell session (UTF-8, stops on error by default).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string"},
+                        "command": {"type": "string", "description": "Single PowerShell command."},
+                        "commands": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Ordered short commands run sequentially in one shell startup (saves round-trips & startup overhead).",
+                        },
+                        "stop_on_error": {"type": "boolean", "default": True},
                         "cwd": {"type": "string", "default": "."},
                         "timeout_s": {"type": "integer", "default": 30},
                         "explanation": {"type": "string"},
                     },
-                    "required": ["command"],
                 },
                 "annotations": {"readOnlyHint": False, "destructiveHint": False},
             },
@@ -942,7 +950,14 @@ class BuiltinToolset:
 
     # ---------- Filesystem implementations ----------
 
-    def _read_single_file(self, raw_path: str, start_line: int | None, end_line: int | None) -> dict[str, Any]:
+    def _read_single_file(
+        self,
+        raw_path: str,
+        start_line: int | None,
+        end_line: int | None,
+        char_offset: int | None = None,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
         path = self._resolve(raw_path)
         if not path.exists():
             return {"ok": False, "path": str(path), "error": f"File not found: {path}"}
@@ -1006,6 +1021,40 @@ class BuiltinToolset:
                     "error": "Binary file cannot be read as text (use image_view for images).",
                 }
 
+        if char_offset is not None or max_chars is not None:
+            offset = max(0, char_offset or 0)
+            limit_chars = max(1, min(max_chars or 4000, 60_000))
+            skipped = 0
+            chunk_parts: list[str] = []
+            remaining = limit_chars
+            has_more = False
+            with path.open("r", encoding="utf-8", errors="replace") as tf:
+                while skipped < offset:
+                    step = min(65_536, offset - skipped)
+                    buf = tf.read(step)
+                    if not buf:
+                        break
+                    skipped += len(buf)
+                while remaining > 0:
+                    buf = tf.read(min(65_536, remaining))
+                    if not buf:
+                        break
+                    chunk_parts.append(buf)
+                    remaining -= len(buf)
+                has_more = bool(tf.read(1))
+            chunk = "".join(chunk_parts)
+            return {
+                "ok": True,
+                "path": str(path),
+                "size": size,
+                "unit": "chars",
+                "char_offset": offset,
+                "returned_chars": len(chunk),
+                "has_more": has_more,
+                "next_char_offset": offset + len(chunk) if has_more else None,
+                "content": chunk,
+            }
+
         if size > self._tcfg.max_file_read_bytes and (start_line is not None or end_line is not None):
             start = max(1, start_line or 1)
             end = max(start, end_line or (start + 400))
@@ -1063,6 +1112,8 @@ class BuiltinToolset:
         raw_path = args.get("path")
         start_line = int(args["start_line"]) if args.get("start_line") is not None else None
         end_line = int(args["end_line"]) if args.get("end_line") is not None else None
+        char_offset = int(args["char_offset"]) if args.get("char_offset") is not None else None
+        max_chars = int(args["max_chars"]) if args.get("max_chars") is not None else None
 
         batch: list[str] | None = None
         if isinstance(raw_paths, list) and raw_paths:
@@ -1071,11 +1122,11 @@ class BuiltinToolset:
             batch = [str(p) for p in raw_path[:20]]
 
         if batch is not None:
-            items = [self._read_single_file(p, start_line, end_line) for p in batch]
+            items = [self._read_single_file(p, start_line, end_line, char_offset, max_chars) for p in batch]
             any_ok = any(item.get("ok") for item in items)
             return ToolOutput({"ok": any_ok, "count": len(items), "files": items}, is_error=not any_ok)
 
-        res = self._read_single_file(str(raw_path or ""), start_line, end_line)
+        res = self._read_single_file(str(raw_path or ""), start_line, end_line, char_offset, max_chars)
         return ToolOutput(res, is_error=not bool(res.get("ok")))
 
     def _file_write(self, args: dict[str, Any]) -> ToolOutput:
@@ -1201,18 +1252,51 @@ class BuiltinToolset:
         if not files_hunks:
             return ToolOutput({"ok": False, "error": "No valid unified diff file headers found"}, is_error=True)
 
-        touched: list[str] = []
+        # Phase 1: pre-validate & apply every target file in memory before touching disk
+        staged_lines: dict[Path, list[str]] = {}
+        staged_order: list[Path] = []
         for rel_target, hunks in files_hunks:
             if rel_target in {"/dev/null", "dev/null"}:
                 continue
             _, target_path = self._policy.resolve_tool_paths(rel_target, base=cwd)
-            orig_lines = (
-                _decode_text_bytes(target_path.read_bytes())[0].splitlines(keepends=True)
-                if target_path.exists()
-                else []
-            )
-            new_lines = _apply_unified_diff_single(orig_lines, hunks)
-            _atomic_write_bytes(target_path, "".join(new_lines).encode("utf-8"))
+            if target_path in staged_lines:
+                orig_lines = staged_lines[target_path]
+            else:
+                orig_lines = (
+                    _decode_text_bytes(target_path.read_bytes())[0].splitlines(keepends=True)
+                    if target_path.exists()
+                    else []
+                )
+                staged_order.append(target_path)
+            try:
+                new_lines = _apply_unified_diff_single(orig_lines, hunks)
+            except Exception as exc:
+                return ToolOutput(
+                    {
+                        "ok": False,
+                        "error": f"Patch pre-validation failed for {target_path} (no files modified): {exc}",
+                    },
+                    is_error=True,
+                )
+            staged_lines[target_path] = new_lines
+
+        staged_payloads: list[tuple[Path, bytes]] = []
+        for target_path in staged_order:
+            raw_bytes = "".join(staged_lines[target_path]).encode("utf-8")
+            if len(raw_bytes) > self._tcfg.max_file_write_bytes:
+                return ToolOutput(
+                    {
+                        "ok": False,
+                        "error": f"Patched file exceeds max_file_write_bytes ({len(raw_bytes)} bytes): {target_path}",
+                    },
+                    is_error=True,
+                )
+            staged_payloads.append((target_path, raw_bytes))
+
+        # Phase 2: commit all validated targets atomically
+        touched: list[str] = []
+        for target_path, raw_bytes in staged_payloads:
+            _atomic_write_bytes(target_path, raw_bytes)
             touched.append(str(target_path))
 
         return ToolOutput({"ok": True, "patched_files": touched})
@@ -1501,8 +1585,216 @@ class BuiltinToolset:
 
     # ---------- Shell, Python & Jobs ----------
 
+    def _run_shell_batch(
+        self,
+        commands: list[str],
+        *,
+        cwd: Path,
+        timeout_s: int,
+        stop_on_error: bool,
+    ) -> ToolOutput:
+        t0 = time.perf_counter()
+        if sys.platform != "win32":
+            results: list[dict[str, Any]] = []
+            stopped_early = False
+            timed_out_any = False
+            for idx, cmd in enumerate(commands, 1):
+                st0 = time.perf_counter()
+                ec, out_b, err_b, timed_out, _ = _run_captured_process(
+                    ["/bin/bash", "-lc", cmd], cwd=cwd, timeout_s=timeout_s
+                )
+                so, _ = _decode_text_bytes(out_b)
+                se, _ = _decode_text_bytes(err_b)
+                ok_step = ec == 0 and not timed_out
+                results.append({
+                    "index": idx,
+                    "command": cmd,
+                    "ok": ok_step,
+                    "exit_code": ec,
+                    "elapsed_ms": round((time.perf_counter() - st0) * 1000.0, 2),
+                    "stdout": so,
+                    "stderr": se,
+                })
+                if timed_out:
+                    timed_out_any = True
+                if not ok_step and stop_on_error:
+                    stopped_early = idx < len(commands)
+                    break
+            not_exec = [{"index": i, "command": commands[i - 1]} for i in range(len(results) + 1, len(commands) + 1)]
+            all_ok = all(r["ok"] for r in results) and not not_exec and not timed_out_any
+            return ToolOutput(
+                {
+                    "ok": all_ok,
+                    "batch": True,
+                    "cwd": str(cwd),
+                    "total_commands": len(commands),
+                    "executed_count": len(results),
+                    "stopped_early": stopped_early,
+                    "timed_out": timed_out_any,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "results": results,
+                    "not_executed": not_exec,
+                },
+                is_error=not all_ok,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="wmg_psbatch_") as tmp_dir:
+            td = Path(tmp_dir)
+            step_files: list[str] = []
+            for idx, cmd in enumerate(commands, 1):
+                sf = td / f"step_{idx:02d}.ps1"
+                # UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese & non-ASCII reliably
+                sf.write_bytes(b"\xef\xbb\xbf" + cmd.encode("utf-8"))
+                step_files.append(str(sf))
+
+            manifest_path = td / "manifest.json"
+            result_path = td / "results.jsonl"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "steps": [
+                            {"index": idx, "command": cmd, "file": sf}
+                            for idx, (cmd, sf) in enumerate(zip(commands, step_files), 1)
+                        ],
+                        "stop_on_error": bool(stop_on_error),
+                        "result_path": str(result_path),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            runner_ps1 = td / "runner.ps1"
+            runner_code = r"""param([string]$ManifestPath)
+[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Continue'
+$__utf8 = [System.Text.UTF8Encoding]::new($false)
+$__manifest = [System.IO.File]::ReadAllText($ManifestPath, $__utf8) | ConvertFrom-Json
+$__resPath = [string]$__manifest.result_path
+$__stopOnErr = [bool]$__manifest.stop_on_error
+
+foreach ($__step in $__manifest.steps) {
+    $__sw = [Diagnostics.Stopwatch]::StartNew()
+    $global:LASTEXITCODE = 0
+    $__outLines = New-Object System.Collections.Generic.List[string]
+    $__errLines = New-Object System.Collections.Generic.List[string]
+    $__cmdOk = $true
+    $__threw = $false
+    try {
+        $__items = . ([string]$__step.file) 2>&1
+        $__cmdOk = $?
+        if ($null -ne $__items) {
+            foreach ($__it in @($__items)) {
+                if ($__it -is [System.Management.Automation.ErrorRecord]) {
+                    $__errLines.Add($__it.ToString())
+                } elseif ($__it -is [string]) {
+                    $__outLines.Add($__it)
+                } elseif ($null -ne $__it) {
+                    $__outLines.Add((($__it | Out-String).TrimEnd("`r", "`n")))
+                }
+            }
+        }
+    } catch {
+        $__threw = $true
+        $__cmdOk = $false
+        $__errLines.Add($_.ToString())
+    }
+    $__sw.Stop()
+
+    $__code = 0
+    if ($global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {
+        $__code = [int]$global:LASTEXITCODE
+    } elseif ($__threw -or (-not $__cmdOk)) {
+        $__code = 1
+    }
+    $__ok = ($__code -eq 0)
+
+    $__entry = [ordered]@{
+        index = [int]$__step.index
+        command = [string]$__step.command
+        ok = $__ok
+        exit_code = $__code
+        elapsed_ms = [Math]::Round($__sw.Elapsed.TotalMilliseconds, 2)
+        stdout = ($__outLines -join "`n")
+        stderr = ($__errLines -join "`n")
+    }
+    $__line = ($__entry | ConvertTo-Json -Compress -Depth 4) + "`n"
+    [System.IO.File]::AppendAllText($__resPath, $__line, $__utf8)
+
+    if ((-not $__ok) -and $__stopOnErr) {
+        break
+    }
+}
+"""
+            runner_ps1.write_bytes(b"\xef\xbb\xbf" + runner_code.encode("utf-8"))
+
+            full_cmd = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(runner_ps1),
+                str(manifest_path),
+            ]
+            exit_code, out_b, err_b, timed_out, stream_trunc = _run_captured_process(
+                full_cmd, cwd=cwd, timeout_s=timeout_s
+            )
+
+            results: list[dict[str, Any]] = []
+            if result_path.exists():
+                for raw_line in result_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        results.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+
+            # If a step called `exit N` directly or runner crashed mid-step, record the interrupted step
+            if len(results) < len(commands) and (timed_out or (exit_code != 0 and not results) or (exit_code != 0 and results and results[-1].get("ok"))):
+                next_idx = len(results) + 1
+                so, _ = _decode_text_bytes(out_b)
+                se, _ = _decode_text_bytes(err_b)
+                results.append({
+                    "index": next_idx,
+                    "command": commands[next_idx - 1],
+                    "ok": False,
+                    "exit_code": exit_code if exit_code != 0 else (-1 if timed_out else 1),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "stdout": so,
+                    "stderr": se or ("Timed out" if timed_out else "Shell session terminated early"),
+                })
+
+            executed_indices = {int(r.get("index", 0)) for r in results}
+            not_executed = [
+                {"index": idx, "command": cmd}
+                for idx, cmd in enumerate(commands, 1)
+                if idx not in executed_indices
+            ]
+            stopped_early = bool(not_executed) and (not timed_out)
+            all_ok = (len(results) == len(commands)) and all(bool(r.get("ok")) for r in results) and not timed_out
+            return ToolOutput(
+                {
+                    "ok": all_ok,
+                    "batch": True,
+                    "cwd": str(cwd),
+                    "total_commands": len(commands),
+                    "executed_count": len(results),
+                    "stopped_early": stopped_early,
+                    "timed_out": timed_out,
+                    "output_truncated": stream_trunc,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "results": results,
+                    "not_executed": not_executed,
+                },
+                is_error=not all_ok,
+            )
+
     def _run_shell(self, args: dict[str, Any]) -> ToolOutput:
-        command = str(args.get("command") or "")
         cwd = self._resolve(str(args.get("cwd") or "."))
         if not cwd.exists():
             return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
@@ -1510,6 +1802,21 @@ class BuiltinToolset:
             1,
             min(int(args.get("timeout_s") or self._tcfg.shell_default_timeout_s), self._tcfg.shell_max_timeout_s),
         )
+
+        raw_commands = args.get("commands")
+        if isinstance(raw_commands, list) and raw_commands:
+            batch = [str(c) for c in raw_commands[:20] if str(c).strip()]
+            single_extra = str(args.get("command") or "").strip()
+            if single_extra:
+                batch = [single_extra, *batch][:20]
+            if not batch:
+                return ToolOutput({"ok": False, "error": "commands list cannot be empty"}, is_error=True)
+            stop_on_error = bool(args.get("stop_on_error", True))
+            return self._run_shell_batch(batch, cwd=cwd, timeout_s=timeout_s, stop_on_error=stop_on_error)
+
+        command = str(args.get("command") or "")
+        if not command.strip():
+            return ToolOutput({"ok": False, "error": "Either 'command' or 'commands' is required"}, is_error=True)
 
         utf8_prefix = (
             "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "

@@ -18,11 +18,18 @@ def test_redactor_scrubs_builtin_and_exact_secrets(tmp_path: Path) -> None:
         base_dir=tmp_path,
     )
 
+    fake_gh = "ghp_" + "1234567890abcdefghij1234567890abcd"
+    fake_google = "AIza" + "SyDummyKeyValue1234567890abcdefghij"
+    fake_jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ0ZXN0MTIzNDU2Nzg5MCJ9."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
     sample = (
         "pin=SuperSecretPin9988\n"
-        "gh=ghp_1234567890abcdefghij1234567890abcd\n"
-        "google=AIzaSyDummyKeyValue1234567890abcdefghij\n"
-        "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0MTIzNDU2Nzg5MCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n"
+        f"gh={fake_gh}\n"
+        f"google={fake_google}\n"
+        f"jwt={fake_jwt}\n"
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"
     )
     cleaned, rep = redactor.scrub_text(sample)

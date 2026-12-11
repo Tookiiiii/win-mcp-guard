@@ -691,10 +691,38 @@ class PolicyEngine:
 
         # 8. Shell execution tools
         if tool_name in SHELL_COMMAND_TOOLS:
+            cwd = str(args.get("cwd") or ".")
+            raw_commands = args.get("commands")
+            batch_cmds: list[str] = []
+            if isinstance(raw_commands, list) and raw_commands:
+                batch_cmds = [str(c) for c in raw_commands if str(c).strip()]
+            single_cmd = str(args.get("command") or "")
+            if batch_cmds:
+                all_cmds = ([single_cmd] if single_cmd.strip() else []) + batch_cmds
+                decisions = [
+                    self._evaluate_shell(tool_name=tool_name, command=cmd, cwd=cwd)
+                    for cmd in all_cmds
+                ]
+                action_rank = {"allow": 0, "approve": 1, "deny": 2}
+                risk_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+                strictest = max(
+                    decisions,
+                    key=lambda d: (action_rank.get(d.action, 0), risk_rank.get(d.risk, 0)),
+                )
+                if len(all_cmds) > 1 and strictest.action == "allow":
+                    return PolicyDecision(
+                        action="allow",
+                        risk=strictest.risk,
+                        rule_id=strictest.rule_id,
+                        reason=f"All {len(all_cmds)} batch shell commands allowed by policy.",
+                        summary=f"{tool_name}(batch={len(all_cmds)} cmds, cwd={cwd})",
+                        targets=strictest.targets,
+                    )
+                return strictest
             return self._evaluate_shell(
                 tool_name=tool_name,
-                command=str(args.get("command") or ""),
-                cwd=str(args.get("cwd") or "."),
+                command=single_cmd,
+                cwd=cwd,
             )
 
         if tool_name in SHELL_INPUT_TOOLS:

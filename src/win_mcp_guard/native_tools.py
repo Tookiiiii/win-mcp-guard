@@ -274,6 +274,11 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "summary": {"type": "string", "description": "Optional summary for checkpoint or complete."},
                 "next_action": {"type": "string", "description": "Optional next action to record in checkpoint."},
                 "limit": {"type": "integer", "default": 15, "description": "Max tasks to return for action='list'."},
+                "include_handoff": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include full Markdown handoff_prompt in action='resume' (omitted by default to save context tokens).",
+                },
             },
         },
         "annotations": {
@@ -657,7 +662,10 @@ class NativeToolsRegistry:
                         detail=str(args.get("summary") or "")[:200],
                     )
                 return res
-            return self._tasks.get_resume_brief(task_id=tid)
+            return self._tasks.get_resume_brief(
+                task_id=tid,
+                include_handoff=bool(args.get("include_handoff", False)),
+            )
 
         if tool_name == "console_say" and self._tasks is not None:
             message = str(args.get("message") or "").strip()

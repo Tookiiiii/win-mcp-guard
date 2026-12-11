@@ -120,6 +120,7 @@ class GuardRuntime:
             self._kill_reason = reason
         self.approval.clear_session_grants()
         self.policy.clear_session_writable_roots()
+        self.tasks.flush()
         self.event_bus.emit(
             kind="kill_switch",
             tool="win_mcp_guard",

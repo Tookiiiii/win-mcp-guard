@@ -43,6 +43,48 @@ def _mcp_tool_text_error(req_id: Any, message: str) -> dict[str, Any]:
     )
 
 
+_LARGE_TEXT_FIELDS = ("content", "stdout", "stderr", "output", "text", "tree", "diff")
+
+
+def _detect_source_truncated(data: Any) -> bool:
+    if isinstance(data, dict):
+        if data.get("truncated") is True or data.get("output_truncated") is True:
+            return True
+        files = data.get("files")
+        if isinstance(files, list):
+            return any(isinstance(item, dict) and item.get("truncated") is True for item in files)
+    return False
+
+
+def _format_spillover_document(data: Any, fallback_text: str) -> str:
+    """Format full scrubbed output with real line breaks so file_read/file_grep can inspect it cleanly."""
+    if isinstance(data, dict):
+        large_sections: list[tuple[str, str]] = []
+        meta: dict[str, Any] = {}
+        for key, val in data.items():
+            if key in _LARGE_TEXT_FIELDS and isinstance(val, str) and (len(val) >= 512 or "\n" in val):
+                large_sections.append((key, val))
+            else:
+                meta[key] = val
+        if large_sections:
+            parts: list[str] = []
+            if meta:
+                parts.append(json.dumps(meta, ensure_ascii=False, indent=2))
+            for key, val in large_sections:
+                parts.append(f"=== {key} ({len(val)} chars) ===\n{val}")
+            return "\n\n".join(parts)
+        try:
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        except Exception:
+            return fallback_text
+    if isinstance(data, list):
+        try:
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        except Exception:
+            return fallback_text
+    return fallback_text
+
+
 def _format_tool_output(
     req_id: Any,
     output: ToolOutput,
@@ -50,14 +92,15 @@ def _format_tool_output(
     runtime: GuardRuntime,
     tool_name: str,
 ) -> dict[str, Any]:
-    scrubbed_data, rep = runtime.redactor.scrub_json(output.data)
-    if rep.redacted_count or rep.truncated:
+    # 1. Scrub secrets WITHOUT truncating yet, so full scrubbed content can be spilled to disk intact
+    scrubbed_data, rep = runtime.redactor.scrub_json(output.data, truncate=False)
+    if rep.redacted_count:
         runtime.event_bus.emit(
             kind="redaction",
             tool=tool_name,
             outcome="redacted",
-            risk="high" if rep.redacted_count else "low",
-            summary=f"Scrubbed {rep.redacted_count} secret(s), truncated={rep.truncated}",
+            risk="high",
+            summary=f"Scrubbed {rep.redacted_count} secret(s)",
             detail=", ".join(rep.matched_rules),
         )
 
@@ -97,41 +140,59 @@ def _format_tool_output(
     if nudge and isinstance(scrubbed_data, dict):
         scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
 
-    # Compact JSON saves ~25-35% context tokens on Gemini Web for large structures
+    # Compact JSON saves ~25-35% context tokens on Gemini Web for medium structures
     compact_text = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
     text_body = (
         json.dumps(scrubbed_data, ensure_ascii=False, indent=2)
         if len(compact_text) <= 2400
         else compact_text
     )
-    text_body, rep2 = runtime.redactor.scrub_text(text_body)
-    if rep2.redacted_count or rep2.truncated:
+    text_body, rep2 = runtime.redactor.scrub_text(text_body, truncate=False)
+    if rep2.redacted_count:
         runtime.event_bus.emit(
             kind="redaction",
             tool=tool_name,
             outcome="redacted",
-            risk="high" if rep2.redacted_count else "low",
-            summary=f"Post-JSON scrub: {rep2.redacted_count} secret(s), truncated={rep2.truncated}",
+            risk="high",
+            summary=f"Post-JSON scrub: {rep2.redacted_count} secret(s)",
             detail=", ".join(rep2.matched_rules),
         )
 
-    # Spill oversized tool responses to disk so Gemini Web context never bloats mid-task
+    # 2. Spill FULL untruncated (but secret-scrubbed) oversized output to disk BEFORE creating compact preview
     inline_limit = runtime.config.redactor.inline_spillover_chars
+    spilled = False
     if inline_limit > 0 and len(text_body) > inline_limit and tool_name not in {"task_context", "task_begin", "task_report", "console_say"}:
+        spill_doc = _format_spillover_document(scrubbed_data, text_body)
+        spill_doc, _ = runtime.redactor.scrub_text(spill_doc, truncate=False)
         spilled_preview, spill_path = runtime.tasks.spill_oversized_text(
-            text_body,
+            spill_doc,
             tool_name=tool_name,
             inline_max_chars=inline_limit,
+            source_truncated=_detect_source_truncated(scrubbed_data),
         )
         if spill_path is not None:
             text_body = spilled_preview
+            spilled = True
             runtime.event_bus.emit(
                 kind="system",
                 tool=tool_name,
                 outcome="info",
                 risk="low",
-                summary=f"上下文瘦身：大输出已自动落盘并转为精炼预览 ({spill_path.name})",
-                detail=f"inline_limit={inline_limit}",
+                summary=f"上下文瘦身：完整结果已落盘并生成精炼预览 ({spill_path.name})",
+                detail=f"total_chars={len(spill_doc)}, inline_limit={inline_limit}",
+            )
+
+    # 3. Fallback hard truncation only when spillover did not handle the response
+    if not spilled and runtime.config.redactor.enabled:
+        text_body, was_truncated = runtime.redactor.truncate_text(text_body)
+        if was_truncated:
+            runtime.event_bus.emit(
+                kind="redaction",
+                tool=tool_name,
+                outcome="redacted",
+                risk="low",
+                summary="Response truncated to max_response_chars",
+                detail=f"limit={runtime.config.redactor.max_response_chars}",
             )
 
     content: list[dict[str, Any]] = [{"type": "text", "text": text_body}]
@@ -186,6 +247,7 @@ def create_standalone_app(
         try:
             yield
         finally:
+            runtime.tasks.flush()
             tools.kill_all_jobs()
             await tools.close_browsers()
 

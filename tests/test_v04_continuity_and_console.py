@@ -130,7 +130,7 @@ async def test_continuous_task_workflow_instructions_and_resume(tmp_path: Path) 
         assert prof_data["data"]["guard"]["active_task"]["task_id"] == task_id
         assert "task_context" in prof_data["data"]["guard"]["continuity_hint"]
 
-        # 5. Fresh chat calls task_context(action='resume') and restores compact handoff brief
+        # 5. Fresh chat calls task_context(action='resume') and restores lean handoff brief (no duplicate Markdown by default)
         r_res = await client.post(
             "/mcp",
             json={
@@ -143,9 +143,23 @@ async def test_continuous_task_workflow_instructions_and_resume(tmp_path: Path) 
         res_data = json.loads(r_res.json()["result"]["content"][0]["text"])
         assert res_data["has_active_task"] is True
         assert res_data["task_id"] == task_id
+        assert res_data["title"] == "重构 OAuth 刷新链路"
         assert "oauth_refresh.json 原子落盘正常" in res_data["key_facts"]
         assert "排除了代理超时导致 token 丢失的猜测" in res_data["ruled_out"]
-        assert "重构 OAuth 刷新链路" in res_data["handoff_prompt"]
+        assert "handoff_prompt" not in res_data
+
+        # 5b. Opt-in include_handoff=True returns Markdown handoff_prompt on demand
+        r_res_md = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {"name": "task_context", "arguments": {"action": "resume", "include_handoff": True}},
+            },
+        )
+        res_md_data = json.loads(r_res_md.json()["result"]["content"][0]["text"])
+        assert "重构 OAuth 刷新链路" in res_md_data["handoff_prompt"]
 
         # 6. Checkpoint & complete
         r_chk = await client.post(
@@ -183,7 +197,7 @@ async def test_context_spillover_scrubs_and_stays_readable(tmp_path: Path) -> No
     transport = httpx.ASGITransport(app=app)
 
     big_file = ws / "huge_log.txt"
-    fake_secret = "ghp_1234567890abcdefghijklmnopQRSTUV"
+    fake_secret = "ghp_" + "1234567890abcdefghijklmnopQRSTUV"
     lines = [f"line-{i:04d}: sample diagnostic payload " + ("x" * 60) for i in range(1, 140)]
     lines[70] = f"line-0071: token={fake_secret} middle-needle-marker"
     big_file.write_text("\n".join(lines), encoding="utf-8")

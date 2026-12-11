@@ -145,7 +145,7 @@ def mount_console_routes(
 
     def _build_full_state() -> dict[str, Any]:
         active_task = runtime.tasks.get_task()
-        resume_brief = runtime.tasks.get_resume_brief() if active_task else None
+        handoff_md = runtime.tasks.get_handoff_markdown() if active_task else ""
         prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
         return {
             "guard": _build_guard_snapshot(),
@@ -158,7 +158,7 @@ def mount_console_routes(
             "prompts": {
                 "gemini_system_prompt": prompt_text,
                 "is_custom_prompt": is_custom_prompt,
-                "active_handoff_prompt": (resume_brief or {}).get("handoff_prompt", ""),
+                "active_handoff_prompt": handoff_md,
             },
         }
 
@@ -274,7 +274,7 @@ def mount_console_routes(
 
         def _on_task_change(msg: dict[str, Any]) -> None:
             active_task = runtime.tasks.get_task()
-            handoff = runtime.tasks.get_resume_brief().get("handoff_prompt", "") if active_task else ""
+            handoff = runtime.tasks.get_handoff_markdown() if active_task else ""
             prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
             _push(
                 "task_state",
