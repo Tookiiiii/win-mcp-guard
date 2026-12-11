@@ -81,8 +81,73 @@ def mount_console_routes(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_app_shutdown: Callable[[], None] | None = None,
+    close_grace_s: float = 2.5,
 ) -> None:
     """Mount localhost-only desktop console UI, REST APIs, and live SSE stream."""
+
+    lifecycle_lock = threading.RLock()
+    active_sse_clients = 0
+    connect_seq = 0
+    ever_connected = False
+    shutdown_triggered = False
+    close_timer: threading.Timer | None = None
+    active_stream_wakers: list[Callable[[], None]] = []
+
+    def _cancel_close_timer_locked() -> None:
+        nonlocal close_timer
+        if close_timer is not None:
+            close_timer.cancel()
+            close_timer = None
+
+    def _trigger_shutdown_once(reason: str) -> None:
+        nonlocal shutdown_triggered
+        if on_app_shutdown is None:
+            return
+        with lifecycle_lock:
+            if shutdown_triggered:
+                return
+            shutdown_triggered = True
+            _cancel_close_timer_locked()
+        runtime.event_bus.emit(
+            kind="system",
+            tool="console",
+            outcome="info",
+            risk="low",
+            summary=reason,
+        )
+        runtime.tasks.flush()
+        runtime.notify_shutdown()
+        on_app_shutdown()
+
+    def _schedule_close_shutdown_locked() -> None:
+        nonlocal close_timer
+        if (
+            on_app_shutdown is None
+            or shutdown_triggered
+            or not ever_connected
+            or not runtime.exit_on_console_close
+        ):
+            return
+        _cancel_close_timer_locked()
+        expected_seq = connect_seq
+
+        def _check_and_exit() -> None:
+            with lifecycle_lock:
+                if (
+                    shutdown_triggered
+                    or not runtime.exit_on_console_close
+                    or connect_seq != expected_seq
+                    or active_sse_clients > 0
+                ):
+                    return
+            _trigger_shutdown_once("控制台窗口已关闭，自动停止 WinMCP Guard 服务")
+
+        timer = threading.Timer(max(0.05, float(close_grace_s)), _check_and_exit)
+        timer.daemon = True
+        timer.name = "wmg-console-close-exit"
+        close_timer = timer
+        timer.start()
 
     def _require_local_api(request: Request) -> None:
         if not _is_loopback_request(request):
@@ -141,6 +206,8 @@ def mount_console_routes(
             "counts": _compute_counts(),
             "inline_spillover_chars": runtime.config.redactor.inline_spillover_chars,
             "can_pick_directory": on_pick_directory is not None,
+            "exit_on_console_close": runtime.exit_on_console_close,
+            "can_shutdown": on_app_shutdown is not None,
         }
 
     def _build_full_state() -> dict[str, Any]:
@@ -293,26 +360,58 @@ def mount_console_routes(
         def _on_status_change() -> None:
             _push("guard_status", {"guard": _build_guard_snapshot()})
 
+        def _on_server_shutdown() -> None:
+            _push("server_shutdown", {"reason": "WinMCP Guard 正在停止服务"})
+
+        def _wake_disconnect_check() -> None:
+            _push("_check_disconnect", {})
+
         runtime.event_bus.subscribe(_on_guard_event)
         runtime.tasks.subscribe(_on_task_change)
         runtime.add_status_listener(_on_status_change)
+        runtime.add_shutdown_listener(_on_server_shutdown)
+
+        nonlocal active_sse_clients, connect_seq, ever_connected
+        with lifecycle_lock:
+            active_sse_clients += 1
+            connect_seq += 1
+            ever_connected = True
+            _cancel_close_timer_locked()
+            active_stream_wakers.append(_wake_disconnect_check)
 
         async def _stream():
+            nonlocal active_sse_clients
+            last_keepalive = time.monotonic()
             try:
                 yield f"event: hello\ndata: {json.dumps({'guard': _build_guard_snapshot()}, ensure_ascii=False)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
-                        ev_name, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        ev_name, payload = await asyncio.wait_for(queue.get(), timeout=2.0)
+                        if ev_name == "_check_disconnect":
+                            continue
                         yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        last_keepalive = time.monotonic()
+                        if ev_name == "server_shutdown":
+                            break
                     except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
+                        now = time.monotonic()
+                        if now - last_keepalive >= 14.0:
+                            last_keepalive = now
+                            yield ": keepalive\n\n"
             finally:
                 closed.set()
                 runtime.event_bus.unsubscribe(_on_guard_event)
                 runtime.tasks.unsubscribe(_on_task_change)
                 runtime.remove_status_listener(_on_status_change)
+                runtime.remove_shutdown_listener(_on_server_shutdown)
+                with lifecycle_lock:
+                    if _wake_disconnect_check in active_stream_wakers:
+                        active_stream_wakers.remove(_wake_disconnect_check)
+                    active_sse_clients = max(0, active_sse_clients - 1)
+                    if active_sse_clients == 0:
+                        _schedule_close_shutdown_locked()
 
         return StreamingResponse(
             _stream(),
@@ -579,3 +678,37 @@ def mount_console_routes(
                 summary="已恢复 AI 执行类工具权限",
             )
         return {"ok": True, "control": ctrl, "active_task": runtime.tasks.get_task()}
+
+    @app.post("/api/local/preferences")
+    async def api_update_preferences(request: Request):
+        _require_local_api(request)
+        body = await request.json() if (await request.body()) else {}
+        if "exit_on_console_close" in body:
+            enabled = bool(body.get("exit_on_console_close"))
+            runtime.set_exit_on_console_close(enabled)
+            if not enabled:
+                with lifecycle_lock:
+                    _cancel_close_timer_locked()
+        return {"ok": True, "guard": _build_guard_snapshot()}
+
+    @app.post("/api/local/console-closed")
+    async def api_console_closed(request: Request):
+        _require_local_api(request)
+        with lifecycle_lock:
+            wakers = list(active_stream_wakers)
+            if runtime.exit_on_console_close and ever_connected and not shutdown_triggered:
+                _schedule_close_shutdown_locked()
+        for wake in wakers:
+            try:
+                wake()
+            except Exception:
+                pass
+        return {"ok": True, "exit_on_console_close": runtime.exit_on_console_close}
+
+    @app.post("/api/local/shutdown")
+    async def api_shutdown_app(request: Request):
+        _require_local_api(request)
+        if on_app_shutdown is None:
+            raise HTTPException(status_code=400, detail="Shutdown is unavailable in this server mode.")
+        threading.Timer(0.15, lambda: _trigger_shutdown_once("用户在控制台主动停止了 WinMCP Guard 服务")).start()
+        return {"ok": True, "shutting_down": True}

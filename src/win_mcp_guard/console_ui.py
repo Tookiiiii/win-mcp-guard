@@ -463,13 +463,76 @@ _CONSOLE_HTML = r"""<!doctype html>
       font-variant-numeric: tabular-nums;
     }
 
+    .sidebar-close-pref {
+      padding: 4px 4px 6px;
+    }
+
+    .close-pref-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: transparent;
+      text-align: left;
+      transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+    }
+
+    .close-pref-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-secondary);
+    }
+
+    .close-pref-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--text-muted);
+      flex-shrink: 0;
+      transition: background-color 150ms var(--ease-out);
+    }
+
+    .close-pref-btn.active .close-pref-dot {
+      background: var(--status-ok);
+    }
+
     .sidebar-footer {
       border-top: 1px solid var(--border-subtle);
       padding: 10px 6px 2px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
+    }
+
+    .footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .quit-pill {
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-subtle);
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+      transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+    }
+
+    .quit-pill:hover {
+      background: var(--status-danger-soft);
+      color: var(--status-danger);
+      border-color: var(--status-danger);
     }
 
     .guard-identity {
@@ -1809,6 +1872,13 @@ _CONSOLE_HTML = r"""<!doctype html>
         <div class="task-history-empty">暂无进行中的长任务</div>
       </div>
 
+      <div class="sidebar-close-pref" id="closeBehaviorWrap" style="display:none;">
+        <button class="close-pref-btn active" id="closeBehaviorBtn" type="button" title="点击切换：关闭此窗口时自动停止服务，或驻留右下角托盘">
+          <span class="close-pref-dot" id="closeBehaviorDot"></span>
+          <span id="closeBehaviorText">关窗自动停止服务</span>
+        </button>
+      </div>
+
       <div class="sidebar-footer">
         <div class="guard-identity">
           <div class="guard-avatar" id="guardAvatar">
@@ -1821,7 +1891,10 @@ _CONSOLE_HTML = r"""<!doctype html>
             <div class="guard-sub" id="sidebarModeLabel">连接中...</div>
           </div>
         </div>
-        <button class="kill-pill" id="killSwitchBtn" type="button">熔断</button>
+        <div class="footer-actions">
+          <button class="kill-pill" id="killSwitchBtn" type="button">熔断</button>
+          <button class="quit-pill" id="shutdownAppBtn" type="button" title="彻底停止 WinMCP Guard、隧道与托盘并关闭窗口" style="display:none;">退出</button>
+        </div>
       </div>
     </aside>
 
@@ -2204,6 +2277,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         activityFilter: "all",
         chatMode: "auto",
         sse: null,
+        shuttingDown: false,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -2332,6 +2406,13 @@ _CONSOLE_HTML = r"""<!doctype html>
         const killBtn = $("killSwitchBtn");
         killBtn.textContent = g.is_killed ? "恢复" : "熔断";
         killBtn.classList.toggle("resume", !!g.is_killed);
+
+        const canShutdown = !!g.can_shutdown;
+        $("shutdownAppBtn").style.display = canShutdown ? "inline-flex" : "none";
+        $("closeBehaviorWrap").style.display = canShutdown ? "block" : "none";
+        const exitOnClose = g.exit_on_console_close !== false;
+        $("closeBehaviorBtn").classList.toggle("active", exitOnClose);
+        $("closeBehaviorText").textContent = exitOnClose ? "关窗自动停止服务" : "关窗最小化到托盘";
 
         document.querySelectorAll("#idleModeSegment .seg-btn, #accessModeSegment .seg-btn").forEach((btn) => {
           btn.classList.toggle("active", btn.dataset.mode === g.policy_mode);
@@ -2700,8 +2781,19 @@ _CONSOLE_HTML = r"""<!doctype html>
           } catch (_) {}
         });
 
+        es.addEventListener("server_shutdown", () => {
+          state.shuttingDown = true;
+          try { es.close(); } catch (_) {}
+          $("topbarStatus").textContent = "WinMCP Guard 已停止运行";
+          $("sidebarModeLabel").textContent = "已停止";
+          setTimeout(() => {
+            try { window.close(); } catch (_) {}
+          }, 120);
+        });
+
         es.onerror = () => {
           es.close();
+          if (state.shuttingDown) return;
           setTimeout(connectSse, 3000);
         };
       }
@@ -2713,7 +2805,52 @@ _CONSOLE_HTML = r"""<!doctype html>
         const next = cur === "dark" ? "light" : "dark";
         document.documentElement.setAttribute("data-theme", next);
         try { localStorage.setItem("wmg_theme", next); } catch (_) {}
-        updateThemeIcon();
+        $("closeBehaviorBtn").addEventListener("click", async () => {
+        const cur = state.guard ? state.guard.exit_on_console_close !== false : true;
+        const next = !cur;
+        try {
+          const res = await api("/api/local/preferences", {
+            method: "POST",
+            body: JSON.stringify({ exit_on_console_close: next }),
+          });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+          toast(next ? "已开启：关闭此窗口将自动停止全部服务" : "已切换：关闭此窗口后驻留右下角托盘继续运行");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+
+      $("shutdownAppBtn").addEventListener("click", async () => {
+        state.shuttingDown = true;
+        if (state.sse) {
+          try { state.sse.close(); } catch (_) {}
+        }
+        try {
+          await api("/api/local/shutdown", { method: "POST", body: JSON.stringify({}) });
+          $("topbarStatus").textContent = "正在停止 WinMCP Guard 与隧道...";
+          toast("已停止 WinMCP Guard 服务");
+          setTimeout(() => {
+            try { window.close(); } catch (_) {}
+          }, 180);
+        } catch (err) {
+          state.shuttingDown = false;
+          toast(err.message);
+          connectSse();
+        }
+      });
+
+      window.addEventListener("pagehide", () => {
+        if (state.shuttingDown) return;
+        if (state.sse) {
+          try { state.sse.close(); } catch (_) {}
+        }
+        try {
+          navigator.sendBeacon("/api/local/console-closed", new Blob(["{}"], { type: "application/json" }));
+        } catch (_) {}
+      });
+
+      updateThemeIcon();
       });
 
       $("collapseSidebarBtn").addEventListener("click", () => {
@@ -3126,6 +3263,51 @@ _CONSOLE_HTML = r"""<!doctype html>
         } catch (err) {
           toast(err.message);
         }
+      });
+
+      $("closeBehaviorBtn").addEventListener("click", async () => {
+        const cur = state.guard ? state.guard.exit_on_console_close !== false : true;
+        const next = !cur;
+        try {
+          const res = await api("/api/local/preferences", {
+            method: "POST",
+            body: JSON.stringify({ exit_on_console_close: next }),
+          });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+          toast(next ? "已开启：关闭此窗口将自动停止全部服务" : "已切换：关闭此窗口后驻留右下角托盘继续运行");
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+
+      $("shutdownAppBtn").addEventListener("click", async () => {
+        state.shuttingDown = true;
+        if (state.sse) {
+          try { state.sse.close(); } catch (_) {}
+        }
+        try {
+          await api("/api/local/shutdown", { method: "POST", body: JSON.stringify({}) });
+          $("topbarStatus").textContent = "正在停止 WinMCP Guard 与隧道...";
+          toast("已停止 WinMCP Guard 服务");
+          setTimeout(() => {
+            try { window.close(); } catch (_) {}
+          }, 180);
+        } catch (err) {
+          state.shuttingDown = false;
+          toast(err.message);
+          connectSse();
+        }
+      });
+
+      window.addEventListener("pagehide", () => {
+        if (state.shuttingDown) return;
+        if (state.sse) {
+          try { state.sse.close(); } catch (_) {}
+        }
+        try {
+          navigator.sendBeacon("/api/local/console-closed", new Blob(["{}"], { type: "application/json" }));
+        } catch (_) {}
       });
 
       updateThemeIcon();

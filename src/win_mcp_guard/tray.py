@@ -79,6 +79,7 @@ class GuardTrayApplication:
             get_public_mcp_url=self._current_mcp_url,
             on_kill_switch_toggle=self._handle_console_kill_toggle,
             on_pick_directory=self._pick_directory_from_console,
+            on_app_shutdown=self.shutdown,
         )
 
         self._root: tk.Tk | None = None
@@ -94,6 +95,7 @@ class GuardTrayApplication:
         self._tray_icon: pystray.Icon | None = None
         self._uvicorn_server: uvicorn.Server | None = None
         self._server_thread: threading.Thread | None = None
+        self._console_proc: subprocess.Popen[Any] | None = None
         self._shutting_down = False
 
         self._counts = {"allow": 0, "approved": 0, "denied": 0, "redacted": 0}
@@ -294,7 +296,7 @@ class GuardTrayApplication:
                 profile_dir = self.config.resolve_local_path("state/console_profile")
                 profile_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    subprocess.Popen(
+                    self._console_proc = subprocess.Popen(
                         [
                             exe,
                             f"--app={url}",
@@ -833,9 +835,14 @@ class GuardTrayApplication:
                 "测试桌面审批弹窗",
                 lambda _i, _it: self._root and self._root.after(0, self._trigger_test_dialog),
             ),
+            pystray.MenuItem(
+                "关闭控制台窗口时自动停止服务",
+                lambda _i, _it: self.runtime.set_exit_on_console_close(not self.runtime.exit_on_console_close),
+                checked=lambda _item: self.runtime.exit_on_console_close,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "退出 WinMCP Guard",
+                "退出 WinMCP Guard（停止全部服务）",
                 lambda _i, _it: self.shutdown(),
             ),
         )
@@ -877,6 +884,8 @@ class GuardTrayApplication:
 
         def _do_shutdown() -> None:
             try:
+                self.runtime.tasks.flush()
+                self.runtime.notify_shutdown()
                 if self._tray_icon is not None:
                     try:
                         self._tray_icon.visible = False
@@ -884,6 +893,13 @@ class GuardTrayApplication:
                         pass
                     try:
                         self._tray_icon.stop()
+                    except Exception:
+                        pass
+                # Brief pause so connected console window receives server_shutdown SSE and closes itself cleanly
+                time.sleep(0.25)
+                if self._console_proc is not None and self._console_proc.poll() is None:
+                    try:
+                        self._console_proc.terminate()
                     except Exception:
                         pass
                 if self._uvicorn_server is not None:
@@ -897,7 +913,7 @@ class GuardTrayApplication:
                         pass
             finally:
                 # Guarantee process exits cleanly within 1.2s even if Tk/SSE/pystray threads linger
-                time.sleep(1.2)
+                time.sleep(1.0)
                 os._exit(0)
 
         threading.Thread(target=_do_shutdown, name="win-mcp-guard-shutdown", daemon=True).start()
@@ -936,6 +952,9 @@ class GuardTrayApplication:
 
         if show_monitor_on_start:
             self._root.after(250, self._open_web_console)
+        else:
+            # Explicit --minimized launch keeps running in tray unless user re-enables close-to-exit
+            self.runtime.set_exit_on_console_close(False)
 
         try:
             self._root.mainloop()

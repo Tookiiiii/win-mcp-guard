@@ -112,6 +112,7 @@ class ServerConfig(BaseModel):
     listen_port: int = 8765
     public_base_url: str | None = None
     console_enabled: bool = True
+    exit_on_console_close: bool = True
     # Proxy-mode-only fields (kept for optional compatibility mode)
     upstream_url: str = "http://127.0.0.1:8766"
     request_timeout_s: float = 180.0

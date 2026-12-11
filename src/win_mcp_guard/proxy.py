@@ -66,7 +66,9 @@ class GuardRuntime:
         self._lock = threading.RLock()
         self._kill_switch = False
         self._kill_reason = ""
+        self._exit_on_console_close = bool(config.server.exit_on_console_close)
         self._status_callbacks: list[Any] = []
+        self._shutdown_callbacks: list[Any] = []
 
     @property
     def is_killed(self) -> bool:
@@ -81,6 +83,44 @@ class GuardRuntime:
     @property
     def mode(self) -> PolicyMode:
         return self.policy.mode
+
+    @property
+    def exit_on_console_close(self) -> bool:
+        with self._lock:
+            return self._exit_on_console_close
+
+    def set_exit_on_console_close(self, enabled: bool) -> bool:
+        with self._lock:
+            self._exit_on_console_close = bool(enabled)
+            val = self._exit_on_console_close
+        self.event_bus.emit(
+            kind="system",
+            tool="win_mcp_guard",
+            outcome="info",
+            risk="low",
+            summary="关闭控制台窗口时：自动停止服务" if val else "关闭控制台窗口时：最小化驻留托盘",
+        )
+        self._notify_status()
+        return val
+
+    def add_shutdown_listener(self, cb: Any) -> None:
+        with self._lock:
+            if cb not in self._shutdown_callbacks:
+                self._shutdown_callbacks.append(cb)
+
+    def remove_shutdown_listener(self, cb: Any) -> None:
+        with self._lock:
+            if cb in self._shutdown_callbacks:
+                self._shutdown_callbacks.remove(cb)
+
+    def notify_shutdown(self) -> None:
+        with self._lock:
+            cbs = list(self._shutdown_callbacks)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def add_status_listener(self, cb: Any) -> None:
         with self._lock:

@@ -12,6 +12,8 @@ server:
   public_base_url: null
   # Localhost-only Gemini-Desktop-styled control console (/ui, triple-locked against public tunnel access)
   console_enabled: true
+  # Automatically stop WinMCP Guard + tunnel when the Console window is closed (set false to keep running in tray)
+  exit_on_console_close: true
 
 oauth:
   enabled: true

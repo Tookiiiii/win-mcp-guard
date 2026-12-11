@@ -214,6 +214,8 @@ def create_standalone_app(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_app_shutdown: Callable[[], None] | None = None,
+    close_grace_s: float = 2.5,
 ) -> FastAPI:
     """Create the 100% standalone, zero-dependency WinMCP Guard MCP + OAuth 2.1 server."""
     oauth = oauth_server or OAuthServer(
@@ -266,6 +268,8 @@ def create_standalone_app(
             get_public_mcp_url=get_public_mcp_url,
             on_kill_switch_toggle=on_kill_switch_toggle,
             on_pick_directory=on_pick_directory,
+            on_app_shutdown=on_app_shutdown,
+            close_grace_s=close_grace_s,
         )
 
     @app.get("/", response_class=HTMLResponse)
@@ -643,6 +647,8 @@ def create_guard_app(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_app_shutdown: Callable[[], None] | None = None,
+    close_grace_s: float = 2.5,
 ) -> FastAPI:
     """Factory that builds either the Standalone All-in-One server or optional Proxy server."""
     if runtime.config.server.mode == "proxy":
@@ -655,6 +661,8 @@ def create_guard_app(
                 get_public_mcp_url=get_public_mcp_url,
                 on_kill_switch_toggle=on_kill_switch_toggle,
                 on_pick_directory=on_pick_directory,
+                on_app_shutdown=on_app_shutdown,
+                close_grace_s=close_grace_s,
             )
         return app
     return create_standalone_app(
@@ -662,4 +670,6 @@ def create_guard_app(
         get_public_mcp_url=get_public_mcp_url,
         on_kill_switch_toggle=on_kill_switch_toggle,
         on_pick_directory=on_pick_directory,
+        on_app_shutdown=on_app_shutdown,
+        close_grace_s=close_grace_s,
     )

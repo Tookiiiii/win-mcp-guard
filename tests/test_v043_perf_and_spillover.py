@@ -319,3 +319,149 @@ def test_run_shell_batch_ordered_stateful_and_stop_on_error(tmp_path: Path) -> N
     assert res_stop.data["results"][5]["ok"] is False
     assert res_stop.data["results"][5]["exit_code"] == 7
     assert [item["index"] for item in res_stop.data["not_executed"]] == [7, 8, 9, 10]
+
+
+def _start_live_uvicorn(app) -> tuple[str, object, object]:
+    import socket
+    import threading
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None, access_log=False)
+    server = uvicorn.Server(uv_cfg)
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    return f"http://127.0.0.1:{port}", server, th
+
+
+@pytest.mark.asyncio
+async def test_console_close_auto_shutdown_and_reload_grace(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    cfg, _ = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    shutdown_called = threading.Event()
+    call_count = 0
+
+    def _on_shutdown() -> None:
+        nonlocal call_count
+        call_count += 1
+        shutdown_called.set()
+
+    app = create_standalone_app(runtime, on_app_shutdown=_on_shutdown, close_grace_s=0.35)
+    base_url, server, th = _start_live_uvicorn(app)
+    hdrs = {"X-Guard-Local-Token": runtime.local_ui_token}
+
+    try:
+        async with httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=5.0) as client:
+            # 1. Verify UI HTML exposes new close-behavior toggle and quit button
+            r_ui = await client.get("/ui", params={"token": runtime.local_ui_token}, follow_redirects=True)
+            assert r_ui.status_code == 200
+            assert "closeBehaviorBtn" in r_ui.text
+            assert "shutdownAppBtn" in r_ui.text
+            assert "/api/local/console-closed" in r_ui.text
+
+            # 2. Simulate F5 reload: connect real SSE, close TCP + send beacon, immediately reconnect -> MUST NOT shut down
+            async with client.stream("GET", "/api/local/events", headers=hdrs) as s1:
+                async for line in s1.aiter_lines():
+                    if line.startswith("data:"):
+                        hello = json.loads(line[5:].strip())
+                        assert hello["guard"]["exit_on_console_close"] is True
+                        assert hello["guard"]["can_shutdown"] is True
+                        break
+
+            await client.post("/api/local/console-closed", headers=hdrs, json={})
+            async with client.stream("GET", "/api/local/events", headers=hdrs) as s2:
+                async for line in s2.aiter_lines():
+                    if line.startswith("data:"):
+                        # Stay connected across the grace window (simulates F5 reload keeping SSE open)
+                        await asyncio.sleep(0.55)
+                        assert not shutdown_called.is_set()
+                        break
+
+            # 3. Now s2 closed with no reconnect -> grace timer fires and shuts down exactly once
+            await asyncio.sleep(0.6)
+            assert shutdown_called.is_set()
+            assert call_count == 1
+    finally:
+        server.should_exit = True  # type: ignore[attr-defined]
+        server.force_exit = True  # type: ignore[attr-defined]
+        th.join(timeout=3.0)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_console_close_preference_disable_keeps_running_in_tray(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    cfg, _ = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    shutdown_called = threading.Event()
+    app = create_standalone_app(runtime, on_app_shutdown=shutdown_called.set, close_grace_s=0.2)
+    base_url, server, th = _start_live_uvicorn(app)
+    hdrs = {"X-Guard-Local-Token": runtime.local_ui_token}
+
+    try:
+        async with httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=5.0) as client:
+            # Disable auto-exit via preferences API
+            r_pref = await client.post(
+                "/api/local/preferences",
+                headers=hdrs,
+                json={"exit_on_console_close": False},
+            )
+            assert r_pref.status_code == 200
+            assert r_pref.json()["guard"]["exit_on_console_close"] is False
+
+            async with client.stream("GET", "/api/local/events", headers=hdrs) as s1:
+                async for line in s1.aiter_lines():
+                    if line.startswith("data:"):
+                        break
+
+            await client.post("/api/local/console-closed", headers=hdrs, json={})
+            await asyncio.sleep(0.4)
+            assert not shutdown_called.is_set()
+    finally:
+        server.should_exit = True  # type: ignore[attr-defined]
+        server.force_exit = True  # type: ignore[attr-defined]
+        th.join(timeout=3.0)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_console_explicit_shutdown_endpoint_security_and_trigger(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    cfg, _ = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    shutdown_called = threading.Event()
+    app = create_standalone_app(runtime, on_app_shutdown=shutdown_called.set, close_grace_s=0.2)
+    transport = httpx.ASGITransport(app=app)
+    hdrs = {"X-Guard-Local-Token": runtime.local_ui_token}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18766") as client:
+        # Blocked without token and blocked via Cloudflare Tunnel header
+        assert (await client.post("/api/local/shutdown", json={})).status_code == 401
+        assert (
+            await client.post("/api/local/shutdown", headers={**hdrs, "CF-Ray": "external-ray"}, json={})
+        ).status_code == 403
+        assert not shutdown_called.is_set()
+
+        # Valid localhost token triggers shutdown cleanly
+        r_ok = await client.post("/api/local/shutdown", headers=hdrs, json={})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["shutting_down"] is True
+        await asyncio.sleep(0.25)
+        assert shutdown_called.is_set()
