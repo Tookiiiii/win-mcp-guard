@@ -16,30 +16,87 @@ class RedactionReport:
     truncated: bool = False
 
 
-_BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+# (rule_name, compiled_pattern, literal_anchors, case_insensitive_anchor)
+_BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool]] = [
     (
         "PRIVATE_KEY",
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{20,}?-----END [A-Z0-9 ]*PRIVATE KEY-----"
         ),
+        ("-----BEGIN",),
+        False,
     ),
-    ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
-    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
-    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("OPENAI_OR_ANTHROPIC_KEY", re.compile(r"\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b")),
-    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{15,}\b")),
+    (
+        "JWT_TOKEN",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        ("eyJ",),
+        False,
+    ),
+    (
+        "GITHUB_TOKEN",
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+        ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+        False,
+    ),
+    (
+        "GOOGLE_API_KEY",
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+        ("AIza",),
+        False,
+    ),
+    (
+        "AWS_ACCESS_KEY",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        ("AKIA", "ASIA"),
+        False,
+    ),
+    (
+        "OPENAI_OR_ANTHROPIC_KEY",
+        re.compile(r"\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b"),
+        ("sk-",),
+        False,
+    ),
+    (
+        "SLACK_TOKEN",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{15,}\b"),
+        ("xox",),
+        False,
+    ),
     (
         "BEARER_OR_CF_TOKEN",
         re.compile(r"(?i)(CLOUDFLARE_TUNNEL_TOKEN\s*[:=]\s*['\"]?)([A-Za-z0-9._=-]{20,})"),
+        ("cloudflare_tunnel_token",),
+        True,
     ),
     (
         "KV_SECRET",
         re.compile(
             r"(?i)((?:oauth_jwt_secret|oauth_admin_pin|client_secret|api_key|access_token|refresh_token|private_key)\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{6,})"
         ),
+        (
+            "oauth_jwt_secret",
+            "oauth_admin_pin",
+            "client_secret",
+            "api_key",
+            "access_token",
+            "refresh_token",
+            "private_key",
+        ),
+        True,
     ),
 ]
+
+_SENSITIVE_KV_KEYS = frozenset({
+    "oauth_jwt_secret",
+    "oauth_admin_pin",
+    "client_secret",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "private_key",
+})
+_CF_TOKEN_VALUE_RE = re.compile(r"^[A-Za-z0-9._=-]{20,}$")
+_KV_VALUE_RE = re.compile(r"^[^\s\"',}]{6,}$")
 
 
 class SecretRedactor:
@@ -49,7 +106,15 @@ class SecretRedactor:
         self._config = config
         self._base_dir = base_dir or Path.cwd()
         self._exact_secrets: list[str] = []
+        self._exact_re: re.Pattern[str] | None = None
         self._load_secret_files()
+
+    def _rebuild_exact_regex(self) -> None:
+        self._exact_re = (
+            re.compile("|".join(re.escape(s) for s in self._exact_secrets))
+            if self._exact_secrets
+            else None
+        )
 
     def _load_secret_files(self) -> None:
         secrets_found: set[str] = set()
@@ -84,6 +149,7 @@ class SecretRedactor:
 
         # Longest first so partial substrings don't shadow full secrets
         self._exact_secrets = sorted(secrets_found, key=len, reverse=True)
+        self._rebuild_exact_regex()
 
     def _collect_json_strings(self, obj: Any, bucket: set[str]) -> None:
         if isinstance(obj, dict):
@@ -100,6 +166,7 @@ class SecretRedactor:
         if len(cleaned) >= 6 and cleaned not in self._exact_secrets:
             self._exact_secrets.append(cleaned)
             self._exact_secrets.sort(key=len, reverse=True)
+            self._rebuild_exact_regex()
 
     def truncate_text(self, text: str, limit: int | None = None) -> tuple[str, bool]:
         """Truncate oversized text (head + tail) to protect remote chat context windows."""
@@ -125,16 +192,27 @@ class SecretRedactor:
         matched: list[str] = []
 
         # 1. Exact local secrets loaded from secret_files
-        for secret in self._exact_secrets:
-            if secret in result:
-                occurrences = result.count(secret)
-                result = result.replace(secret, "[REDACTED:LOCAL_SECRET]")
-                count += occurrences
-                if "LOCAL_SECRET" not in matched:
-                    matched.append("LOCAL_SECRET")
+        # Fast C substring pre-check avoids regex scanning clean 2MB logs, while single-pass
+        # longest-first regex handles hits in one pass with substring priority preserved.
+        if self._exact_re is not None and any(secret in result for secret in self._exact_secrets):
+            result, n_exact = self._exact_re.subn("[REDACTED:LOCAL_SECRET]", result)
+            if n_exact:
+                count += n_exact
+                matched.append("LOCAL_SECRET")
 
-        # 2. Built-in regex secret detectors
-        for rule_name, pattern in _BUILTIN_SECRET_PATTERNS:
+        # 2. Built-in regex secret detectors with fast C literal-anchor pre-filtering
+        lowered: str | None = None
+        for rule_name, pattern, anchors, ci in _BUILTIN_SECRET_PATTERNS:
+            if ci:
+                if lowered is None:
+                    lowered = result.lower()
+                hay = lowered
+            else:
+                hay = result
+
+            if not any(anchor in hay for anchor in anchors):
+                continue
+
             if pattern.groups >= 2:
                 def _repl_kv(match: re.Match[str], rname: str = rule_name) -> str:
                     nonlocal count
@@ -143,7 +221,7 @@ class SecretRedactor:
                         matched.append(rname)
                     return f"{match.group(1)}[REDACTED:{rname}]"
 
-                result = pattern.sub(_repl_kv, result)
+                new_result = pattern.sub(_repl_kv, result)
             else:
                 def _repl_full(_match: re.Match[str], rname: str = rule_name) -> str:
                     nonlocal count
@@ -152,7 +230,11 @@ class SecretRedactor:
                         matched.append(rname)
                     return f"[REDACTED:{rname}]"
 
-                result = pattern.sub(_repl_full, result)
+                new_result = pattern.sub(_repl_full, result)
+
+            if new_result is not result:
+                result = new_result
+                lowered = None
 
         # 3. Context-bloat truncation guard for Gemini Web (skipped when caller spills full output first)
         truncated = False
@@ -169,6 +251,10 @@ class SecretRedactor:
         all_rules: list[str] = []
         any_truncated = False
 
+        def _add_rule(rule: str) -> None:
+            if rule not in all_rules:
+                all_rules.append(rule)
+
         def _walk(node: Any) -> Any:
             nonlocal total_count, any_truncated
             if isinstance(node, str):
@@ -176,13 +262,30 @@ class SecretRedactor:
                 total_count += rep.redacted_count
                 any_truncated = any_truncated or rep.truncated
                 for rule in rep.matched_rules:
-                    if rule not in all_rules:
-                        all_rules.append(rule)
+                    _add_rule(rule)
                 return scrubbed
             if isinstance(node, list):
                 return [_walk(item) for item in node]
             if isinstance(node, dict):
-                return {k: _walk(v) for k, v in node.items()}
+                out: dict[Any, Any] = {}
+                for k, v in node.items():
+                    new_k = _walk(k) if isinstance(k, str) else k
+                    new_v = _walk(v)
+                    # Guard structured key-value pairs like {"api_key": "secret123456"} that
+                    # previously relied on a post-json.dumps full-text scrub pass.
+                    if isinstance(k, str) and isinstance(new_v, str) and "[REDACTED:" not in new_v:
+                        k_low = k.strip().casefold()
+                        val_stripped = new_v.strip()
+                        if k_low == "cloudflare_tunnel_token" and _CF_TOKEN_VALUE_RE.fullmatch(val_stripped):
+                            new_v = "[REDACTED:BEARER_OR_CF_TOKEN]"
+                            total_count += 1
+                            _add_rule("BEARER_OR_CF_TOKEN")
+                        elif k_low in _SENSITIVE_KV_KEYS and _KV_VALUE_RE.fullmatch(val_stripped):
+                            new_v = "[REDACTED:KV_SECRET]"
+                            total_count += 1
+                            _add_rule("KV_SECRET")
+                    out[new_k] = new_v
+                return out
             return node
 
         cleaned = _walk(obj)

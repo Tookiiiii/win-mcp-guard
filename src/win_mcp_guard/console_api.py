@@ -171,19 +171,7 @@ def mount_console_routes(
         return f"http://{runtime.config.server.listen_host}:{runtime.config.server.listen_port}/mcp"
 
     def _compute_counts() -> dict[str, int]:
-        counts = {"allow": 0, "approved": 0, "denied": 0, "redacted": 0, "task": 0}
-        for ev in runtime.event_bus.recent(500):
-            if ev.kind == "task":
-                counts["task"] += 1
-            elif ev.outcome == "allow":
-                counts["allow"] += 1
-            elif ev.outcome == "approved":
-                counts["approved"] += 1
-            elif ev.outcome in {"denied", "deny", "timeout"}:
-                counts["denied"] += 1
-            elif ev.outcome == "redacted":
-                counts["redacted"] += 1
-        return counts
+        return runtime.event_bus.counts()
 
     def _build_guard_snapshot() -> dict[str, Any]:
         oauth = getattr(runtime, "oauth", None)
@@ -339,23 +327,24 @@ def mount_console_routes(
         def _on_guard_event(ev: GuardEvent) -> None:
             _push("audit_event", {"event": _serialize_event(ev), "counts": _compute_counts()})
 
-        def _on_task_change(msg: dict[str, Any]) -> None:
+        def _build_task_state_payload(change_type: str | None) -> dict[str, Any]:
             active_task = runtime.tasks.get_task()
             handoff = runtime.tasks.get_handoff_markdown() if active_task else ""
             prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
-            _push(
-                "task_state",
-                {
-                    "change": msg.get("type"),
-                    "control": runtime.tasks.get_control_state(),
-                    "active_task": active_task,
-                    "tasks": runtime.tasks.list_tasks(limit=30),
-                    "pending_notes": runtime.tasks.pending_user_notes(),
-                    "active_handoff_prompt": handoff,
-                    "gemini_system_prompt": prompt_text,
-                    "is_custom_prompt": is_custom_prompt,
-                },
-            )
+            return {
+                "change": change_type,
+                "control": runtime.tasks.get_control_state(),
+                "active_task": active_task,
+                "tasks": runtime.tasks.list_tasks(limit=30),
+                "pending_notes": runtime.tasks.pending_user_notes(),
+                "active_handoff_prompt": handoff,
+                "gemini_system_prompt": prompt_text,
+                "is_custom_prompt": is_custom_prompt,
+            }
+
+        def _on_task_change(msg: dict[str, Any]) -> None:
+            # Lightweight dirty notification; snapshot is coalesced (80ms) and built off the event loop
+            _push("task_dirty", {"change": msg.get("type")})
 
         def _on_status_change() -> None:
             _push("guard_status", {"guard": _build_guard_snapshot()})
@@ -383,7 +372,8 @@ def mount_console_routes(
             nonlocal active_sse_clients
             last_keepalive = time.monotonic()
             try:
-                yield f"event: hello\ndata: {json.dumps({'guard': _build_guard_snapshot()}, ensure_ascii=False)}\n\n"
+                hello_guard = await asyncio.to_thread(_build_guard_snapshot)
+                yield f"event: hello\ndata: {json.dumps({'guard': hello_guard}, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
@@ -391,7 +381,40 @@ def mount_console_routes(
                         ev_name, payload = await asyncio.wait_for(queue.get(), timeout=2.0)
                         if ev_name == "_check_disconnect":
                             continue
-                        yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        if ev_name == "task_dirty":
+                            last_change = payload.get("change")
+                            deferred: list[tuple[str, dict[str, Any]]] = []
+                            deadline = time.monotonic() + 0.08
+                            while True:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                try:
+                                    nxt_name, nxt_payload = await asyncio.wait_for(queue.get(), timeout=remaining)
+                                except asyncio.TimeoutError:
+                                    break
+                                if nxt_name == "_check_disconnect":
+                                    continue
+                                if nxt_name == "task_dirty":
+                                    last_change = nxt_payload.get("change") or last_change
+                                else:
+                                    deferred.append((nxt_name, nxt_payload))
+                                    if nxt_name == "server_shutdown":
+                                        break
+                            snap = await asyncio.to_thread(_build_task_state_payload, last_change)
+                            yield f"event: task_state\ndata: {json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                            last_keepalive = time.monotonic()
+                            should_break = False
+                            for def_name, def_payload in deferred:
+                                yield f"event: {def_name}\ndata: {json.dumps(def_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                                last_keepalive = time.monotonic()
+                                if def_name == "server_shutdown":
+                                    should_break = True
+                                    break
+                            if should_break:
+                                break
+                            continue
+                        yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
                         last_keepalive = time.monotonic()
                         if ev_name == "server_shutdown":
                             break

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import threading
 import time
@@ -20,6 +21,7 @@ from .oauth import OAuthServer
 from .policy import PolicyDecision
 from .proxy import GuardRuntime, create_app as create_proxy_app
 from .task_store import build_mcp_server_instructions
+from .tokens import estimate_tokens
 from .tools_builtin import BuiltinToolset, ToolOutput
 
 SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -85,6 +87,22 @@ def _format_spillover_document(data: Any, fallback_text: str) -> str:
     return fallback_text
 
 
+def _pick_spillover_strategy(tool_name: str, data: Any) -> str:
+    if tool_name in {"run_shell", "run_python", "job_tail"}:
+        return "tail_errors"
+    if tool_name in {"file_grep", "everything_search"}:
+        return "grouped"
+    if tool_name == "file_read":
+        return "head_tail"
+    if isinstance(data, list) and len(data) > 5:
+        return "schema"
+    if isinstance(data, dict):
+        for val in data.values():
+            if isinstance(val, list) and len(val) > 10:
+                return "schema"
+    return "head_tail"
+
+
 def _format_tool_output(
     req_id: Any,
     output: ToolOutput,
@@ -140,35 +158,31 @@ def _format_tool_output(
     if nudge and isinstance(scrubbed_data, dict):
         scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
 
-    # Compact JSON saves ~25-35% context tokens on Gemini Web for medium structures
-    compact_text = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
-    text_body = (
-        json.dumps(scrubbed_data, ensure_ascii=False, indent=2)
-        if len(compact_text) <= 2400
-        else compact_text
-    )
-    text_body, rep2 = runtime.redactor.scrub_text(text_body, truncate=False)
-    if rep2.redacted_count:
-        runtime.event_bus.emit(
-            kind="redaction",
-            tool=tool_name,
-            outcome="redacted",
-            risk="high",
-            summary=f"Post-JSON scrub: {rep2.redacted_count} secret(s)",
-            detail=", ".join(rep2.matched_rules),
-        )
+    # Always emit compact JSON (saves tokens and avoids redundant pretty-printing pass)
+    text_body = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
 
     # 2. Spill FULL untruncated (but secret-scrubbed) oversized output to disk BEFORE creating compact preview
     inline_limit = runtime.config.redactor.inline_spillover_chars
+    inline_token_limit = runtime.config.redactor.inline_spillover_tokens
     spilled = False
-    if inline_limit > 0 and len(text_body) > inline_limit and tool_name not in {"task_context", "task_begin", "task_report", "console_say"}:
+    should_spill = (
+        tool_name not in {"task_context", "task_begin", "task_report", "console_say"}
+        and (
+            (inline_limit > 0 and len(text_body) > inline_limit)
+            or (inline_token_limit > 0 and estimate_tokens(text_body) > inline_token_limit)
+        )
+    )
+    if should_spill:
         spill_doc = _format_spillover_document(scrubbed_data, text_body)
-        spill_doc, _ = runtime.redactor.scrub_text(spill_doc, truncate=False)
+        strategy = _pick_spillover_strategy(tool_name, scrubbed_data)
         spilled_preview, spill_path = runtime.tasks.spill_oversized_text(
             spill_doc,
             tool_name=tool_name,
             inline_max_chars=inline_limit,
+            inline_max_tokens=inline_token_limit,
             source_truncated=_detect_source_truncated(scrubbed_data),
+            strategy=strategy,
+            raw_data=scrubbed_data,
         )
         if spill_path is not None:
             text_body = spilled_preview
@@ -179,7 +193,7 @@ def _format_tool_output(
                 outcome="info",
                 risk="low",
                 summary=f"上下文瘦身：完整结果已落盘并生成精炼预览 ({spill_path.name})",
-                detail=f"total_chars={len(spill_doc)}, inline_limit={inline_limit}",
+                detail=f"total_chars={len(spill_doc)}, strategy={strategy}",
             )
 
     # 3. Fallback hard truncation only when spillover did not handle the response
@@ -246,11 +260,30 @@ def create_standalone_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        idle_close_s = max(0, int(runtime.config.native_tools.browser_idle_close_s))
+        idle_task: asyncio.Task[None] | None = None
+
+        async def _browser_idle_reaper() -> None:
+            while True:
+                await asyncio.sleep(60.0)
+                try:
+                    if tools.is_browser_idle(idle_close_s):
+                        await tools.close_browsers()
+                except Exception:
+                    pass
+
+        if idle_close_s > 0 and getattr(tools, "_browser_available", False):
+            idle_task = asyncio.create_task(_browser_idle_reaper())
         try:
             yield
         finally:
-            runtime.tasks.flush()
-            tools.kill_all_jobs()
+            if idle_task is not None:
+                idle_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await idle_task
+            runtime.tasks.close()
+            runtime.event_bus.close()
+            tools.close()
             await tools.close_browsers()
 
     app = FastAPI(title="WinMCP Guard (Standalone)", version=__version__, lifespan=lifespan)
@@ -334,7 +367,7 @@ def create_standalone_app(
                     {
                         "protocolVersion": negotiated,
                         "capabilities": {
-                            "tools": {"listChanged": False},
+                            "tools": {"listChanged": True},
                             "resources": {},
                             "prompts": {},
                         },
@@ -368,6 +401,16 @@ def create_standalone_app(
             arguments = params.get("arguments")
             if not isinstance(arguments, dict):
                 arguments = {}
+
+            if not tools.is_tool_enabled(tool_name):
+                return (
+                    _mcp_tool_text_error(
+                        req_id,
+                        f"[WinMCP Guard] Tool '{tool_name}' is disabled under current tool_profile "
+                        f"({runtime.config.native_tools.tool_profile}).",
+                    ),
+                    session_id,
+                )
 
             # Check live desktop console Pause / Reply-Required Gate BEFORE policy approval or execution
             gate = runtime.tasks.check_execution_gate(tool_name, arguments=arguments)
@@ -477,7 +520,14 @@ def create_standalone_app(
                 if isinstance(raw_p, str) and raw_p.strip():
                     touched_path = raw_p.strip()
             runtime.tasks.record_tool_activity(tool_name=tool_name, touched_path=touched_path)
-            return _format_tool_output(req_id, output, runtime=runtime, tool_name=tool_name), session_id
+            formatted = await asyncio.to_thread(
+                _format_tool_output,
+                req_id,
+                output,
+                runtime=runtime,
+                tool_name=tool_name,
+            )
+            return formatted, session_id
 
         return _rpc_error(req_id, -32601, f"Method not found: {method}"), session_id
 
@@ -574,12 +624,43 @@ def create_standalone_app(
         if isinstance(body, list):
             responses: list[dict[str, Any]] = []
             out_sid = session_id
-            for item in body:
+
+            def _is_parallel_readonly(item: dict[str, Any]) -> bool:
+                if str(item.get("method") or "") != "tools/call":
+                    return False
+                params = item.get("params") or {}
+                tname = str(params.get("name") or "")
+                return tools.is_readonly_tool(tname)
+
+            idx = 0
+            n_items = len(body)
+            while idx < n_items:
+                item = body[idx]
                 if not isinstance(item, dict):
+                    idx += 1
                     continue
-                rpc_out, out_sid = await handle_rpc_message(item, session_id=out_sid)
-                if rpc_out is not None:
-                    responses.append(rpc_out)
+                if _is_parallel_readonly(item):
+                    chunk: list[dict[str, Any]] = []
+                    while idx < n_items and isinstance(body[idx], dict) and _is_parallel_readonly(body[idx]):
+                        chunk.append(body[idx])
+                        idx += 1
+                    if len(chunk) > 1:
+                        batch_results = await asyncio.gather(
+                            *(handle_rpc_message(ch, session_id=out_sid) for ch in chunk)
+                        )
+                        for rpc_out, _ in batch_results:
+                            if rpc_out is not None:
+                                responses.append(rpc_out)
+                    else:
+                        rpc_out, out_sid = await handle_rpc_message(chunk[0], session_id=out_sid)
+                        if rpc_out is not None:
+                            responses.append(rpc_out)
+                else:
+                    rpc_out, out_sid = await handle_rpc_message(item, session_id=out_sid)
+                    if rpc_out is not None:
+                        responses.append(rpc_out)
+                    idx += 1
+
             headers = {"Mcp-Session-Id": out_sid} if out_sid else {}
             if not responses:
                 return Response(status_code=202, headers=headers)

@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.5.0 (2026-12-14)
+
+### 全面性能飞跃、主循环零阻塞与网页端上下文大瘦身
+- **脱敏引擎与输出管线 20× 提速且彻底移出事件循环**：
+  - `SecretRedactor` 为 9 条内置规则增加 C 层字面量预筛，精确密钥池改用快路径预检 + 单次长者优先正则扫描，并在 `scrub_json` 中同步脱敏字典键及结构化敏感 KV 对（彻底消除 `post-JSON` 与 `spill_doc` 的二次/三次重复扫描）；
+  - 全链路统一紧凑 JSON 输出，并将 `_format_tool_output` 整段移至后台线程，2MB 日志端到端格式化耗时从 **~662 ms 降至 ~25 ms**，事件循环最大停顿从 **677 ms 降至 < 35 ms**。
+- **任务存储异步落盘与 `native_tools` 线程化**：
+  - `TaskContinuityStore` 升级为后台单写线程 + 代号（generation）+ 锁外紧凑序列化（可选 `orjson` 加速）+ Windows 原子替换重试；满载（40×120）下 `report_progress` ×20 从 **295 ms 降至 < 1 ms**，`whisper add+pop` ×20 从 **626 ms 降至 ~1.4 ms**；
+  - `NativeToolsRegistry` 同步分支整体迁入后台线程，Windows Toast 默认异步即发即忘（`fire_and_forget: true`），`machine_profile` 按 `(path, mtime)` 缓存 YAML 解析。
+- **审计日志异步轮转与控制台 SSE 80ms 合并推送**：
+  - `EventBus` 改为常驻句柄后台写线程（`1000` 次 `emit` 从 **223 ms 降至 ~6 ms**），支持自动按大小轮转（默认 `20MB × 3`）及 `O(1)` 增量事件计数；
+  - 控制台 SSE 收到高频任务变更时在 80ms 窗口内自动合并，在后台线程生成单次快照推送，告别连续汇报时反复全量重刷。
+- **截图大瘦身与网页快照分页**：
+  - 统一 `_encode_image_for_llm` 编码（默认最大边 `1280` + 优化渐进式 JPEG `q=75`），桌面与浏览器截图体积直降 **65%+**；`image_view` 小图原样透传、大图自动压缩（支持 `original=true`）；
+  - `browser_snapshot` 默认 `screenshot=false`（按需开启），网页正文默认 `8,000` 字并支持 `text_offset` 分页。
+- **并发分池、目录遍历词法快路径与流式 `ripgrep` 早停**：
+  - 缓存 `tool_schemas` / `rg` 路径 / 子进程环境；IO 短任务池（16 线程）与长耗时命令池（8 线程）分离，`file_read(paths=...)` 支持最多 8 线程并发读取，JSON-RPC 数组批次中连续只读调用自动 `asyncio.gather` 并发；
+  - `PolicyEngine` 新增非符号链接/非 junction 词法快路径与 4096 项 LRU 缓存，`file_tree`（~960 项）从 **244 ms 降至 ~18 ms**；
+  - `file_grep` 升级为 `rg --json` 流式逐行读取，凑满 `max_results` 立刻终止进程树，新增 `files_only`、`context` 与默认按文件分组聚合。
+- **智能落盘预览、日志压缩与 `spill:` / `job:` 短句柄**：
+  - 新增 `tokens.py` 轻量 token 估算器与日志压缩器（预览自动去 ANSI 乱码、折叠刷屏重复行/进度行/冗长调用栈，落盘全文 100% 完整无损）；
+  - 新增按工具定制预览策略（`tail_errors` / `grouped` / `schema` / `head_tail`）与 6 位短句柄 `spill:<hex6>`、`job:<job_id>`，直接支持 `file_read` / `file_grep` 查细节；内存维护落盘索引并支持按文件数与总字节双上限清理。
+- **后台任务磁盘日志治理与 Playwright 闲置自动回收**：
+  - `job_start` 实时将完整日志流式落盘至 `state/jobs/<job_id>.log`，内存队列严格收敛至 200 行（单行上限 4KB）防 OOM；`job_tail` 支持磁盘倒读、`grep` 正则过滤与 `since_line` 增量游标，`job_cleanup` 同步清理日志文件并自动清理 7 天前旧日志；
+  - Playwright 浏览器闲置超过 `browser_idle_close_s`（默认 600s）自动释放进程，持久登录态保留在磁盘不受影响。
+- **新增 `file_outline` 代码骨架工具、精简编辑回执与工具档位瘦身（内置工具扩充至 32 项）**：
+  - 新增只读工具 `file_outline`（支持 Python AST、JS/TS/Go/Rust/Java/C/C++/C# 与 Markdown 标题大纲）及 `file_read(symbol=...)` 按符号精准读取；
+  - `file_edit` / `file_patch` 默认返回紧凑行号统计与 ±2 行带号片段（省去每次回传 8KB 全量 diff，仍可传 `return_diff=true` 获取）；
+  - 全面压缩 32 项工具 Schema 描述并新增 `native_tools.tool_profile`（`full` / `dev` / `minimal`）与 `disabled_tools` 过滤。
+- 新增 `scripts/bench_perf.py` 基准脚本与 4 套专项性能回归测试，全量测试扩充至 **67 / 67 passed**。
+
+---
+
 ## v0.4.4 (2026-12-11)
 
 ### 体验优化：告别静默后台驻留——关窗自动停止 & 双端联动彻底退出

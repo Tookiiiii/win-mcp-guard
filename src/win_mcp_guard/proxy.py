@@ -44,15 +44,22 @@ class GuardRuntime:
         event_bus: EventBus | None = None,
     ):
         self.config = config
-        self.policy = PolicyEngine(config.policy)
+        state_dir = config.resolve_local_path(config.oauth.state_dir)
+        self.policy = PolicyEngine(config.policy, state_dir=state_dir)
         self.redactor = SecretRedactor(config.redactor, base_dir=config.base_dir)
         log_path = config.resolve_local_path(config.audit.log_path) if config.audit.log_path else None
         self.event_bus = event_bus or EventBus(
             log_path=log_path,
             max_events=config.audit.ring_buffer_size,
+            max_bytes=config.audit.max_bytes,
+            backup_count=config.audit.backup_count,
         )
         self.approval = approval_manager or ApprovalManager(timeout_s=config.policy.approval_timeout_s)
-        self.tasks = TaskContinuityStore(config.resolve_local_path(config.oauth.state_dir))
+        self.tasks = TaskContinuityStore(
+            state_dir,
+            max_spillover_files=config.redactor.max_spillover_files,
+            max_spillover_bytes=config.redactor.max_spillover_bytes,
+        )
         self.native_tools = NativeToolsRegistry(
             config,
             self.policy,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-mcp-guard"
-version = "0.4.4"
+version = "0.5.0"
 description = "Standalone Windows MCP bridge & security guardian for remote AI agents (Gemini Web Task Mode, ChatGPT, Claude) — built-in OAuth 2.1, StreamableHTTP MCP, whole-PC policy firewall, HITL desktop approval, Everything IPC search, GUI/Playwright automation, outbound secret redaction, Cloudflare Tunnel & System Tray Kill Switch."
 readme = "README.md"
 license = "MIT"
@@ -55,11 +55,15 @@ docs = [
     "pypdf>=5.0.0",
     "python-docx>=1.1.0",
 ]
+perf = [
+    "orjson>=3.10.0",
+]
 all = [
     "uiautomation>=2.0.29; platform_system == 'Windows'",
     "playwright>=1.44.0",
     "pypdf>=5.0.0",
     "python-docx>=1.1.0",
+    "orjson>=3.10.0",
 ]
 dev = [
     "pytest>=8.2.0",

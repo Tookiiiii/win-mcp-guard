@@ -1,8 +1,8 @@
-# WinMCP Guard v0.4 — Public Sanitized Configuration Template (Standalone All-in-One)
+# WinMCP Guard v0.5 — Public Sanitized Configuration Template (Standalone All-in-One)
 # Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
 
 server:
-  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 31 built-in Windows tools.
+  # "standalone" (Recommended): 100% self-contained MCP StreamableHTTP + OAuth 2.1 + 32 built-in Windows tools.
   # "proxy": Optional reverse-proxy firewall mode sitting in front of another MCP server.
   mode: "standalone"
   listen_host: "127.0.0.1"
@@ -60,9 +60,12 @@ policy:
 redactor:
   enabled: true
   max_response_chars: 120000
-  # Auto-spill tool outputs exceeding this char budget to state/spillover/ and return a compact head/tail preview
-  # so Gemini Web long tasks stay lean without blowing up the context window (set 0 to disable)
+  # 单次工具输出超过字符上限或估算 token 上限（先触发者生效）时，先完整脱敏落盘并回传精炼预览与短句柄 spill:<hex6>（设 0 关闭）
   inline_spillover_chars: 16000
+  inline_spillover_tokens: 6000
+  # state/spillover/ 保留文件数与总磁盘占用上限（默认 200 文件 / 500MB）
+  max_spillover_files: 200
+  max_spillover_bytes: 500000000
   # Additional local secret files whose exact values will never be allowed to leave your PC
   secret_files: []
 
@@ -70,12 +73,30 @@ native_tools:
   enabled: true
   enable_gui_tools: true
   enable_browser_tools: true
+  # 工具暴露档位：full（全套 32 工具）| dev（开发精简，不含 GUI/浏览器）| minimal（极简核心 11 工具，大幅节省上下文）
+  tool_profile: "full"
+  # 额外禁用的单个工具名列表（如 ["gui_action", "browser_open"]）
+  disabled_tools: []
   # Optional explicit Python executable for `run_python`. Leave null to auto-detect the host Python (skipping Guard's .venv & WindowsApps stub).
   python_executable: null
   # Isolated directory for Playwright persistent work profiles (`browser_open(profile=...)`), completely separate from daily Chrome/Edge.
   browser_profiles_dir: "state/browser_profiles"
+  # browser_snapshot 默认是否附带截图（默认 false，按需传 screenshot=true，大幅节省网页端上下文 token）
+  browser_snapshot_default_screenshot: false
+  # browser_snapshot 单页提取正文上限（配合 text_offset 分页读取）
+  browser_text_max_chars: 8000
+  # Playwright 浏览器闲置超时自动关闭秒数（释放内存，持久 profile 登录态保留在磁盘，设 0 关闭）
+  browser_idle_close_s: 600
+  # file_grep 是否默认按文件分组聚合结果（减少重复路径 token；可传 flat=true 切换扁平模式）
+  grep_group_by_file: true
   shell_default_timeout_s: 30
   shell_max_timeout_s: 600
+  # 截图与看图自动压缩参数（1440x960 桌面截图从 ~1MB PNG 瘦身至 ~80-150KB JPEG；image_view 小图保持原样）
+  image:
+    format: "jpeg"           # jpeg | webp | png
+    quality: 75
+    max_side: 1280
+    passthrough_max_bytes: 300000
   everything:
     enabled: true
     es_path: null
@@ -87,6 +108,8 @@ native_tools:
   desktop_notify:
     enabled: true
     app_id: "WinMCP Guard"
+    # 异步即发即忘（不阻塞 MCP 返回与事件循环）
+    fire_and_forget: true
   machine_profile:
     enabled: true
     profile_path: "profile.local.yaml"
@@ -94,3 +117,6 @@ native_tools:
 audit:
   log_path: "logs/guard_audit.jsonl"
   ring_buffer_size: 500
+  # 审计日志后台异步轮转上限（单文件 20MB，最多保留 3 个历史备份）
+  max_bytes: 20000000
+  backup_count: 3

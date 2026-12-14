@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
 import ctypes
 import difflib
+import functools
 import io
 import json
 import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +23,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +48,35 @@ class ToolOutput:
     is_error: bool = False
 
 
+_MAX_JOB_LINE_CHARS = 4096
+_JOB_LOG_RETENTION_S = 7 * 86400
+_MINIMAL_PROFILE_TOOLS = frozenset({
+    "file_read",
+    "file_write",
+    "file_edit",
+    "file_grep",
+    "file_outline",
+    "run_shell",
+    "run_python",
+    "task_begin",
+    "task_report",
+    "task_context",
+    "console_say",
+})
+_DEV_PROFILE_TOOLS = _MINIMAL_PROFILE_TOOLS | frozenset({
+    "file_patch",
+    "file_list",
+    "file_tree",
+    "job_start",
+    "job_list",
+    "job_tail",
+    "job_stop",
+    "job_cleanup",
+    "git_checkpoint",
+    "everything_search",
+})
+
+
 @dataclass
 class TrackedJob:
     job_id: str
@@ -52,8 +85,10 @@ class TrackedJob:
     cwd: str
     started_at: float
     process: subprocess.Popen[bytes]
-    lines: deque[str] = field(default_factory=lambda: deque(maxlen=2000))
+    lines: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     lock: threading.Lock = field(default_factory=threading.Lock)
+    log_path: Path | None = None
+    total_lines: int = 0
     exit_code: int | None = None
     finished_at: float | None = None
 
@@ -451,16 +486,74 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp.unlink(missing_ok=True)
 
 
+_CLEAN_ENV_CACHE: dict[str, str] | None = None
+
+
+def invalidate_subprocess_env_cache() -> None:
+    global _CLEAN_ENV_CACHE
+    _CLEAN_ENV_CACHE = None
+
+
+@functools.lru_cache(maxsize=1)
+def _rg_path() -> str | None:
+    return shutil.which("rg")
+
+
 def _clean_subprocess_env() -> dict[str, str]:
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        uk = k.upper()
-        if uk in _BLOCKED_ENV_EXACT or any(uk.startswith(p) for p in _BLOCKED_ENV_PREFIXES):
-            continue
-        env[k] = v
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return env
+    global _CLEAN_ENV_CACHE
+    if _CLEAN_ENV_CACHE is None:
+        env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            uk = k.upper()
+            if uk in _BLOCKED_ENV_EXACT or any(uk.startswith(p) for p in _BLOCKED_ENV_PREFIXES):
+                continue
+            env[k] = v
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        _CLEAN_ENV_CACHE = env
+    return dict(_CLEAN_ENV_CACHE)
+
+
+def _is_junction(entry: os.DirEntry[str]) -> bool:
+    fn = getattr(entry, "is_junction", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except OSError:
+            return False
+    if sys.platform == "win32":
+        try:
+            attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+            return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+        except OSError:
+            return False
+    return False
+
+
+def _encode_image_for_llm(
+    raw_or_img: Any,
+    *,
+    max_side: int = 1280,
+    fmt: str = "jpeg",
+    quality: int = 75,
+) -> tuple[bytes, str]:
+    from PIL import Image
+
+    img = raw_or_img if isinstance(raw_or_img, Image.Image) else Image.open(io.BytesIO(raw_or_img))
+    img.load()
+    if max_side > 0 and max(img.size) > max_side:
+        img = img.copy()
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    norm_fmt = (fmt or "jpeg").lower()
+    if norm_fmt == "webp":
+        img.convert("RGB").save(buf, format="WEBP", quality=quality, method=4)
+        return buf.getvalue(), "image/webp"
+    if norm_fmt == "jpeg":
+        img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+        return buf.getvalue(), "image/jpeg"
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), "image/png"
 
 
 def _looks_binary(sample: bytes, continuation: bytes = b"") -> bool:
@@ -509,6 +602,160 @@ def _has_module(name: str) -> bool:
         return True
     except Exception:
         return False
+
+
+_DECL_LINE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public|private|protected|internal|static|async|final|abstract|override|virtual|inline|extern|\s)*"
+    r"(?P<kind>class|interface|struct|enum|trait|impl|type|function|func|fn|def|namespace)\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_:<>.]*)"
+)
+_JS_ARROW_EXPORT_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"
+)
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+
+
+def _extract_file_outline(path: Path, text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract structural symbols (classes/functions/headings) with line ranges for compact navigation."""
+    suffix = path.suffix.lower()
+    lines = text.splitlines()
+    total = len(lines)
+
+    if suffix in {".py", ".pyw"}:
+        try:
+            tree = ast.parse(text)
+            symbols: list[dict[str, Any]] = []
+
+            def _visit_body(body: list[ast.stmt], prefix: str = "") -> None:
+                for node in body:
+                    if isinstance(node, ast.ClassDef):
+                        qname = f"{prefix}{node.name}"
+                        doc = (ast.get_docstring(node) or "").splitlines()[:1]
+                        entry: dict[str, Any] = {
+                            "kind": "class",
+                            "name": qname,
+                            "start_line": node.lineno,
+                            "end_line": getattr(node, "end_lineno", node.lineno) or node.lineno,
+                        }
+                        if doc and doc[0].strip():
+                            entry["doc"] = doc[0].strip()[:120]
+                        symbols.append(entry)
+                        _visit_body(node.body, prefix=f"{qname}.")
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qname = f"{prefix}{node.name}"
+                        try:
+                            sig = ast.unparse(node.args)[:120]
+                        except Exception:
+                            sig = ""
+                        doc = (ast.get_docstring(node) or "").splitlines()[:1]
+                        entry = {
+                            "kind": "async_def" if isinstance(node, ast.AsyncFunctionDef) else "def",
+                            "name": qname,
+                            "start_line": node.lineno,
+                            "end_line": getattr(node, "end_lineno", node.lineno) or node.lineno,
+                            "signature": f"({sig})",
+                        }
+                        if doc and doc[0].strip():
+                            entry["doc"] = doc[0].strip()[:120]
+                        symbols.append(entry)
+
+            _visit_body(tree.body)
+            return "python", symbols
+        except SyntaxError:
+            pass
+
+    if suffix in {".md", ".mdx", ".markdown"}:
+        headings: list[dict[str, Any]] = []
+        for idx, ln in enumerate(lines, 1):
+            m = _MD_HEADING_RE.match(ln)
+            if m:
+                headings.append({
+                    "kind": f"h{len(m.group(1))}",
+                    "name": m.group(2).strip()[:120],
+                    "start_line": idx,
+                    "end_line": total,
+                    "level": len(m.group(1)),
+                })
+        for i, h in enumerate(headings):
+            for nxt in headings[i + 1 :]:
+                if nxt["level"] <= h["level"]:
+                    h["end_line"] = max(h["start_line"], nxt["start_line"] - 1)
+                    break
+            h.pop("level", None)
+        return "markdown", headings
+
+    if suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp"}:
+        decls: list[dict[str, Any]] = []
+        for idx, ln in enumerate(lines, 1):
+            m = _DECL_LINE_RE.match(ln) or _JS_ARROW_EXPORT_RE.match(ln)
+            if m:
+                indent = len(m.group("indent").replace("\t", "    "))
+                kind = m.groupdict().get("kind") or "function"
+                decls.append({
+                    "kind": kind,
+                    "name": m.group("name"),
+                    "start_line": idx,
+                    "end_line": total,
+                    "signature": ln.strip()[:160],
+                    "_indent": indent,
+                })
+        for i, d in enumerate(decls):
+            for nxt in decls[i + 1 :]:
+                if nxt["_indent"] <= d["_indent"]:
+                    d["end_line"] = max(d["start_line"], nxt["start_line"] - 1)
+                    break
+            d.pop("_indent", None)
+        return suffix.lstrip("."), decls
+
+    return "text", []
+
+
+def _read_job_log_tail(
+    log_path: Path,
+    *,
+    max_lines: int,
+    grep_re: re.Pattern[str] | None = None,
+    since_line: int | None = None,
+) -> tuple[list[str], int]:
+    """Read tail/filtered lines from a job log file with bounded memory."""
+    if not log_path.exists():
+        return [], 0
+
+    if grep_re is not None or since_line is not None:
+        start_at = max(1, since_line or 1)
+        window: deque[str] = deque(maxlen=max_lines)
+        total = 0
+        with log_path.open("rb") as fh:
+            for raw in fh:
+                total += 1
+                if total < start_at:
+                    continue
+                txt, _ = _decode_text_bytes(raw)
+                line = txt.rstrip("\r\n")[:_MAX_JOB_LINE_CHARS]
+                if grep_re is not None and not grep_re.search(line):
+                    continue
+                window.append(line)
+        return list(window), total
+
+    # Fast backward seek for plain tail without loading entire multi-MB log
+    file_size = log_path.stat().st_size
+    if file_size == 0:
+        return [], 0
+    chunk_size = 65_536
+    collected = bytearray()
+    newlines = 0
+    pos = file_size
+    with log_path.open("rb") as fh:
+        while pos > 0 and newlines <= max_lines:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            fh.seek(pos)
+            chunk = fh.read(read_len)
+            newlines += chunk.count(b"\n")
+            collected[0:0] = chunk
+    txt, _ = _decode_text_bytes(bytes(collected))
+    lines = [ln[:_MAX_JOB_LINE_CHARS] for ln in txt.splitlines()]
+    return lines[-max_lines:], len(lines) if pos == 0 else -1
 
 
 def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]) -> list[str]:
@@ -562,6 +809,14 @@ class BuiltinToolset:
 
         self._jobs_lock = threading.RLock()
         self._jobs: dict[str, TrackedJob] = {}
+        self._jobs_dir = config.resolve_local_path(config.oauth.state_dir) / "jobs"
+        self._jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._cleanup_old_job_logs()
+
+        # Separate executors so long shell/python commands never starve fast file/grep reads
+        self._io_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="wmg-io")
+        self._long_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="wmg-long")
+        self._read_fanout_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="wmg-read")
 
         # Lazy Playwright browser state (separate ephemeral handles + isolated persistent profiles)
         self._pw_lock = asyncio.Lock()
@@ -569,37 +824,61 @@ class BuiltinToolset:
         self._pw_browsers: dict[bool, Any] = {}
         self._pw_persistent_contexts: dict[str, Any] = {}
         self._pw_pages: dict[str, Any] = {}
+        self._pw_last_used: float = 0.0
 
         self._gui_available = (
             sys.platform == "win32" and self._tcfg.enable_gui_tools and _has_module("uiautomation")
         )
         self._browser_available = self._tcfg.enable_browser_tools and _has_module("playwright")
+        self._schemas_cache_key: tuple[Any, ...] | None = None
+        self._schemas_cache: list[dict[str, Any]] | None = None
+        self._readonly_tools_cache: frozenset[str] = frozenset()
 
     def tool_schemas(self) -> list[dict[str, Any]]:
+        native_schemas = self._native.enabled_tool_schemas()
+        cache_key = (
+            self._gui_available,
+            self._browser_available,
+            self._tcfg.tool_profile,
+            tuple(self._tcfg.disabled_tools),
+            self._tcfg.browser_snapshot_default_screenshot,
+            self._tcfg.browser_text_max_chars,
+            tuple(s["name"] for s in native_schemas),
+        )
+        if self._schemas_cache is not None and self._schemas_cache_key == cache_key:
+            return list(self._schemas_cache)
+
         schemas: list[dict[str, Any]] = [
             {
                 "name": "file_read",
-                "description": "Read one file (`path`) or batch-read up to 20 files (`paths`). Supports text/PDF/DOCX/XLSX/PPTX, line ranges (`start_line`/`end_line`), and char pagination (`char_offset`/`max_chars`).",
+                "description": "Read 1 file (`path`) or up to 20 (`paths`). Supports `symbol`, `start_line`/`end_line`, `char_offset`/`max_chars`, `spill:`/`job:` handles.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Single file path."},
-                        "paths": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Batch file paths (prefer over multiple serial calls).",
-                        },
+                        "path": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}, "description": "Batch file paths (up to 20)."},
+                        "symbol": {"type": "string", "description": "Read exact symbol range from file_outline (e.g. 'Class.method')."},
                         "start_line": {"type": "integer"},
                         "end_line": {"type": "integer"},
-                        "char_offset": {"type": "integer", "description": "0-based char offset for paginating long/single-line files."},
-                        "max_chars": {"type": "integer", "description": "Max chars to return from char_offset (default 4000, max 60000)."},
+                        "char_offset": {"type": "integer"},
+                        "max_chars": {"type": "integer"},
                     },
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
+                "name": "file_outline",
+                "description": "List classes, functions, headings & line ranges of a file before reading.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            },
+            {
                 "name": "file_write",
-                "description": "Atomically write a file. For large docs (>200 lines) or transformations of existing files, use `run_python` instead of rewriting full text.",
+                "description": "Atomically write a file. Prefer `run_python` for >200-line doc transforms.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -615,7 +894,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_edit",
-                "description": "Exact search-and-replace edits (CRLF-safe) returning a unified diff.",
+                "description": "Exact CRLF-safe search-and-replace edits (compact receipt; set return_diff=true for full diff).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -632,6 +911,7 @@ class BuiltinToolset:
                                 "required": ["old_text", "new_text"],
                             },
                         },
+                        "return_diff": {"type": "boolean", "default": False},
                         "explanation": {"type": "string"},
                     },
                     "required": ["path", "edits"],
@@ -640,12 +920,13 @@ class BuiltinToolset:
             },
             {
                 "name": "file_patch",
-                "description": "Apply unified diff patch relative to cwd.",
+                "description": "Atomically apply unified diff patch relative to cwd.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "patch": {"type": "string"},
                         "cwd": {"type": "string", "default": "."},
+                        "return_diff": {"type": "boolean", "default": False},
                         "explanation": {"type": "string"},
                     },
                     "required": ["patch"],
@@ -668,7 +949,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_list",
-                "description": "List directory entries (excludes forbidden zones).",
+                "description": "List directory entries (forbidden zones excluded).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -681,7 +962,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_tree",
-                "description": "Render indented directory tree.",
+                "description": "Render directory tree.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -694,7 +975,7 @@ class BuiltinToolset:
             },
             {
                 "name": "file_grep",
-                "description": "Search text/regex in files under cwd (uses ripgrep when installed).",
+                "description": "Search text/regex via streaming ripgrep (supports files_only, context, spill:/job: handles).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -704,6 +985,9 @@ class BuiltinToolset:
                         "regex": {"type": "boolean", "default": True},
                         "case_sensitive": {"type": "boolean", "default": False},
                         "max_results": {"type": "integer", "default": 100},
+                        "context": {"type": "integer", "default": 0},
+                        "files_only": {"type": "boolean", "default": False},
+                        "flat": {"type": "boolean", "default": False},
                     },
                     "required": ["query"],
                 },
@@ -711,38 +995,34 @@ class BuiltinToolset:
             },
             {
                 "name": "image_view",
-                "description": "View a local image (PNG/JPEG/WebP/GIF).",
+                "description": "View a local image (auto-compressed unless original=true).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string"},
+                        "original": {"type": "boolean", "default": False},
+                    },
                     "required": ["path"],
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "git_checkpoint",
-                "description": "Create non-destructive Git snapshot (`git stash create`) before large refactors.",
+                "description": "Create non-destructive Git snapshot (`git stash create`).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "cwd": {"type": "string", "default": "."},
-                        "label": {"type": "string"},
-                    },
+                    "properties": {"cwd": {"type": "string", "default": "."}, "label": {"type": "string"}},
                 },
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "run_shell",
-                "description": "Run a Windows PowerShell command (`command`) or an ordered batch of up to 20 short commands (`commands`) in a single shell session (UTF-8, stops on error by default).",
+                "description": "Run a PowerShell command (`command`) or ordered batch (`commands`, max 20) in one UTF-8 session.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "Single PowerShell command."},
-                        "commands": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Ordered short commands run sequentially in one shell startup (saves round-trips & startup overhead).",
-                        },
+                        "command": {"type": "string"},
+                        "commands": {"type": "array", "items": {"type": "string"}},
                         "stop_on_error": {"type": "boolean", "default": True},
                         "cwd": {"type": "string", "default": "."},
                         "timeout_s": {"type": "integer", "default": 30},
@@ -753,7 +1033,7 @@ class BuiltinToolset:
             },
             {
                 "name": "run_python",
-                "description": "Run Python using host Python (UTF-8). Prefer combining multi-step inspection, file transforms, or large doc generation into one script to save round-trips.",
+                "description": "Run UTF-8 Python script via host Python.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -769,7 +1049,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_start",
-                "description": "Start background PowerShell job (returns job_id).",
+                "description": "Start background PowerShell job (streams logs to disk; returns job_id & handle).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -784,18 +1064,20 @@ class BuiltinToolset:
             },
             {
                 "name": "job_list",
-                "description": "List running background jobs and the 100 most recently completed jobs.",
+                "description": "List running and recent completed background jobs.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
             {
                 "name": "job_tail",
-                "description": "Tail stdout/stderr of a background job.",
+                "description": "Tail or filter (`grep`/`since_line`) background job logs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "job_id": {"type": "string"},
                         "lines": {"type": "integer", "default": 120},
+                        "grep": {"type": "string"},
+                        "since_line": {"type": "integer"},
                     },
                     "required": ["job_id"],
                 },
@@ -803,7 +1085,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_stop",
-                "description": "Stop a tracked background job.",
+                "description": "Stop a running background job.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"job_id": {"type": "string"}},
@@ -813,7 +1095,7 @@ class BuiltinToolset:
             },
             {
                 "name": "job_cleanup",
-                "description": "Remove a completed job and its captured logs, or all completed jobs when job_id is omitted. Running jobs are kept.",
+                "description": "Remove completed job(s) and delete their log files.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"job_id": {"type": "string"}},
@@ -822,7 +1104,7 @@ class BuiltinToolset:
             },
         ]
 
-        schemas.extend(self._native.enabled_tool_schemas())
+        schemas.extend(native_schemas)
 
         if self._gui_available:
             schemas.extend([
@@ -834,7 +1116,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "gui_state",
-                    "description": "Inspect UIA controls and capture window/screen PNG.",
+                    "description": "Inspect UIA controls and optional compressed screenshot.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -848,7 +1130,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "gui_action",
-                    "description": "Mouse/keyboard/UIA control action (IME-safe Chinese paste + control_name targeting).",
+                    "description": "Mouse/keyboard/UIA control action (IME-safe paste + control_name).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -880,7 +1162,7 @@ class BuiltinToolset:
             schemas.extend([
                 {
                     "name": "browser_open",
-                    "description": "Open http/https URL in Playwright Chromium (optional isolated persistent `profile`).",
+                    "description": "Open http/https URL in Playwright Chromium (optional isolated persistent profile).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -896,14 +1178,19 @@ class BuiltinToolset:
                 },
                 {
                     "name": "browser_snapshot",
-                    "description": "Capture visible page text, interactive CSS selectors, and PNG screenshot.",
+                    "description": "Capture paginated page text, interactive selectors, and optional screenshot.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "session_id": {"type": "string", "default": "default"},
                             "include_text": {"type": "boolean", "default": True},
+                            "text_offset": {"type": "integer", "default": 0},
+                            "max_text_chars": {"type": "integer", "default": self._tcfg.browser_text_max_chars},
                             "include_elements": {"type": "boolean", "default": True},
-                            "screenshot": {"type": "boolean", "default": True},
+                            "screenshot": {
+                                "type": "boolean",
+                                "default": self._tcfg.browser_snapshot_default_screenshot,
+                            },
                             "full_page": {"type": "boolean", "default": False},
                         },
                     },
@@ -911,7 +1198,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "browser_act",
-                    "description": "Interact with an open Playwright browser session (click, fill, press, goto, wait, scroll).",
+                    "description": "Interact with open browser session (click, fill, press, goto, wait, scroll).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -933,7 +1220,7 @@ class BuiltinToolset:
                 },
                 {
                     "name": "browser_close",
-                    "description": "Close a Playwright browser session (or all sessions if session_id='*').",
+                    "description": "Close a browser session (or '*' for all).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {"session_id": {"type": "string", "default": "default"}},
@@ -942,7 +1229,51 @@ class BuiltinToolset:
                 },
             ])
 
-        return schemas
+        profile = self._tcfg.tool_profile
+        disabled = {t.strip() for t in self._tcfg.disabled_tools if t and t.strip()}
+        allowed_set = (
+            _MINIMAL_PROFILE_TOOLS
+            if profile == "minimal"
+            else _DEV_PROFILE_TOOLS
+            if profile == "dev"
+            else None
+        )
+        if allowed_set is not None or disabled:
+            schemas = [
+                s
+                for s in schemas
+                if s["name"] not in disabled and (allowed_set is None or s["name"] in allowed_set)
+            ]
+
+        self._schemas_cache_key = cache_key
+        self._schemas_cache = schemas
+        self._readonly_tools_cache = frozenset(
+            s["name"] for s in schemas if (s.get("annotations") or {}).get("readOnlyHint") is True
+        )
+        return list(schemas)
+
+    def is_tool_enabled(self, tool_name: str) -> bool:
+        disabled = {t.strip() for t in self._tcfg.disabled_tools if t and t.strip()}
+        if tool_name in disabled:
+            return False
+        profile = self._tcfg.tool_profile
+        if profile == "minimal":
+            return tool_name in _MINIMAL_PROFILE_TOOLS
+        if profile == "dev":
+            return tool_name in _DEV_PROFILE_TOOLS
+        return True
+
+    def _cleanup_old_job_logs(self) -> None:
+        cutoff = time.time() - _JOB_LOG_RETENTION_S
+        try:
+            for p in self._jobs_dir.glob("*.log"):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        except OSError:
+            pass
 
     def _resolve(self, raw_path: str) -> Path:
         _, resolved = self._policy.resolve_tool_paths(raw_path)
@@ -957,6 +1288,7 @@ class BuiltinToolset:
         end_line: int | None,
         char_offset: int | None = None,
         max_chars: int | None = None,
+        symbol: str | None = None,
     ) -> dict[str, Any]:
         path = self._resolve(raw_path)
         if not path.exists():
@@ -1091,11 +1423,32 @@ class BuiltinToolset:
         text, enc = _decode_text_bytes(raw)
         lines = text.splitlines()
         total_lines = len(lines)
+        matched_symbol: str | None = None
+        if symbol and start_line is None and end_line is None:
+            sym_query = symbol.strip()
+            _, outline = _extract_file_outline(path, text)
+            hit = next((s for s in outline if s["name"] == sym_query), None)
+            if hit is None:
+                q_low = sym_query.casefold()
+                hit = next(
+                    (s for s in outline if s["name"].casefold() == q_low or s["name"].casefold().endswith(f".{q_low}")),
+                    None,
+                )
+            if hit is None:
+                return {
+                    "ok": False,
+                    "path": str(path),
+                    "error": f"Symbol {sym_query!r} not found (call file_outline to list available symbols).",
+                }
+            start_line = int(hit["start_line"])
+            end_line = int(hit["end_line"])
+            matched_symbol = str(hit["name"])
+
         start = max(1, start_line or 1)
         end = min(total_lines, max(start, end_line or total_lines)) if total_lines > 0 else 0
         numbered = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1)) if total_lines else ""
 
-        return {
+        result_dict: dict[str, Any] = {
             "ok": True,
             "path": str(path),
             "encoding": enc,
@@ -1106,10 +1459,46 @@ class BuiltinToolset:
             "truncated_bytes": truncated_bytes,
             "content": numbered,
         }
+        if matched_symbol is not None:
+            result_dict["symbol"] = matched_symbol
+        return result_dict
+
+    def _file_outline(self, args: dict[str, Any]) -> ToolOutput:
+        path = self._resolve(str(args.get("path") or ""))
+        if not path.exists():
+            return ToolOutput({"ok": False, "path": str(path), "error": f"File not found: {path}"}, is_error=True)
+        if path.is_dir():
+            return ToolOutput({"ok": False, "path": str(path), "error": f"Path is a directory: {path}"}, is_error=True)
+        with path.open("rb") as fh:
+            raw = fh.read(self._tcfg.max_file_read_bytes)
+        if _looks_binary(raw[:_BINARY_SAMPLE_BYTES], raw[_BINARY_SAMPLE_BYTES : _BINARY_SAMPLE_BYTES + 3]):
+            return ToolOutput({"ok": False, "path": str(path), "error": "Binary file cannot be outlined"}, is_error=True)
+        text, _ = _decode_text_bytes(raw)
+        lines = text.splitlines()
+        lang, symbols = _extract_file_outline(path, text)
+        if symbols:
+            return ToolOutput({
+                "ok": True,
+                "path": str(path),
+                "language": lang,
+                "total_lines": len(lines),
+                "symbol_count": len(symbols),
+                "symbols": symbols,
+            })
+        preview = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[:30], 1))
+        return ToolOutput({
+            "ok": True,
+            "path": str(path),
+            "language": lang,
+            "total_lines": len(lines),
+            "symbol_count": 0,
+            "preview_head": preview,
+        })
 
     def _file_read(self, args: dict[str, Any]) -> ToolOutput:
         raw_paths = args.get("paths")
         raw_path = args.get("path")
+        symbol = str(args.get("symbol") or "").strip() or None
         start_line = int(args["start_line"]) if args.get("start_line") is not None else None
         end_line = int(args["end_line"]) if args.get("end_line") is not None else None
         char_offset = int(args["char_offset"]) if args.get("char_offset") is not None else None
@@ -1122,11 +1511,19 @@ class BuiltinToolset:
             batch = [str(p) for p in raw_path[:20]]
 
         if batch is not None:
-            items = [self._read_single_file(p, start_line, end_line, char_offset, max_chars) for p in batch]
+            if len(batch) > 1:
+                items = list(
+                    self._read_fanout_pool.map(
+                        lambda p: self._read_single_file(p, start_line, end_line, char_offset, max_chars, symbol),
+                        batch,
+                    )
+                )
+            else:
+                items = [self._read_single_file(batch[0], start_line, end_line, char_offset, max_chars, symbol)]
             any_ok = any(item.get("ok") for item in items)
             return ToolOutput({"ok": any_ok, "count": len(items), "files": items}, is_error=not any_ok)
 
-        res = self._read_single_file(str(raw_path or ""), start_line, end_line, char_offset, max_chars)
+        res = self._read_single_file(str(raw_path or ""), start_line, end_line, char_offset, max_chars, symbol)
         return ToolOutput(res, is_error=not bool(res.get("ok")))
 
     def _file_write(self, args: dict[str, Any]) -> ToolOutput:
@@ -1199,16 +1596,44 @@ class BuiltinToolset:
         final_text = working.replace("\n", "\r\n") if (has_crlf and used_lf_normalization) else working
         _atomic_write_bytes(path, final_text.encode("utf-8"))
 
-        diff = "".join(
-            difflib.unified_diff(
-                original.splitlines(keepends=True),
-                final_text.splitlines(keepends=True),
-                fromfile=f"a/{path.name}",
-                tofile=f"b/{path.name}",
-                n=2,
+        orig_lines = original.splitlines()
+        new_lines = final_text.splitlines()
+        matcher = difflib.SequenceMatcher(a=orig_lines, b=new_lines, autojunk=False)
+        changes: list[dict[str, Any]] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            ctx_start = max(0, j1 - 2)
+            ctx_end = min(len(new_lines), j2 + 2)
+            snippet_lines = [f"{ln_no}: {new_lines[ln_no - 1]}" for ln_no in range(ctx_start + 1, ctx_end + 1)]
+            changes.append({
+                "line_start": j1 + 1,
+                "line_end": max(j1 + 1, j2),
+                "added": j2 - j1,
+                "removed": i2 - i1,
+                "snippet": "\n".join(snippet_lines)[:600],
+            })
+            if len(changes) >= 12:
+                break
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "path": str(path),
+            "replacements": applied,
+            "changes": changes,
+        }
+        if bool(args.get("return_diff", False)):
+            diff = "".join(
+                difflib.unified_diff(
+                    original.splitlines(keepends=True),
+                    final_text.splitlines(keepends=True),
+                    fromfile=f"a/{path.name}",
+                    tofile=f"b/{path.name}",
+                    n=2,
+                )
             )
-        )
-        return ToolOutput({"ok": True, "path": str(path), "replacements": applied, "diff": diff[:8000]})
+            payload["diff"] = diff[:8000]
+        return ToolOutput(payload)
 
     def _file_patch(self, args: dict[str, Any]) -> ToolOutput:
         cwd = self._resolve(str(args.get("cwd") or "."))
@@ -1254,6 +1679,7 @@ class BuiltinToolset:
 
         # Phase 1: pre-validate & apply every target file in memory before touching disk
         staged_lines: dict[Path, list[str]] = {}
+        orig_snapshot: dict[Path, list[str]] = {}
         staged_order: list[Path] = []
         for rel_target, hunks in files_hunks:
             if rel_target in {"/dev/null", "dev/null"}:
@@ -1267,6 +1693,7 @@ class BuiltinToolset:
                     if target_path.exists()
                     else []
                 )
+                orig_snapshot[target_path] = list(orig_lines)
                 staged_order.append(target_path)
             try:
                 new_lines = _apply_unified_diff_single(orig_lines, hunks)
@@ -1295,11 +1722,39 @@ class BuiltinToolset:
 
         # Phase 2: commit all validated targets atomically
         touched: list[str] = []
+        stats: list[dict[str, Any]] = []
+        diff_chunks: list[str] = []
+        want_diff = bool(args.get("return_diff", False))
         for target_path, raw_bytes in staged_payloads:
             _atomic_write_bytes(target_path, raw_bytes)
             touched.append(str(target_path))
+            before = orig_snapshot.get(target_path, [])
+            after = staged_lines[target_path]
+            added = 0
+            removed = 0
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=before, b=after, autojunk=False).get_opcodes():
+                if tag in {"replace", "insert"}:
+                    added += j2 - j1
+                if tag in {"replace", "delete"}:
+                    removed += i2 - i1
+            stats.append({"path": str(target_path), "added": added, "removed": removed})
+            if want_diff:
+                diff_chunks.append(
+                    "".join(
+                        difflib.unified_diff(
+                            before,
+                            after,
+                            fromfile=f"a/{target_path.name}",
+                            tofile=f"b/{target_path.name}",
+                            n=2,
+                        )
+                    )
+                )
 
-        return ToolOutput({"ok": True, "patched_files": touched})
+        res_payload: dict[str, Any] = {"ok": True, "patched_files": touched, "stats": stats}
+        if want_diff:
+            res_payload["diff"] = "".join(diff_chunks)[:8000]
+        return ToolOutput(res_payload)
 
     def _file_delete(self, args: dict[str, Any]) -> ToolOutput:
         lexical, _ = self._policy.resolve_tool_paths(str(args.get("path") or ""))
@@ -1318,6 +1773,11 @@ class BuiltinToolset:
         lexical.unlink()
         return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "file"})
 
+    def _entry_forbidden(self, entry: os.DirEntry[str], parent_safe: bool) -> bool:
+        if parent_safe and not entry.is_symlink() and not _is_junction(entry):
+            return self._policy.forbidden_reason_lexical(entry.path) is not None
+        return self._policy.is_forbidden_path(entry.path)
+
     def _file_list(self, args: dict[str, Any]) -> ToolOutput:
         root = self._resolve(str(args.get("path") or "."))
         recursive = bool(args.get("recursive", False))
@@ -1325,10 +1785,14 @@ class BuiltinToolset:
         if not root.exists():
             return ToolOutput({"ok": False, "error": f"Directory not found: {root}"}, is_error=True)
 
+        root_safe = not self._policy.is_forbidden_path(str(root))
+        if not root_safe:
+            return ToolOutput({"ok": False, "error": f"Forbidden path: {root}"}, is_error=True)
+
         entries: list[dict[str, Any]] = []
         truncated = False
 
-        def scan(directory: Path, depth: int) -> None:
+        def scan(directory: Path, depth: int, parent_safe: bool) -> None:
             nonlocal truncated
             try:
                 with os.scandir(directory) as it:
@@ -1336,7 +1800,7 @@ class BuiltinToolset:
                         if len(entries) >= max_entries:
                             truncated = True
                             return
-                        if self._policy.is_forbidden_path(entry.path):
+                        if self._entry_forbidden(entry, parent_safe):
                             continue
                         try:
                             is_dir = entry.is_dir(follow_symlinks=False)
@@ -1350,11 +1814,12 @@ class BuiltinToolset:
                             "size": None if is_dir else st.st_size,
                         })
                         if recursive and is_dir and depth < 5 and entry.name.casefold() not in _SKIP_TREE_DIRS:
-                            scan(Path(entry.path), depth + 1)
+                            child_safe = parent_safe and not entry.is_symlink() and not _is_junction(entry)
+                            scan(Path(entry.path), depth + 1, child_safe)
             except OSError:
                 return
 
-        scan(root, 0)
+        scan(root, 0, True)
         return ToolOutput({"ok": True, "path": str(root), "count": len(entries), "truncated": truncated, "entries": entries})
 
     def _file_tree(self, args: dict[str, Any]) -> ToolOutput:
@@ -1363,21 +1828,24 @@ class BuiltinToolset:
         max_entries = max(1, min(int(args.get("max_entries") or 300), 1000))
         if not root.exists():
             return ToolOutput({"ok": False, "error": f"Directory not found: {root}"}, is_error=True)
+        if self._policy.is_forbidden_path(str(root)):
+            return ToolOutput({"ok": False, "error": f"Forbidden path: {root}"}, is_error=True)
 
         out_lines = [str(root)]
         count = 0
 
-        def walk(directory: Path, prefix: str, depth: int) -> None:
+        def walk(directory: Path, prefix: str, depth: int, parent_safe: bool) -> None:
             nonlocal count
             if depth > max_depth or count >= max_entries:
                 return
             try:
-                items = sorted(os.scandir(directory), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.casefold()))
+                with os.scandir(directory) as it:
+                    items = sorted(it, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.casefold()))
             except OSError:
                 return
             visible = [
                 e for e in items
-                if not self._policy.is_forbidden_path(e.path)
+                if not self._entry_forbidden(e, parent_safe)
                 and not (e.is_dir(follow_symlinks=False) and e.name.casefold() in _SKIP_TREE_DIRS)
             ]
             for idx, entry in enumerate(visible):
@@ -1390,9 +1858,10 @@ class BuiltinToolset:
                 is_dir = entry.is_dir(follow_symlinks=False)
                 out_lines.append(f"{prefix}{branch}{entry.name}{'/' if is_dir else ''}")
                 if is_dir and depth < max_depth:
-                    walk(Path(entry.path), prefix + ("    " if is_last else "│   "), depth + 1)
+                    child_safe = parent_safe and not entry.is_symlink() and not _is_junction(entry)
+                    walk(Path(entry.path), prefix + ("    " if is_last else "│   "), depth + 1, child_safe)
 
-        walk(root, "", 1)
+        walk(root, "", 1, True)
         return ToolOutput({"ok": True, "path": str(root), "tree": "\n".join(out_lines)})
 
     def _file_grep(self, args: dict[str, Any]) -> ToolOutput:
@@ -1402,114 +1871,292 @@ class BuiltinToolset:
         root = self._resolve(str(args.get("cwd") or "."))
         if not root.exists():
             return ToolOutput({"ok": False, "error": f"Path not found: {root}"}, is_error=True)
+        if self._policy.is_forbidden_path(str(root)):
+            return ToolOutput({"ok": False, "error": f"Forbidden path: {root}"}, is_error=True)
         max_results = max(1, min(int(args.get("max_results") or 100), 300))
         use_regex = bool(args.get("regex", True))
         case_sensitive = bool(args.get("case_sensitive", False))
         glob_pat = args.get("glob")
+        context_lines = max(0, min(int(args.get("context") or 0), 3))
+        files_only = bool(args.get("files_only", False))
+        flat = bool(args.get("flat", False))
+        group_by_file = self._tcfg.grep_group_by_file and not flat
 
-        rg_bin = shutil.which("rg")
-        matches: list[dict[str, Any]] = []
+        rg_bin = _rg_path()
+        truncated = False
 
         if rg_bin:
-            cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never", "--max-count", "20"]
+            if files_only:
+                cmd = [rg_bin, "--files-with-matches", "--color", "never", "--max-filesize", "5M"]
+            else:
+                cmd = [
+                    rg_bin,
+                    "--json",
+                    "--max-count", "20",
+                    "--max-columns", "400",
+                    "--max-columns-preview",
+                    "--max-filesize", "5M",
+                ]
+                if context_lines > 0:
+                    cmd.extend(["-C", str(context_lines)])
             if not use_regex:
                 cmd.append("--fixed-strings")
             if not case_sensitive:
                 cmd.append("--ignore-case")
             if glob_pat:
                 cmd.extend(["--glob", str(glob_pat)])
-            cmd.extend([query, str(root)])
-            proc = subprocess.run(
+            cmd.extend(["--", query, str(root)])
+
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 **_hidden_subprocess_kwargs(),
             )
-            for line in proc.stdout.splitlines():
-                if len(matches) >= max_results:
-                    break
-                m = re.match(r"^([A-Za-z]:[^:]+|[^:]+):(\d+):(.*)$", line)
-                if not m:
-                    continue
-                fpath, lno, text = m.group(1), int(m.group(2)), m.group(3)
-                if self._policy.is_forbidden_path(fpath):
-                    continue
-                matches.append({"path": fpath, "line": lno, "text": text[:400]})
-            return ToolOutput({"ok": True, "engine": "ripgrep", "count": len(matches), "matches": matches})
+            deadline = time.monotonic() + 15.0
+            timed_out_flag = threading.Event()
 
+            def _kill_on_deadline() -> None:
+                timed_out_flag.set()
+                _kill_pid_tree(proc.pid)
+
+            watchdog = threading.Timer(15.0, _kill_on_deadline)
+            watchdog.daemon = True
+            watchdog.start()
+
+            matched_files: list[str] = []
+            flat_matches: list[dict[str, Any]] = []
+            grouped_hits: dict[str, list[list[Any]]] = {}
+            match_count = 0
+
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if time.monotonic() > deadline:
+                        truncated = True
+                        _kill_pid_tree(proc.pid)
+                        break
+                    if files_only:
+                        fpath = raw_line.decode("utf-8", errors="replace").strip()
+                        if not fpath:
+                            continue
+                        if self._policy.forbidden_reason_lexical(fpath) is not None:
+                            continue
+                        matched_files.append(fpath)
+                        if len(matched_files) >= max_results:
+                            truncated = True
+                            _kill_pid_tree(proc.pid)
+                            break
+                        continue
+
+                    try:
+                        ev = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    ev_type = ev.get("type")
+                    if ev_type not in {"match", "context"}:
+                        continue
+                    data = ev.get("data") or {}
+                    fpath = (data.get("path") or {}).get("text") or ""
+                    if not fpath or self._policy.forbidden_reason_lexical(fpath) is not None:
+                        continue
+                    lno = int(data.get("line_number") or 0)
+                    text = ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:400]
+
+                    if ev_type == "match":
+                        match_count += 1
+                        if group_by_file:
+                            entry_hit: list[Any] = [lno, text] if context_lines == 0 else [lno, text, "match"]
+                            grouped_hits.setdefault(fpath, []).append(entry_hit)
+                        else:
+                            flat_matches.append({"path": fpath, "line": lno, "text": text})
+                        if match_count >= max_results:
+                            truncated = True
+                            _kill_pid_tree(proc.pid)
+                            break
+                    elif context_lines > 0:
+                        if group_by_file:
+                            grouped_hits.setdefault(fpath, []).append([lno, text, "ctx"])
+                        else:
+                            flat_matches.append({"path": fpath, "line": lno, "text": text, "context": True})
+            finally:
+                watchdog.cancel()
+                if proc.stdout is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stdout.close()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+
+            if timed_out_flag.is_set():
+                truncated = True
+
+            if files_only:
+                return ToolOutput({
+                    "ok": True,
+                    "engine": "ripgrep",
+                    "count": len(matched_files),
+                    "truncated": truncated,
+                    "files": matched_files,
+                })
+            if group_by_file:
+                files_out = [{"path": p, "hits": hits} for p, hits in grouped_hits.items()]
+                return ToolOutput({
+                    "ok": True,
+                    "engine": "ripgrep",
+                    "count": match_count,
+                    "file_count": len(files_out),
+                    "truncated": truncated,
+                    "files": files_out,
+                })
+            return ToolOutput({
+                "ok": True,
+                "engine": "ripgrep",
+                "count": match_count,
+                "truncated": truncated,
+                "matches": flat_matches,
+            })
+
+        # Pure-Python fallback when ripgrep is not installed
         flags = 0 if case_sensitive else re.IGNORECASE
         pat = re.compile(query if use_regex else re.escape(query), flags)
         deadline = time.monotonic() + 8.0
+        matched_files_py: list[str] = []
+        flat_matches_py: list[dict[str, Any]] = []
+        grouped_hits_py: dict[str, list[list[Any]]] = {}
+        match_count_py = 0
 
-        def walk(directory: Path, depth: int) -> None:
-            if depth > 6 or len(matches) >= max_results or time.monotonic() > deadline:
+        def _scan_file(fpath: Path) -> None:
+            nonlocal match_count_py, truncated
+            try:
+                if fpath.stat().st_size > 1_500_000:
+                    return
+                raw = fpath.read_bytes()
+                if _looks_binary(raw[:_BINARY_SAMPLE_BYTES], raw[_BINARY_SAMPLE_BYTES : _BINARY_SAMPLE_BYTES + 3]):
+                    return
+                txt, _ = _decode_text_bytes(raw)
+            except OSError:
                 return
-            if self._policy.is_forbidden_path(str(directory)):
+            lines_list = txt.splitlines()
+            path_str = str(fpath)
+            for idx, ln in enumerate(lines_list, 1):
+                if pat.search(ln):
+                    if files_only:
+                        matched_files_py.append(path_str)
+                        if len(matched_files_py) >= max_results:
+                            truncated = True
+                        return
+                    match_count_py += 1
+                    if group_by_file:
+                        grouped_hits_py.setdefault(path_str, []).append([idx, ln[:400]])
+                    else:
+                        flat_matches_py.append({"path": path_str, "line": idx, "text": ln[:400]})
+                    if match_count_py >= max_results:
+                        truncated = True
+                        return
+
+        def walk(directory: Path, depth: int, parent_safe: bool) -> None:
+            nonlocal truncated
+            limit_hit = (len(matched_files_py) if files_only else match_count_py) >= max_results
+            if depth > 6 or limit_hit or time.monotonic() > deadline:
+                if time.monotonic() > deadline:
+                    truncated = True
                 return
             try:
                 with os.scandir(directory) as it:
                     for entry in it:
-                        if len(matches) >= max_results or time.monotonic() > deadline:
+                        limit_hit = (len(matched_files_py) if files_only else match_count_py) >= max_results
+                        if limit_hit or time.monotonic() > deadline:
+                            truncated = True
                             return
-                        if self._policy.is_forbidden_path(entry.path):
+                        if self._entry_forbidden(entry, parent_safe):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if entry.name.casefold() not in _SKIP_TREE_DIRS:
-                                walk(Path(entry.path), depth + 1)
+                                child_safe = parent_safe and not entry.is_symlink() and not _is_junction(entry)
+                                walk(Path(entry.path), depth + 1, child_safe)
                             continue
                         if glob_pat and not Path(entry.name).match(str(glob_pat)):
                             continue
-                        try:
-                            if entry.stat(follow_symlinks=False).st_size > 1_500_000:
-                                continue
-                            raw = Path(entry.path).read_bytes()
-                            if _looks_binary(raw[:_BINARY_SAMPLE_BYTES], raw[_BINARY_SAMPLE_BYTES : _BINARY_SAMPLE_BYTES + 3]):
-                                continue
-                            txt, _ = _decode_text_bytes(raw)
-                        except OSError:
-                            continue
-                        for idx, ln in enumerate(txt.splitlines(), 1):
-                            if pat.search(ln):
-                                matches.append({"path": entry.path, "line": idx, "text": ln[:400]})
-                                if len(matches) >= max_results:
-                                    return
+                        _scan_file(Path(entry.path))
             except OSError:
                 return
 
         if root.is_file():
-            raw = root.read_bytes()
-            txt, _ = _decode_text_bytes(raw)
-            for idx, ln in enumerate(txt.splitlines(), 1):
-                if pat.search(ln):
-                    matches.append({"path": str(root), "line": idx, "text": ln[:400]})
-                    if len(matches) >= max_results:
-                        break
+            _scan_file(root)
         else:
-            walk(root, 0)
-        return ToolOutput({"ok": True, "engine": "python", "count": len(matches), "matches": matches})
+            walk(root, 0, True)
+
+        if files_only:
+            return ToolOutput({
+                "ok": True,
+                "engine": "python",
+                "count": len(matched_files_py),
+                "truncated": truncated,
+                "files": matched_files_py,
+            })
+        if group_by_file:
+            files_out = [{"path": p, "hits": hits} for p, hits in grouped_hits_py.items()]
+            return ToolOutput({
+                "ok": True,
+                "engine": "python",
+                "count": match_count_py,
+                "file_count": len(files_out),
+                "truncated": truncated,
+                "files": files_out,
+            })
+        return ToolOutput({
+            "ok": True,
+            "engine": "python",
+            "count": match_count_py,
+            "truncated": truncated,
+            "matches": flat_matches_py,
+        })
 
     def _image_view(self, args: dict[str, Any]) -> ToolOutput:
         path = self._resolve(str(args.get("path") or ""))
         if not path.exists() or not path.is_file():
             return ToolOutput({"ok": False, "error": f"Image not found: {path}"}, is_error=True)
+
+        icfg = self._tcfg.image
+        want_original = bool(args.get("original", False))
+        file_size = path.stat().st_size
         mime, _ = mimetypes.guess_type(str(path))
         if not mime or not mime.startswith("image/"):
             mime = "image/png"
-        raw = path.read_bytes()
-        if len(raw) > 8_000_000:
+
+        if want_original:
+            raw = path.read_bytes()
+            if len(raw) > 15_000_000:
+                raw, mime = _encode_image_for_llm(raw, max_side=1920, fmt="png", quality=icfg.quality)
+            return ToolOutput(
+                data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw), "original": True},
+                images=[(raw, mime)],
+            )
+
+        try:
             from PIL import Image
 
-            im = Image.open(io.BytesIO(raw))
-            im.thumbnail((1920, 1920))
-            buf = io.BytesIO()
-            im.save(buf, format="PNG")
-            raw = buf.getvalue()
-            mime = "image/png"
+            with Image.open(path) as img:
+                fmt_upper = (img.format or "").upper()
+                if (
+                    file_size <= icfg.passthrough_max_bytes
+                    and max(img.size) <= icfg.max_side
+                    and fmt_upper in {"PNG", "JPEG", "WEBP"}
+                ):
+                    raw = path.read_bytes()
+                    mime_map = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+                    mime = mime_map[fmt_upper]
+                else:
+                    raw, mime = _encode_image_for_llm(
+                        img,
+                        max_side=icfg.max_side,
+                        fmt=icfg.format,
+                        quality=icfg.quality,
+                    )
+        except Exception:
+            raw = path.read_bytes()
+
         return ToolOutput(
             data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw)},
             images=[(raw, mime)],
@@ -1914,19 +2561,51 @@ foreach ($__step in $__manifest.steps) {
             stderr=subprocess.STDOUT,
             **_hidden_subprocess_kwargs(),
         )
-        job = TrackedJob(job_id=job_id, name=name, command=command, cwd=str(cwd), started_at=time.time(), process=proc)
+        log_path = self._jobs_dir / f"{job_id}.log"
+        job = TrackedJob(
+            job_id=job_id,
+            name=name,
+            command=command,
+            cwd=str(cwd),
+            started_at=time.time(),
+            process=proc,
+            log_path=log_path,
+        )
 
         def _drain() -> None:
             assert proc.stdout is not None
+            log_fh = None
+            try:
+                self._jobs_dir.mkdir(parents=True, exist_ok=True)
+                log_fh = log_path.open("ab", buffering=65_536)
+            except OSError:
+                log_fh = None
+            last_flush = time.monotonic()
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
+                    if log_fh is not None:
+                        try:
+                            log_fh.write(raw_line)
+                            now = time.monotonic()
+                            if now - last_flush >= 0.5:
+                                log_fh.flush()
+                                last_flush = now
+                        except OSError:
+                            pass
                     txt, _ = _decode_text_bytes(raw_line)
+                    clean_ln = txt.rstrip("\r\n")[:_MAX_JOB_LINE_CHARS]
                     with job.lock:
-                        job.lines.append(txt.rstrip("\r\n"))
+                        job.lines.append(clean_ln)
+                        job.total_lines += 1
             finally:
+                if log_fh is not None:
+                    with contextlib.suppress(OSError):
+                        log_fh.flush()
+                        log_fh.close()
                 with contextlib.suppress(Exception):
                     proc.stdout.close()
                 code = proc.wait()
+                evicted_logs: list[Path] = []
                 with self._jobs_lock:
                     with job.lock:
                         job.exit_code = code
@@ -1937,43 +2616,97 @@ foreach ($__step in $__manifest.steps) {
                     )
                     for old_job in completed[:-100]:
                         del self._jobs[old_job.job_id]
+                        if old_job.log_path is not None:
+                            evicted_logs.append(old_job.log_path)
+                for lp in evicted_logs:
+                    with contextlib.suppress(OSError):
+                        lp.unlink(missing_ok=True)
 
         with self._jobs_lock:
             self._jobs[job_id] = job
         threading.Thread(target=_drain, name=f"wmg-{job_id}", daemon=True).start()
-        return ToolOutput({"ok": True, "job_id": job_id, "name": name, "pid": proc.pid, "cwd": str(cwd)})
+        return ToolOutput({
+            "ok": True,
+            "job_id": job_id,
+            "handle": f"job:{job_id}",
+            "log_path": str(log_path),
+            "name": name,
+            "pid": proc.pid,
+            "cwd": str(cwd),
+        })
 
     def _job_list(self) -> ToolOutput:
         with self._jobs_lock:
             items = []
             for j in self._jobs.values():
                 running = j.process.poll() is None
+                with j.lock:
+                    total_lines = j.total_lines
+                    mem_lines = len(j.lines)
                 items.append({
                     "job_id": j.job_id,
+                    "handle": f"job:{j.job_id}",
                     "name": j.name,
                     "pid": j.process.pid,
                     "cwd": j.cwd,
                     "status": "running" if running else "exited",
                     "exit_code": j.exit_code if not running else None,
-                    "lines_captured": len(j.lines),
+                    "lines_captured": total_lines,
+                    "lines_in_memory": mem_lines,
+                    "log_path": str(j.log_path) if j.log_path else None,
                 })
         return ToolOutput({"ok": True, "jobs": items})
 
     def _job_tail(self, args: dict[str, Any]) -> ToolOutput:
         job_id = str(args.get("job_id") or "")
         n = max(1, min(int(args.get("lines") or 120), 1000))
+        grep_raw = str(args.get("grep") or "").strip() or None
+        since_line = int(args["since_line"]) if args.get("since_line") is not None else None
+
+        grep_re: re.Pattern[str] | None = None
+        if grep_raw:
+            try:
+                grep_re = re.compile(grep_raw, re.IGNORECASE)
+            except re.error as exc:
+                return ToolOutput({"ok": False, "error": f"Invalid grep regex: {exc}"}, is_error=True)
+
         with self._jobs_lock:
             job = self._jobs.get(job_id)
         if not job:
             return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
+
         with job.lock:
-            tail = list(job.lines)[-n:]
+            total_lines = job.total_lines
+            mem_lines = list(job.lines)
+            log_path = job.log_path
+
+        use_disk = (
+            log_path is not None
+            and log_path.exists()
+            and (grep_re is not None or since_line is not None or n > len(mem_lines))
+        )
+        if use_disk and log_path is not None:
+            tail, disk_total = _read_job_log_tail(
+                log_path,
+                max_lines=n,
+                grep_re=grep_re,
+                since_line=since_line,
+            )
+            if disk_total >= 0:
+                total_lines = max(total_lines, disk_total)
+        else:
+            tail = mem_lines[-n:]
+
         running = job.process.poll() is None
         return ToolOutput({
             "ok": True,
             "job_id": job_id,
+            "handle": f"job:{job_id}",
+            "log_path": str(log_path) if log_path else None,
             "status": "running" if running else "exited",
             "exit_code": job.exit_code if not running else None,
+            "total_lines": total_lines,
+            "next_since_line": total_lines + 1,
             "output": "\n".join(tail),
         })
 
@@ -1992,6 +2725,7 @@ foreach ($__step in $__manifest.steps) {
             job_id: Any = raw_job_id.strip() or None
         else:
             job_id = raw_job_id
+        logs_to_remove: list[Path] = []
         with self._jobs_lock:
             if job_id is not None:
                 job = self._jobs.get(job_id)
@@ -1999,13 +2733,20 @@ foreach ($__step in $__manifest.steps) {
                     return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
                 if job.finished_at is None:
                     return ToolOutput({"ok": False, "error": f"Job has not finished: {job_id}"}, is_error=True)
+                if job.log_path is not None:
+                    logs_to_remove.append(job.log_path)
                 del self._jobs[job_id]
                 removed = 1
             else:
-                completed_ids = [j.job_id for j in self._jobs.values() if j.finished_at is not None]
-                for completed_id in completed_ids:
-                    del self._jobs[completed_id]
-                removed = len(completed_ids)
+                completed_jobs = [j for j in self._jobs.values() if j.finished_at is not None]
+                for cj in completed_jobs:
+                    if cj.log_path is not None:
+                        logs_to_remove.append(cj.log_path)
+                    del self._jobs[cj.job_id]
+                removed = len(completed_jobs)
+        for lp in logs_to_remove:
+            with contextlib.suppress(OSError):
+                lp.unlink(missing_ok=True)
         return ToolOutput({"ok": True, "removed_count": removed})
 
     # ---------- Windows Desktop GUI (IME-safe Chinese paste + Control-name targeting) ----------
@@ -2137,11 +2878,15 @@ foreach ($__step in $__manifest.steps) {
 
         images: list[tuple[bytes, str]] = []
         if want_shot and not minimized:
+            icfg = self._tcfg.image
             img = ImageGrab.grab(bbox=bbox, all_screens=(bbox is not None))
-            img.thumbnail((1600, 1200))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            images.append((buf.getvalue(), "image/png"))
+            encoded, mime = _encode_image_for_llm(
+                img,
+                max_side=icfg.max_side,
+                fmt=icfg.format,
+                quality=icfg.quality,
+            )
+            images.append((encoded, mime))
 
         return ToolOutput(
             data={
@@ -2338,14 +3083,24 @@ foreach ($__step in $__manifest.steps) {
         })
 
     async def _browser_snapshot(self, args: dict[str, Any]) -> ToolOutput:
+        self._pw_last_used = time.monotonic()
         sid = str(args.get("session_id") or "default")
         page = self._pw_pages.get(sid)
         if page is None or page.is_closed():
             return ToolOutput({"ok": False, "error": f"No active browser session '{sid}' (call browser_open first)"}, is_error=True)
 
         text = ""
+        text_offset = max(0, int(args.get("text_offset") or 0))
+        max_text_chars = max(200, min(int(args.get("max_text_chars") or self._tcfg.browser_text_max_chars), 50_000))
+        total_text_chars = 0
+        has_more_text = False
+        next_text_offset: int | None = None
         if bool(args.get("include_text", True)):
-            text = (await page.inner_text("body"))[:30_000]
+            full_text = await page.inner_text("body")
+            total_text_chars = len(full_text)
+            text = full_text[text_offset : text_offset + max_text_chars]
+            has_more_text = (text_offset + len(text)) < total_text_chars
+            next_text_offset = (text_offset + len(text)) if has_more_text else None
 
         elements: list[dict[str, Any]] = []
         if bool(args.get("include_elements", True)):
@@ -2374,9 +3129,22 @@ foreach ($__step in $__manifest.steps) {
                 )
 
         images: list[tuple[bytes, str]] = []
-        if bool(args.get("screenshot", True)):
-            png = await page.screenshot(full_page=bool(args.get("full_page", False)), type="png")
-            images.append((png, "image/png"))
+        want_shot = bool(args.get("screenshot", self._tcfg.browser_snapshot_default_screenshot))
+        if want_shot:
+            icfg = self._tcfg.image
+            full_page = bool(args.get("full_page", False))
+            if icfg.format == "jpeg":
+                raw_shot = await page.screenshot(full_page=full_page, type="jpeg", quality=icfg.quality)
+            else:
+                raw_shot = await page.screenshot(full_page=full_page, type="png")
+            encoded, mime = await asyncio.to_thread(
+                _encode_image_for_llm,
+                raw_shot,
+                max_side=icfg.max_side,
+                fmt=icfg.format,
+                quality=icfg.quality,
+            )
+            images.append((encoded, mime))
 
         return ToolOutput(
             data={
@@ -2385,6 +3153,10 @@ foreach ($__step in $__manifest.steps) {
                 "url": page.url,
                 "title": await page.title(),
                 "text": text,
+                "text_offset": text_offset,
+                "total_text_chars": total_text_chars,
+                "has_more_text": has_more_text,
+                "next_text_offset": next_text_offset,
                 "interactive_elements": elements,
             },
             images=images,
@@ -2446,6 +3218,7 @@ foreach ($__step in $__manifest.steps) {
 
         sync_handlers = {
             "file_read": lambda: self._file_read(args),
+            "file_outline": lambda: self._file_outline(args),
             "file_write": lambda: self._file_write(args),
             "file_edit": lambda: self._file_edit(args),
             "file_patch": lambda: self._file_patch(args),
@@ -2471,8 +3244,22 @@ foreach ($__step in $__manifest.steps) {
             })
 
         if tool_name in sync_handlers:
+            long_tools = {
+                "run_shell",
+                "run_python",
+                "git_checkpoint",
+                "job_start",
+                "job_list",
+                "job_tail",
+                "job_stop",
+                "job_cleanup",
+                "gui_state",
+                "gui_action",
+            }
+            pool = self._long_pool if tool_name in long_tools else self._io_pool
+            loop = asyncio.get_running_loop()
             try:
-                return await asyncio.to_thread(sync_handlers[tool_name])
+                return await loop.run_in_executor(pool, sync_handlers[tool_name])
             except Exception as exc:
                 return ToolOutput({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, is_error=True)
 
@@ -2484,12 +3271,24 @@ foreach ($__step in $__manifest.steps) {
                 "browser_close": self._browser_close,
             }
             if tool_name in async_handlers:
+                self._pw_last_used = time.monotonic()
                 try:
                     return await async_handlers[tool_name](args)
                 except Exception as exc:
                     return ToolOutput({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, is_error=True)
 
         return ToolOutput({"ok": False, "error": f"Unknown tool: {tool_name}"}, is_error=True)
+
+    def is_readonly_tool(self, tool_name: str) -> bool:
+        if not self._readonly_tools_cache:
+            self.tool_schemas()
+        return tool_name in self._readonly_tools_cache
+
+    def close(self) -> None:
+        self.kill_all_jobs()
+        for pool in (self._io_pool, self._long_pool, self._read_fanout_pool):
+            with contextlib.suppress(Exception):
+                pool.shutdown(wait=False, cancel_futures=True)
 
     def kill_all_jobs(self) -> int:
         killed = 0
@@ -2499,6 +3298,14 @@ foreach ($__step in $__manifest.steps) {
                     _kill_pid_tree(job.process.pid)
                     killed += 1
         return killed
+
+    def is_browser_idle(self, idle_seconds: float) -> bool:
+        if idle_seconds <= 0:
+            return False
+        has_active = bool(self._pw_pages or self._pw_browsers or self._pw_persistent_contexts or self._pw_manager)
+        if not has_active or self._pw_last_used <= 0:
+            return False
+        return (time.monotonic() - self._pw_last_used) >= idle_seconds
 
     async def close_browsers(self) -> None:
         async with self._pw_lock:

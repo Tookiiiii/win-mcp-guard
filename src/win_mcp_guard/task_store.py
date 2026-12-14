@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import re
 import secrets
 import threading
@@ -11,6 +12,43 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from .tokens import compress_log, estimate_tokens
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None  # type: ignore[assignment]
+
+
+def _dumps_compact_json(payload: dict[str, Any]) -> str:
+    if _orjson is not None:
+        return _orjson.dumps(payload).decode("utf-8")
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = text.encode("utf-8")
+    try:
+        tmp.write_bytes(data)
+        last_err: OSError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 StepStatus = Literal["pending", "in_progress", "done", "blocked", "skipped"]
 TaskStatus = Literal["active", "paused", "completed", "archived"]
@@ -155,6 +193,7 @@ class TaskRecord:
     blockers: list[str] = field(default_factory=list)
     next_action: str = ""
     entries: list[TaskProgressEntry] = field(default_factory=list)
+    spills: list[dict[str, Any]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     completed_at: float | None = None
@@ -190,6 +229,7 @@ class TaskRecord:
             "blockers": list(self.blockers),
             "next_action": self.next_action,
             "entries": [e.to_dict() for e in self.entries],
+            "spills": list(self.spills[-20:]),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "completed_at": self.completed_at,
@@ -226,6 +266,7 @@ class TaskRecord:
             blockers=[str(x) for x in (data.get("blockers") or []) if str(x).strip()],
             next_action=str(data.get("next_action") or ""),
             entries=entries[-_MAX_ENTRIES_PER_TASK:],
+            spills=[x for x in (data.get("spills") or []) if isinstance(x, dict)][-20:],
             created_at=float(data.get("created_at") or time.time()),
             updated_at=float(data.get("updated_at") or time.time()),
             completed_at=float(data["completed_at"]) if data.get("completed_at") is not None else None,
@@ -252,16 +293,18 @@ def build_mcp_server_instructions() -> str:
     """Protocol-level instructions injected in MCP `initialize` for fast, continuous multi-step work."""
     return (
         "WinMCP Guard Fast Continuous Work, Live Console Chat & Interrupt Protocol:\n"
-        "1. Speed & minimal round-trips: Batch multi-file reads via `file_read(paths=[...])`, batch short commands via "
-        "`run_shell(commands=[...])`, and combine multi-step inspection/transforms into a single `run_python` script. "
-        "NEVER rewrite >200-line documents verbatim via `file_write` — process existing files locally with `run_python` instead.\n"
+        "1. Speed & lean context: Inspect large code files via `file_outline` first, then read target functions with "
+        "`file_read(symbol=...)` or line ranges; batch reads via `file_read(paths=[...])`, batch short commands via "
+        "`run_shell(commands=[...])`, and use `file_grep(files_only=true)` before reading. Combine multi-step transforms "
+        "into one `run_python` script — NEVER rewrite >200-line documents verbatim via `file_write`.\n"
         "2. Multi-step tasks (3+ calls): Call `task_begin` once to register goal & steps, and call `task_report` after each "
         "wave with a brief Chinese update, step statuses, facts, and ruled-out paths.\n"
         "3. Live console chat: Call `console_say(message=...)` to speak directly to the user in the local desktop console. "
         "When a tool returns [LIVE USER MESSAGE], [USER PAUSED TASK], or `_console_user_notes`, respond immediately via `console_say`; "
         "if paused, STOP calling execution tools so you also respond in web chat.\n"
-        "4. Continuity: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
-        "If large output spills to `state/spillover/...`, inspect only needed sections with `file_read(start_line/end_line or char_offset/max_chars)` or `file_grep`."
+        "4. Continuity & handles: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
+        "When large output spills, read on demand using its short handle `file_read(path='spill:xxxxxx', start_line/end_line or char_offset/max_chars)` "
+        "or `file_grep(cwd='spill:xxxxxx')`; filter background logs with `job_tail(grep=..., since_line=...)` or `job:<id>`."
     )
 
 
@@ -269,17 +312,25 @@ def build_gemini_user_prompt_snippet() -> str:
     """Default editable global collaboration prompt for Gemini Web."""
     return (
         "你通过 WinMCP Guard 连接我的本地 Windows 电脑执行任务。请严格遵守以下高效连续工作与实时对话习惯：\n"
-        "1. 高速省轮次：读多个文件优先用 `file_read(paths=[...])` 一次读完；批量排查、文本清洗、排版或转 PDF 优先写一小段 `run_python` 在本地毫秒级完成，严禁靠嘴逐字重写超过 200 行的大文件塞进 `file_write`。\n"
+        "1. 高速省上下文：看大代码先用 `file_outline` 看结构再用 `file_read(symbol=...)` 精准读函数；读多个文件用 `file_read(paths=[...])`；"
+        "跑多条短命令用 `run_shell(commands=[...])`；搜词先 `file_grep(files_only=true)`；批量处理或大文档生成优先写一小段 `run_python`，严禁逐字重写超 200 行大文件。\n"
         "2. 任务看板与边做边汇报：多步骤任务先调用 `task_begin` 建目标和步骤，接续旧活先调 `task_context(action=\"resume\")`；每推进一轮或遇卡点立刻用 `task_report` 发 1~3 句中文进度；想直接对我说话或答疑时随时调 `console_say` 弹气泡。\n"
         "3. 实时对讲与叫停：如果工具返回 `[WinMCP Guard LIVE USER MESSAGE]` 或 `[WinMCP Guard USER PAUSED TASK]`，请立刻先调 `console_say` 正面回复我；如果是叫停/切换话题，回复完立即停手并直接在网页主框与我沟通。\n"
-        "4. 保持轻上下文：长输出若落盘到 `state/spillover/...`，用 `file_grep` 或带 `start_line`/`end_line` 的 `file_read` 按需翻看；阶段收尾调 `task_context(action=\"checkpoint\")` 或 `complete`。"
+        "4. 短句柄按需翻看：长输出若自动落盘，直接用预览里的短句柄 `file_read(path=\"spill:xxxxxx\", start_line=..., end_line=...)` 或 `file_grep` 查细节；查后台日志可用 `job_tail(grep=..., since_line=...)`；阶段收尾调 `task_context(action=\"checkpoint\")` 或 `complete`。"
     )
 
 
 class TaskContinuityStore:
     """Persistent task board, live progress stream, handoff snapshot builder, and steering queue."""
 
-    def __init__(self, state_dir: Path, *, flush_interval_s: float = 2.5):
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        flush_interval_s: float = 2.5,
+        max_spillover_files: int = 200,
+        max_spillover_bytes: int = 500_000_000,
+    ):
         self._state_dir = state_dir
         self._tasks_dir = state_dir / "tasks"
         self._spillover_dir = state_dir / "spillover"
@@ -290,6 +341,7 @@ class TaskContinuityStore:
         self._custom_prompt_file = self._tasks_dir / "custom_instructions.txt"
 
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
         self._active_task_id: str | None = None
         self._steering_notes: list[SteeringNote] = []
@@ -301,11 +353,30 @@ class TaskContinuityStore:
         self._custom_prompt_cache: tuple[str, bool] | None = None
 
         self._flush_interval_s: float = max(0.05, float(flush_interval_s))
+        self._max_spillover_files: int = max(1, int(max_spillover_files))
+        self._max_spillover_bytes: int = max(0, int(max_spillover_bytes))
+        self._spill_lock = threading.Lock()
+        self._spill_index: list[tuple[float, int, Path]] = []
+        self._load_spillover_index()
         self._dirty: bool = False
         self._dirty_handoff: bool = False
+        self._gen: int = 0
+        self._urgent_gen: int = 0
+        self._saved_gen: int = 0
+        self._flush_waiting: int = 0
         self._flush_timer: threading.Timer | None = None
+        self._urgent = threading.Event()
+        self._writer_stop = threading.Event()
+        self._closed = False
 
         self._load()
+
+        self._writer = threading.Thread(
+            target=self._writer_loop,
+            name="wmg-task-writer",
+            daemon=True,
+        )
+        self._writer.start()
 
         self_ref = weakref.ref(self)
 
@@ -313,7 +384,7 @@ class TaskContinuityStore:
             inst = self_ref()
             if inst is not None:
                 try:
-                    inst.flush()
+                    inst.close()
                 except Exception:
                     pass
 
@@ -374,7 +445,7 @@ class TaskContinuityStore:
             timer.cancel()
 
     def _schedule_flush_locked(self) -> None:
-        if self._flush_timer is not None:
+        if self._flush_timer is not None or self._closed:
             return
         self_ref = weakref.ref(self)
 
@@ -382,7 +453,11 @@ class TaskContinuityStore:
             inst = self_ref()
             if inst is not None:
                 try:
-                    inst.flush()
+                    with inst._lock:
+                        inst._flush_timer = None
+                        if inst._dirty:
+                            inst._urgent_gen = max(inst._urgent_gen, inst._gen)
+                            inst._urgent.set()
                 except Exception:
                     pass
 
@@ -392,19 +467,19 @@ class TaskContinuityStore:
         self._flush_timer = timer
         timer.start()
 
-    def flush(self) -> bool:
-        """Persist any pending debounced activity counters immediately."""
-        with self._lock:
+    def _mark_dirty_locked(self, *, urgent: bool, handoff: bool = True) -> None:
+        self._gen += 1
+        self._dirty = True
+        self._dirty_handoff = self._dirty_handoff or handoff
+        if urgent:
             self._cancel_flush_timer_locked()
-            if not self._dirty:
-                return False
-            self._save_locked(write_handoff=self._dirty_handoff)
-            return True
+            self._urgent_gen = self._gen
+            if not self._closed:
+                self._urgent.set()
+        else:
+            self._schedule_flush_locked()
 
-    def _save_locked(self, *, write_handoff: bool = True) -> None:
-        self._cancel_flush_timer_locked()
-        should_write_handoff = write_handoff or self._dirty_handoff
-
+    def _build_snapshot_payload_locked(self) -> tuple[int, dict[str, Any], str | None]:
         # Keep bounded task history (most recently updated first)
         if len(self._tasks) > _MAX_TASKS:
             ordered = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
@@ -424,20 +499,82 @@ class TaskContinuityStore:
             "tasks": [t.to_dict() for t in ordered_tasks],
             "steering_notes": [n.to_dict() for n in self._steering_notes[-100:]],
         }
-        tmp = self._state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._state_file)
-        self._dirty = False
-
-        # Maintain readable Markdown handoff sheet only when handoff-relevant fields changed
-        if should_write_handoff:
+        handoff_md: str | None = None
+        if self._dirty_handoff:
             active = self._tasks.get(self._active_task_id) if self._active_task_id else None
             if active is not None:
+                handoff_md = self._render_handoff_markdown_locked(active)
+            self._dirty_handoff = False
+        return self._gen, payload, handoff_md
+
+    def _write_snapshot_once(self, *, require_urgent: bool = False) -> bool:
+        with self._io_lock:
+            with self._lock:
+                if not self._dirty:
+                    return False
+                if require_urgent and self._saved_gen >= self._urgent_gen:
+                    return False
+                gen, payload, handoff_md = self._build_snapshot_payload_locked()
+            if gen <= self._saved_gen:
+                return False
+
+            data = _dumps_compact_json(payload)
+            _atomic_write_text(self._state_file, data)
+            if handoff_md is not None:
                 try:
-                    self._handoff_file.write_text(self._render_handoff_markdown_locked(active), encoding="utf-8")
+                    _atomic_write_text(self._handoff_file, handoff_md)
                 except OSError:
                     pass
-            self._dirty_handoff = False
+
+            with self._lock:
+                self._saved_gen = max(self._saved_gen, gen)
+                if self._gen == gen:
+                    self._dirty = False
+            return True
+
+    def _writer_loop(self) -> None:
+        while not self._writer_stop.is_set():
+            self._urgent.wait(timeout=5.0)
+            self._urgent.clear()
+            if self._writer_stop.is_set():
+                break
+            if self._flush_waiting > 0:
+                continue
+            try:
+                self._write_snapshot_once(require_urgent=True)
+            except Exception:
+                pass
+
+    def flush(self) -> bool:
+        """Synchronously persist any pending task state changes immediately."""
+        with self._lock:
+            self._cancel_flush_timer_locked()
+            if not self._dirty:
+                return False
+            self._flush_waiting += 1
+        try:
+            return self._write_snapshot_once(require_urgent=False)
+        finally:
+            with self._lock:
+                self._flush_waiting = max(0, self._flush_waiting - 1)
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Flush pending changes and stop the background writer thread cleanly."""
+        with self._lock:
+            self._closed = True
+            self._cancel_flush_timer_locked()
+        self._writer_stop.set()
+        self._urgent.set()
+        if self._writer.is_alive() and threading.current_thread() is not self._writer:
+            self._writer.join(timeout=timeout)
+        try:
+            self.flush()
+        except Exception:
+            pass
+
+    def _save_locked(self, *, write_handoff: bool = True) -> None:
+        """Schedule an immediate async snapshot write (lock-free JSON dump + disk I/O off caller thread)."""
+        self._mark_dirty_locked(urgent=True, handoff=write_handoff)
 
     def _render_handoff_markdown_locked(self, task: TaskRecord) -> str:
         prog = task.progress_summary()
@@ -698,10 +835,14 @@ class TaskContinuityStore:
                 )
             )
             rec.updated_at = now
-            self._save_locked()
+            self._mark_dirty_locked(urgent=True, handoff=False)
             handoff_md = self._render_handoff_markdown_locked(rec)
             snapshot = rec.to_dict()
 
+        try:
+            _atomic_write_text(self._handoff_file, handoff_md)
+        except OSError:
+            pass
         self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
         return {
             "ok": True,
@@ -873,6 +1014,8 @@ class TaskContinuityStore:
                 "recent_entries": recent,
                 "handoff_file": str(self._handoff_file),
             }
+            if rec.spills:
+                brief["recent_spills"] = list(rec.spills[-5:])
             if include_handoff:
                 brief["handoff_prompt"] = self._render_handoff_markdown_locked(rec)
             return brief
@@ -1288,10 +1431,89 @@ class TaskContinuityStore:
                 if len(rec.touched_files) != before_len:
                     self._dirty_handoff = True
             rec.updated_at = time.time()
-            self._dirty = True
-            self._schedule_flush_locked()
+            self._mark_dirty_locked(urgent=False, handoff=False)
 
     # ---------- Context Spillover (Keep Gemini Web context lean!) ----------
+
+    def _load_spillover_index(self) -> None:
+        items: list[tuple[float, int, Path]] = []
+        try:
+            for p in self._spillover_dir.glob("*.txt"):
+                try:
+                    st = p.stat()
+                    items.append((st.st_mtime, st.st_size, p))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        items.sort(key=lambda x: x[0], reverse=True)
+        with self._spill_lock:
+            self._spill_index = items
+
+    def _build_strategy_preview(
+        self,
+        text: str,
+        *,
+        strategy: str,
+        preview_budget: int,
+        raw_data: Any = None,
+    ) -> tuple[str, str, int]:
+        """Return (head_section, tail_section, omitted_chars) tailored to tool output type."""
+        head_len = max(400, int(preview_budget * 0.60))
+        tail_len = max(300, int(preview_budget * 0.28))
+
+        if strategy == "tail_errors":
+            compressed = compress_log(text)
+            if len(compressed) <= preview_budget:
+                return compressed, "", max(0, len(text) - len(compressed))
+            lines = compressed.splitlines()
+            head_block = "\n".join(lines[:15])[:head_len]
+            tail_block = compressed[-tail_len:]
+            omitted = max(0, len(text) - len(head_block) - len(tail_block))
+            return head_block, tail_block, omitted
+
+        if strategy == "grouped" and isinstance(raw_data, dict):
+            summary_lines: list[str] = []
+            files_list = raw_data.get("files")
+            results_list = raw_data.get("results")
+            if isinstance(files_list, list) and files_list:
+                summary_lines.append(f"Matched {raw_data.get('count', len(files_list))} hits across {len(files_list)} file(s):")
+                for entry in files_list[:10]:
+                    if isinstance(entry, dict) and "path" in entry:
+                        hits = entry.get("hits") or []
+                        summary_lines.append(f"- {entry['path']} ({len(hits)} hits)")
+                        for h in hits[:3]:
+                            if isinstance(h, list) and len(h) >= 2:
+                                summary_lines.append(f"    L{h[0]}: {str(h[1])[:120]}")
+                    elif isinstance(entry, str):
+                        summary_lines.append(f"- {entry}")
+                if len(files_list) > 10:
+                    summary_lines.append(f"... (+{len(files_list) - 10} more files in full output)")
+            elif isinstance(results_list, list) and results_list:
+                summary_lines.append(f"Found {len(results_list)} results (showing top 15):")
+                for item in results_list[:15]:
+                    if isinstance(item, dict):
+                        summary_lines.append(f"- {item.get('path', '')}")
+            if summary_lines:
+                head_block = "\n".join(summary_lines)[: head_len + tail_len]
+                return head_block, "", max(0, len(text) - len(head_block))
+
+        if strategy == "schema" and isinstance(raw_data, (list, dict)):
+            arr = raw_data if isinstance(raw_data, list) else None
+            if arr is None and isinstance(raw_data, dict):
+                for val in raw_data.values():
+                    if isinstance(val, list) and len(val) > 5:
+                        arr = val
+                        break
+            if arr is not None:
+                keys = list(arr[0].keys()) if arr and isinstance(arr[0], dict) else []
+                sample = json.dumps(arr[:3], ensure_ascii=False, separators=(",", ":"))[:head_len]
+                head_block = f"Array length: {len(arr)} | Item keys: {keys}\nFirst items: {sample}"
+                return head_block, text[-min(300, tail_len) :], max(0, len(text) - len(head_block))
+
+        # Default: head_tail
+        omitted = max(0, len(text) - head_len - tail_len)
+        return text[:head_len], text[-tail_len:], omitted
 
     def spill_oversized_text(
         self,
@@ -1299,55 +1521,92 @@ class TaskContinuityStore:
         *,
         tool_name: str,
         inline_max_chars: int = 16_000,
+        inline_max_tokens: int = 0,
         source_truncated: bool = False,
+        strategy: str = "head_tail",
+        raw_data: Any = None,
     ) -> tuple[str, Path | None]:
-        """Save FULL already-redacted tool output locally and return a compact preview with pagination pointers."""
-        if inline_max_chars <= 0 or len(text) <= inline_max_chars:
+        """Save FULL already-redacted tool output locally and return a smart compact preview with short handle."""
+        over_chars = inline_max_chars > 0 and len(text) > inline_max_chars
+        over_tokens = inline_max_tokens > 0 and estimate_tokens(text) > inline_max_tokens
+        if not over_chars and not over_tokens:
             return text, None
 
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
         safe_tool = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in tool_name)[:32] or "tool"
-        spill_path = self._spillover_dir / f"{ts}_{safe_tool}_{secrets.token_hex(3)}.txt"
+        hex_id = secrets.token_hex(3)
+        handle = f"spill:{hex_id}"
+        spill_path = self._spillover_dir / f"{ts}_{safe_tool}_{hex_id}.txt"
+        raw_bytes = text.encode("utf-8")
         try:
-            spill_path.write_text(text, encoding="utf-8")
+            spill_path.write_bytes(raw_bytes)
+            now = time.time()
+            with self._spill_lock:
+                self._spill_index.insert(0, (now, len(raw_bytes), spill_path))
             self._prune_spillover_files()
         except OSError:
             return text, None
 
-        # Keep first-turn inline preview lean (<= 4000 chars) while preserving exact head + tail visibility
-        preview_budget = min(inline_max_chars, 4000)
-        head_len = max(400, int(preview_budget * 0.62))
-        tail_len = max(300, int(preview_budget * 0.26))
-        omitted_chars = max(0, len(text) - head_len - tail_len)
         total_lines = text.count("\n") + 1
+
+        # Record spill handle on active task for cross-chat resumption
+        with self._lock:
+            if self._active_task_id and self._active_task_id in self._tasks:
+                rec = self._tasks[self._active_task_id]
+                rec.spills.append({
+                    "handle": handle,
+                    "tool": tool_name,
+                    "chars": len(text),
+                    "lines": total_lines,
+                    "ts": time.time(),
+                })
+                if len(rec.spills) > 20:
+                    rec.spills = rec.spills[-20:]
+                self._mark_dirty_locked(urgent=False, handoff=False)
+
+        preview_budget = min(inline_max_chars if inline_max_chars > 0 else 4000, 4000)
+        head_sec, tail_sec, omitted_chars = self._build_strategy_preview(
+            text,
+            strategy=strategy,
+            preview_budget=preview_budget,
+            raw_data=raw_data,
+        )
         trunc_note = (
             "\nNote: the underlying tool had already truncated its capture (source_truncated=true)."
             if source_truncated
             else ""
         )
-        preview = (
-            text[:head_len]
-            + "\n\n"
-            + f"... [WinMCP Guard Context Saver: full scrubbed output ({len(text)} chars, {total_lines} lines) saved to disk; "
-            + f"omitted {omitted_chars} middle chars from this inline preview.{trunc_note}\n"
-            + f"Full file: {spill_path}\n"
-            + "Inspect on demand via `file_read(path=..., start_line=..., end_line=...)`, "
-            + "`file_read(path=..., char_offset=..., max_chars=...)`, or `file_grep`.] ...\n\n"
-            + text[-tail_len:]
+        extra_hint = (
+            " Prefer `file_outline` or `file_read(path=..., start_line=..., end_line=...)`."
+            if strategy == "head_tail" and tool_name == "file_read"
+            else ""
         )
+        banner = (
+            f"... [WinMCP Guard Context Saver ({strategy}): full scrubbed output ({len(text)} chars, {total_lines} lines) saved to disk; "
+            f"omitted {omitted_chars} chars from inline preview.{trunc_note}\n"
+            f"Full output handle: {handle} (path: {spill_path})\n"
+            f"Inspect on demand via `file_read(path='{handle}', start_line=..., end_line=...)`, "
+            f"`file_read(path='{handle}', char_offset=..., max_chars=...)`, or `file_grep(cwd='{handle}', query=...)`.{extra_hint}] ..."
+        )
+        if tail_sec:
+            preview = f"{head_sec}\n\n{banner}\n\n{tail_sec}"
+        else:
+            preview = f"{head_sec}\n\n{banner}"
         return preview, spill_path
 
     def _prune_spillover_files(self) -> None:
-        try:
-            files = sorted(
-                self._spillover_dir.glob("*.txt"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in files[_MAX_SPILLOVER_FILES:]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        to_delete: list[Path] = []
+        with self._spill_lock:
+            total_bytes = sum(sz for _, sz, _ in self._spill_index)
+            while self._spill_index and (
+                len(self._spill_index) > self._max_spillover_files
+                or (self._max_spillover_bytes > 0 and total_bytes > self._max_spillover_bytes and len(self._spill_index) > 1)
+            ):
+                _, sz, old_path = self._spill_index.pop()
+                total_bytes -= sz
+                to_delete.append(old_path)
+        for old in to_delete:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass

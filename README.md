@@ -9,7 +9,7 @@
 
 且全程无反代,意味着封号的风险几乎没有
 
-其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**31 个原生 Windows Agent 工具（含长任务连续工作、控制台实时对讲与硬刹车引擎）**、**全盘策略防火墙与会话级目录热授权**、**仿 Gemini 桌面端暗/亮双主题本地控制台 + 双向联动 HITL 审批**、**出站密钥脱敏盾与 16KB 上下文自动落盘瘦身**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
+其内置 **OAuth 2.1 + PKCE 鉴权服务器**、**MCP StreamableHTTP 服务端**、**32 个原生 Windows Agent 工具（含代码骨架导航、长任务连续工作、控制台实时对讲与硬刹车引擎）**、**全盘策略防火墙与会话级目录热授权**、**仿 Gemini 桌面端暗/亮双主题本地控制台 + 双向联动 HITL 审批**、**极速出站密钥脱敏盾与智能日志压缩落盘（`spill:` 短句柄）**、**Cloudflare Tunnel 直管**与**系统托盘一键紧急熔断**。
 
 无需依赖任何第三方 MCP 服务端，全部能力打包在一个零外部上游依附、MIT 协议开源的 Python 项目中（同时也保留可选的 `proxy` 模式，可作为前置安全防火墙挂载在其他 StreamableHTTP MCP 服务之前）。
 
@@ -17,7 +17,18 @@
 
 ---
 
-## v0.4.1 / v0.4.0 重磅更新
+## v0.5.0 性能与上下文大瘦身亮点
+
+- **全链路异步化、主循环零阻塞**：脱敏引擎字面量预筛 + 去重复扫描（2MB 日志格式化从 **~662ms → ~25ms**，事件循环最大停顿从 **677ms → < 35ms**）；任务状态后台单线程异步落盘（满载汇报 **295ms → < 1ms**）；审计日志常驻写线程轮转与控制台 SSE 80ms 合并推送。
+- **网页端上下文极限省 token**：
+  - 新增 **`file_outline`** 代码骨架工具 + `file_read(symbol=...)` 先看结构再精准读函数；
+  - `file_edit` / `file_patch` 默认返回紧凑行号统计与 ±2 行片段（告别动辄 8KB diff 刷屏）；
+  - 截图自动缩放压缩为高质 JPEG（体积直降 **65%+**），`browser_snapshot` 默认不截图且正文 8,000 字可分页；
+  - 超大输出按 token/字符双预算智能落盘（预览自动去 ANSI 乱码、折重复行/进度行/冗长栈帧，完整原文无损留存并用 `spill:<6位短码>` 秒查）；
+  - `file_grep` 升级流式 `rg` 提前截断 + 按文件分组 + `files_only`，新增 `tool_profile`（`full`/`dev`/`minimal`）工具档位。
+- **内存与遍历加速**：目录遍历非符号链接词法快路径（~960 项 `file_tree` **244ms → ~18ms**）；后台任务日志实时流式落盘至 `state/jobs/`（内存仅留 200 行，`job_tail` 支持 `grep`/`since_line` 与 `job:<id>` 短句柄）；Playwright 浏览器闲置 10 分钟自动回收内存。
+
+## v0.4.x 核心特性回顾
 
 - **真·实时双向对讲 & 硬刹车急停（v0.4.1 新增）**：
   - 彻底解决网页端后台循环“闷头跑不听话、发消息也不停、全程不说话”的痛点：
@@ -48,7 +59,7 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
         │
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                     WinMCP Guard（独立完全体 v0.4）                      │
+│                     WinMCP Guard（独立完全体 v0.5）                      │
 │                                                                         │
 │  [1] 内置 OAuth 2.1 授权服务端（RFC 9728 / 8414 / 7591 / 7636 PKCE）     │
 │      • 暗/亮自适应 PIN 授权页 + IP 爆破限流 + Refresh Token 轮换         │
@@ -60,14 +71,15 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
 │      • 永久 Windows 禁区（.ssh / 浏览器 Cookie / 密钥 / .env）           │
 │      • 控制台审批卡片 ↔ 置顶 Tk 审批窗双端抢答 + 60s 超时自动拒绝        │
 │                                                                         │
-│  [3] 31 个原生内置 Windows Agent 工具                                   │
+│  [3] 32 个原生内置 Windows Agent 工具（支持 full/dev/minimal 三档）     │
 │      • 连续工作与实时对讲（4）：task_begin / task_report / task_context  │
 │        / console_say 持久化步骤板、气泡实时对讲、硬刹车急停与跨窗交接单  │
-│      • 文件与办公（10）：文本/PDF/Word/Excel(.xlsx)/PPT(.pptx) 原生直读、│
-│        读写/精确编辑/Unified Diff 补丁/删除/列目录/树/ripgrep/看图、     │
+│      • 文件与办公（11）：file_outline 代码骨架、文本/PDF/Word/Excel/PPT  │
+│        原生直读（支持 symbol / 并发 paths / 行与字符分页）、紧凑编辑回执 │
+│        / 原子补丁 / 删除 / 词法快路径目录树 / 流式 ripgrep / 压缩看图 /  │
 │        git_checkpoint（大重构前无损 Git 快照）                           │
-│      • 命令与脚本（7）：UTF-8 PowerShell、自动路由宿主机 Python、        │
-│        可控后台任务（启动/列举/抓日志/终止/清理）                        │
+│      • 命令与脚本（7）：UTF-8 PowerShell（支持单会话批跑）、宿主机Python │
+│        可控后台任务（日志实时落盘、grep/增量游标、job:<id>、清理）       │
 │      • Windows 特色能力（3）：Everything 毫秒级全盘 IPC 搜索、           │
 │        Windows Toast 桌面通知、本机环境画像（machine_profile）           │
 │      • 桌面 GUI 操控（3）：UIAutomation 按控件名点击/设值、              │
@@ -75,9 +87,9 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
 │      • 本地浏览器（4）：Playwright Chromium，支持独立隔离持久登录态      │
 │        Profile 与自动提取可见交互元素 CSS 选择器                         │
 │                                                                         │
-│  [4] 出站密钥脱敏盾 + 上下文自动落盘瘦身（Spillover）                    │
-│      • 自动擦除私钥 PEM、JWT、常见云/AI Token 及本机 OAuth PIN/令牌      │
-│      • 超 16KB 输出脱敏落盘并回传精炼头尾预览，保护网页端长上下文        │
+│  [4] 极速出站密钥脱敏盾 + 智能日志压缩落盘（Spillover + spill: 短句柄）  │
+│      • 字面量预筛 + 精确密钥池脱敏，杜绝私钥、JWT、云/AI Token 与 PIN 泄漏│
+│      • 超字符/token 预算自动脱敏落盘并按工具策略生成精华预览与短句柄     │
 │                                                                         │
 │  [5] 仿 Gemini 桌面端本地控制台（Edge App 独立窗）+ 系统托盘熔断         │
 │      • 三重防公网穿透锁（仅本机可访问，公网隧道访问 /ui 直接 403）       │
@@ -129,7 +141,7 @@ python -m venv .venv
 ### 3. 本地自检与弹窗预览
 
 ```powershell
-# 全项体检（配置、OAuth、31 个内置工具、宿主机 Python、Everything 检索）
+# 全项体检（配置、OAuth、32 个内置工具、宿主机 Python、Everything 检索）
 .\.venv\Scripts\win-mcp-guard check --config config.local.yaml
 
 # 预览桌面高危审批弹窗（仅演示，不会执行任何操作）
@@ -155,13 +167,13 @@ python -m venv .venv
 
 ---
 
-## 31 个内置工具一览
+## 32 个内置工具一览
 
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
-| **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |
-| **文件与办公（10）** | `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 原生直读文本/PDF/DOCX/XLSX/PPTX（支持批量 `paths` 与行/字符偏移分页）、原子多文件 diff 补丁、ripgrep 极速搜内容、原生看图、重构前无损 Git 快照 |
-| **命令与脚本（7）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` `job_cleanup` | UTF-8 PowerShell（支持单会话 `commands` 顺序批跑）、自动路由宿主机 Python 解释器、可追踪后台服务与日志截取、已完成任务清理 |
+| **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 80ms 合并实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |
+| **文件与办公（11）** | `file_outline` `file_read` `file_write` `file_edit` `file_patch` `file_delete` `file_list` `file_tree` `file_grep` `image_view` `git_checkpoint` | 代码骨架提取与 `symbol` 精准读取、原生直读文本/PDF/DOCX/XLSX/PPTX（支持并发批量 `paths`、行/字符分页与 `spill:`/`job:` 短句柄）、紧凑编辑回执与原子多文件补丁、流式 ripgrep 早停与分组、压缩看图、无损 Git 快照 |
+| **命令与脚本（7）** | `run_shell` `run_python` `job_start` `job_list` `job_tail` `job_stop` `job_cleanup` | UTF-8 PowerShell（支持单会话 `commands` 顺序批跑）、自动路由宿主机 Python 解释器、日志实时落盘的后台任务（支持 `grep`/`since_line` 与 `job:<id>`）、已完成任务及日志清理 |
 | **Windows 增强（3）** | `everything_search` `desktop_notify` `machine_profile` | Everything IPC 毫秒级全盘搜文件（自动过滤禁区）、Toast 桌面通知、自定义本机画像 |
 | **桌面 GUI（3）** | `gui_list` `gui_state` `gui_action` | UIAutomation 窗口控件树、按控件名点击/设值、中文防输入法乱码粘贴、实时截屏 |
 | **本地浏览器（4）** | `browser_open` `browser_snapshot` `browser_act` `browser_close` | Playwright Chromium，支持独立隔离持久 `profile`、页面截图、自动提取交互元素 CSS 选择器 |

@@ -166,6 +166,9 @@ class RedactorConfig(BaseModel):
     enabled: bool = True
     max_response_chars: int = 120_000
     inline_spillover_chars: int = 16_000
+    inline_spillover_tokens: int = 6_000
+    max_spillover_files: int = 200
+    max_spillover_bytes: int = 500_000_000
     secret_files: list[str] = Field(default_factory=list)
 
 
@@ -181,6 +184,7 @@ class EverythingToolConfig(BaseModel):
 class NotifyToolConfig(BaseModel):
     enabled: bool = True
     app_id: str = "WinMCP Guard"
+    fire_and_forget: bool = True
 
 
 class ProfileToolConfig(BaseModel):
@@ -188,16 +192,33 @@ class ProfileToolConfig(BaseModel):
     profile_path: str = "profile.local.yaml"
 
 
+class ImageOptimizationConfig(BaseModel):
+    format: Literal["jpeg", "webp", "png"] = "jpeg"
+    quality: int = 75
+    max_side: int = 1280
+    passthrough_max_bytes: int = 300_000
+
+
+ToolProfile = Literal["full", "dev", "minimal"]
+
+
 class NativeToolsConfig(BaseModel):
     enabled: bool = True
     enable_gui_tools: bool = True
     enable_browser_tools: bool = True
+    tool_profile: ToolProfile = "full"
+    disabled_tools: list[str] = Field(default_factory=list)
     python_executable: str | None = None
     browser_profiles_dir: str = "state/browser_profiles"
+    browser_snapshot_default_screenshot: bool = False
+    browser_text_max_chars: int = 8_000
+    browser_idle_close_s: int = 600
+    grep_group_by_file: bool = True
     shell_default_timeout_s: int = 30
     shell_max_timeout_s: int = 600
     max_file_read_bytes: int = 2_000_000
     max_file_write_bytes: int = 10_000_000
+    image: ImageOptimizationConfig = Field(default_factory=ImageOptimizationConfig)
     everything: EverythingToolConfig = Field(default_factory=EverythingToolConfig)
     desktop_notify: NotifyToolConfig = Field(default_factory=NotifyToolConfig)
     machine_profile: ProfileToolConfig = Field(default_factory=ProfileToolConfig)
@@ -223,6 +244,8 @@ class SupervisorConfig(BaseModel):
 class AuditConfig(BaseModel):
     log_path: str = "logs/guard_audit.jsonl"
     ring_buffer_size: int = 500
+    max_bytes: int = 20_000_000
+    backup_count: int = 3
 
 
 class GuardConfig(BaseModel):

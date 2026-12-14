@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -52,6 +54,7 @@ READONLY_PATH_TOOLS: dict[str, tuple[str, ...]] = {
     "file_glob": ("cwd",),
     "file_grep": ("cwd",),
     "file_read": ("path", "paths"),
+    "file_outline": ("path",),
     "image_view": ("path",),
     "secret_scan": ("cwd",),
     "git_checkpoint": ("cwd",),
@@ -144,30 +147,78 @@ def _expand_windows_vars(raw: str) -> str:
     return re.sub(r"(?i)\$env:([A-Za-z_][A-Za-z0-9_]*)", _repl, expanded)
 
 
+_SPILL_HANDLE_RE = re.compile(r"^spill:([0-9a-fA-F]{6,12})$")
+_JOB_HANDLE_RE = re.compile(r"^job:([A-Za-z0-9_-]{3,40})$")
+
+
 class PolicyEngine:
     """Deterministic Windows-first security policy evaluator for MCP tool calls."""
 
-    def __init__(self, config: PolicyConfig):
+    def __init__(self, config: PolicyConfig, *, state_dir: Path | None = None):
         self._config = config
+        self._state_dir = state_dir.resolve() if state_dir is not None else None
         self._mode: PolicyMode = config.mode
         self._session_writable_roots: list[Path] = []
+        self._cache_lock = threading.Lock()
+        self._forbidden_cache: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+        self._forbidden_cache_max = 4096
         self._compile()
+
+    def set_state_dir(self, state_dir: Path | None) -> None:
+        self._state_dir = state_dir.resolve() if state_dir is not None else None
+
+    def resolve_special_handle(self, raw: str) -> Path | None:
+        """Resolve short handles `spill:<hex6>` and `job:<job_id>` strictly inside state_dir."""
+        if self._state_dir is None or not raw:
+            return None
+        s = raw.strip()
+        m_spill = _SPILL_HANDLE_RE.fullmatch(s)
+        if m_spill:
+            token = m_spill.group(1).lower()
+            spill_dir = (self._state_dir / "spillover").resolve()
+            if spill_dir.is_dir():
+                matches = sorted(
+                    spill_dir.glob(f"*_{token}.txt"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if matches:
+                    return matches[0].resolve()
+            return spill_dir / f"missing_{token}.txt"
+
+        m_job = _JOB_HANDLE_RE.fullmatch(s)
+        if m_job:
+            jid = m_job.group(1)
+            jobs_dir = (self._state_dir / "jobs").resolve()
+            return (jobs_dir / f"{jid}.log").resolve()
+        return None
 
     def _compile(self) -> None:
         self._default_workspace = self._canonical_path(self._config.default_workspace)
         self._writable_roots = [self._canonical_path(p) for p in self._config.writable_roots]
         self._extra_forbidden = [self._canonical_path(p) for p in self._config.extra_forbidden_paths]
+        self._extra_forbidden_norm = tuple(
+            os.path.normcase(os.path.normpath(str(p))) for p in self._extra_forbidden
+        )
         self._system_write_roots = [
             self._canonical_path(p) for p in self._config.system_write_protected_roots
         ]
         self._forbidden_segments = [
             _norm_slash(seg).strip("/") for seg in self._config.forbidden_segments if seg.strip()
         ]
+        self._forbidden_segments_plain = frozenset(
+            seg for seg in self._forbidden_segments if "/" not in seg
+        )
+        self._forbidden_subpaths = tuple(
+            seg for seg in self._forbidden_segments if "/" in seg
+        )
         self._forbidden_filenames = {
             name.casefold() for name in self._config.forbidden_filenames if name.strip()
         }
         self._always_deny_res = [re.compile(p) for p in self._config.always_deny_command_patterns]
         self._approval_res = [re.compile(p) for p in self._config.approval_command_patterns]
+        with self._cache_lock:
+            self._forbidden_cache.clear()
 
     @property
     def mode(self) -> PolicyMode:
@@ -242,6 +293,9 @@ class PolicyEngine:
 
     def resolve_tool_paths(self, raw: str, base: Path | None = None) -> tuple[Path, Path]:
         """Return (lexical_path, resolved_symlink_path) so symlink escapes cannot bypass rules."""
+        special = self.resolve_special_handle(str(raw or ""))
+        if special is not None:
+            return special, special
         anchor = base or self._default_workspace
         expanded = Path(_expand_windows_vars(str(raw or ".")))
         if not expanded.is_absolute():
@@ -264,29 +318,65 @@ class PolicyEngine:
             # Different Windows drives (e.g. C:\ vs D:\)
             return False
 
-    def forbidden_reason(self, raw_path: str, base: Path | None = None) -> str | None:
-        lexical, resolved = self.resolve_tool_paths(raw_path, base=base)
-        for candidate in (lexical, resolved):
-            # 1. Explicit forbidden absolute paths
-            for forbidden_root in self._extra_forbidden:
-                if self._is_under(candidate, forbidden_root):
-                    return f"Path hits forbidden directory: {forbidden_root}"
+    def _check_candidate_forbidden(self, candidate: Path) -> str | None:
+        cand_str = str(candidate)
+        # 1. Explicit forbidden absolute paths
+        if self._extra_forbidden_norm:
+            p_norm = os.path.normcase(os.path.normpath(cand_str))
+            for forbidden_root, r_norm in zip(self._extra_forbidden, self._extra_forbidden_norm):
+                try:
+                    if os.path.commonpath([p_norm, r_norm]) == r_norm:
+                        return f"Path hits forbidden directory: {forbidden_root}"
+                except ValueError:
+                    continue
 
-            norm_str = _norm_slash(str(candidate))
-            # 2. Exact filename matches
-            if candidate.name.casefold() in self._forbidden_filenames:
-                return f"Filename is in forbidden list: {candidate.name}"
+        # 2. Exact filename matches
+        name_low = candidate.name.casefold()
+        if name_low in self._forbidden_filenames:
+            return f"Filename is in forbidden list: {candidate.name}"
 
-            # 3. Forbidden segments / subpaths (matched on boundary)
-            for seg in self._forbidden_segments:
-                if "/" in seg:
-                    if f"/{seg}/" in f"{norm_str}/" or norm_str.endswith(f"/{seg}"):
-                        return f"Path matches forbidden subpath: {seg}"
-                else:
-                    parts = [p.casefold() for p in candidate.parts]
-                    if seg in parts:
-                        return f"Path matches forbidden segment: {seg}"
+        # 3. Single-segment forbidden names (compute parts once!)
+        if self._forbidden_segments_plain:
+            for part in candidate.parts:
+                p_low = part.casefold()
+                if p_low in self._forbidden_segments_plain:
+                    return f"Path matches forbidden segment: {p_low}"
+
+        # 4. Multi-segment forbidden subpaths
+        if self._forbidden_subpaths:
+            norm_str = _norm_slash(cand_str)
+            norm_trailing = f"{norm_str}/"
+            for seg in self._forbidden_subpaths:
+                if f"/{seg}/" in norm_trailing or norm_str.endswith(f"/{seg}"):
+                    return f"Path matches forbidden subpath: {seg}"
         return None
+
+    def forbidden_reason_lexical(self, raw_path: str, base: Path | None = None) -> str | None:
+        """Fast lexical forbidden-zone check without Path.resolve() (safe for verified non-symlink DirEntry)."""
+        anchor = base or self._default_workspace
+        expanded = Path(_expand_windows_vars(str(raw_path or ".")))
+        combined = expanded if expanded.is_absolute() else (anchor / expanded)
+        lexical = Path(os.path.abspath(str(combined)))
+        return self._check_candidate_forbidden(lexical)
+
+    def forbidden_reason(self, raw_path: str, base: Path | None = None) -> str | None:
+        cache_key = (raw_path, str(base) if base is not None else "")
+        with self._cache_lock:
+            if cache_key in self._forbidden_cache:
+                self._forbidden_cache.move_to_end(cache_key)
+                return self._forbidden_cache[cache_key]
+
+        lexical, resolved = self.resolve_tool_paths(raw_path, base=base)
+        reason = self._check_candidate_forbidden(lexical)
+        if reason is None and resolved != lexical:
+            reason = self._check_candidate_forbidden(resolved)
+
+        with self._cache_lock:
+            self._forbidden_cache[cache_key] = reason
+            self._forbidden_cache.move_to_end(cache_key)
+            if len(self._forbidden_cache) > self._forbidden_cache_max:
+                self._forbidden_cache.popitem(last=False)
+        return reason
 
     def is_forbidden_path(self, raw_path: str, base: Path | None = None) -> bool:
         return self.forbidden_reason(raw_path, base=base) is not None

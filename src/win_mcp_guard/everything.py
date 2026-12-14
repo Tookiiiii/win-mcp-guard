@@ -6,6 +6,7 @@ import ctypes.wintypes as wt
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -415,10 +416,25 @@ class EverythingClient:
         results: list[dict[str, Any]] = []
         deadline = time.monotonic() + 4.0
 
-        def walk(directory: Path, depth: int) -> None:
+        def _is_junction(entry: os.DirEntry[str]) -> bool:
+            fn = getattr(entry, "is_junction", None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except OSError:
+                    return False
+            if sys.platform == "win32":
+                try:
+                    attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+                except OSError:
+                    return False
+            return False
+
+        def walk(directory: Path, depth: int, parent_safe: bool) -> None:
             if depth > 6 or len(results) >= max_results or time.monotonic() > deadline:
                 return
-            if self._policy.is_forbidden_path(str(directory)):
+            if not parent_safe and self._policy.is_forbidden_path(str(directory)):
                 return
             try:
                 with os.scandir(directory) as it:
@@ -426,7 +442,11 @@ class EverythingClient:
                         if len(results) >= max_results or time.monotonic() > deadline:
                             return
                         full = entry.path
-                        if self._policy.is_forbidden_path(full):
+                        is_link = entry.is_symlink() or _is_junction(entry)
+                        if parent_safe and not is_link:
+                            if self._policy.forbidden_reason_lexical(full) is not None:
+                                continue
+                        elif self._policy.is_forbidden_path(full):
                             continue
                         try:
                             is_dir = entry.is_dir(follow_symlinks=False)
@@ -455,13 +475,15 @@ class EverythingClient:
                                     pass
                             results.append({"path": full, "is_dir": is_dir, "size": size, "modified": None})
                         if is_dir:
-                            walk(Path(full), depth + 1)
+                            walk(Path(full), depth + 1, parent_safe and not is_link)
             except OSError:
                 return
 
         for root in roots:
             if root.exists():
-                walk(root, 0)
+                if self._policy.is_forbidden_path(str(root)):
+                    continue
+                walk(root, 0, True)
         return results
 
     def search(
