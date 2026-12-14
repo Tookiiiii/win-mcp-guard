@@ -198,12 +198,17 @@ def mount_console_routes(
             "can_shutdown": on_app_shutdown is not None,
         }
 
+    def _tools_snapshot() -> dict[str, Any]:
+        registry = getattr(runtime, "toolset", runtime.native_tools)
+        return runtime.tool_controls.snapshot(registry.all_tool_schemas())
+
     def _build_full_state() -> dict[str, Any]:
         active_task = runtime.tasks.get_task()
         handoff_md = runtime.tasks.get_handoff_markdown() if active_task else ""
         prompt_text, is_custom_prompt = runtime.tasks.get_custom_instructions()
         return {
             "guard": _build_guard_snapshot(),
+            "tools_summary": _tools_snapshot()["summary"],
             "control": runtime.tasks.get_control_state(),
             "active_task": active_task,
             "tasks": runtime.tasks.list_tasks(limit=30),
@@ -294,6 +299,36 @@ def mount_console_routes(
     async def api_local_state(request: Request):
         _require_local_api(request)
         return JSONResponse(_build_full_state(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/local/tools")
+    async def api_local_tools(request: Request):
+        _require_local_api(request)
+        return JSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/local/tools")
+    async def api_update_tools(request: Request):
+        _require_local_api(request)
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object")
+            if set(payload) == {"reset"} and payload["reset"] is True:
+                runtime.tool_controls.update(reset=True)
+            elif set(payload) == {"profile"}:
+                runtime.tool_controls.set_profile(payload["profile"])
+            elif set(payload) == {"tools"}:
+                runtime.tool_controls.update(payload["tools"])
+            elif set(payload) == {"name", "enabled"} and isinstance(payload["name"], str):
+                runtime.tool_controls.update({payload["name"]: payload["enabled"]})
+            else:
+                raise ValueError("Expected exactly one of name/enabled, tools, profile or reset: true")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime.event_bus.emit(kind="system", tool="tool_controls", outcome="info", risk="low",
+                               summary=f"工具预设已切换为 {payload['profile']}，已清除单项覆写" if "profile" in payload else "工具开关已更新",
+                               detail=json.dumps(payload, ensure_ascii=False))
+        runtime._notify_status()
+        return JSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/local/events")
     async def api_local_events(request: Request):

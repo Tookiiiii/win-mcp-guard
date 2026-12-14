@@ -77,6 +77,7 @@ native_tools:
   tool_profile: "full"
   # 额外禁用的单个工具名列表（如 ["gui_action", "browser_open"]）
   disabled_tools: []
+  # 控制台运行时热开关的覆写默认保存在 `state/tools_state.json`（随 `oauth.state_dir` 配置），不会改写 config.local.yaml。
   # Optional explicit Python executable for `run_python`. Leave null to auto-detect the host Python (skipping Guard's .venv & WindowsApps stub).
   python_executable: null
   # Isolated directory for Playwright persistent work profiles (`browser_open(profile=...)`), completely separate from daily Chrome/Edge.

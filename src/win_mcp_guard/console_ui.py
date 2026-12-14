@@ -187,7 +187,7 @@ _CONSOLE_HTML = r"""<!doctype html>
       outline-offset: 2px;
     }
 
-    .tabular {
+    .tabular, .topbar-status-text, .tool-tag, .toast-msg, .activity-detail, .step-note {
       font-variant-numeric: tabular-nums;
     }
 
@@ -202,7 +202,10 @@ _CONSOLE_HTML = r"""<!doctype html>
     }
 
     .sidebar-backdrop {
-      display: none;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      touch-action: none;
       position: fixed;
       inset: 0;
       background: rgba(0, 0, 0, 0.48);
@@ -212,23 +215,81 @@ _CONSOLE_HTML = r"""<!doctype html>
     .sidebar {
       width: var(--sidebar-width);
       flex: 0 0 var(--sidebar-width);
+      min-width: 0;
       height: 100%;
+      padding: 0;
+      overflow: hidden;
+      position: relative;
       background: var(--bg-sidebar);
-      border-right: 1px solid var(--border-subtle);
+      border-right-color: var(--border-subtle);
+      z-index: 40;
+    }
+
+    .sidebar::after {
+      content: "";
+      position: absolute;
+      inset: 0 0 0 auto;
+      border-right: 1px solid;
+      border-right-color: inherit;
+      pointer-events: none;
+    }
+
+    .sidebar-inner {
+      width: var(--sidebar-width);
+      min-width: var(--sidebar-width);
+      height: 100%;
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
       display: flex;
       flex-direction: column;
       padding: 14px 12px 12px;
-      z-index: 40;
-      transition: transform 200ms var(--ease-out), width 200ms var(--ease-out), padding 200ms var(--ease-out);
     }
 
-    .app-shell.sidebar-collapsed .sidebar {
-      width: 0;
-      flex-basis: 0;
-      padding-left: 0;
-      padding-right: 0;
-      border-right-color: transparent;
-      overflow: hidden;
+    @media (width > 760px) {
+      .sidebar-collapsed .sidebar {
+        width: 0;
+        flex-basis: 0;
+        border-right-color: transparent;
+      }
+      .sidebar-collapsed .sidebar-inner { opacity: 0; }
+      .app-shell:not(.sidebar-collapsed) .expand-sidebar-btn {
+        width: 0;
+        margin-right: -8px;
+        opacity: 0;
+        pointer-events: none;
+      }
+    }
+
+    @media (width > 760px) and (prefers-reduced-motion: no-preference) {
+      .app-shell .sidebar {
+        transition: flex-basis 260ms, width 260ms, border-right-color 260ms, background-color 180ms;
+        transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .sidebar-collapsed .sidebar {
+        transition-duration: 190ms;
+        transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+      }
+      .sidebar-inner { transition: opacity 190ms ease-out 30ms; }
+      .sidebar-entering .sidebar-inner {
+        animation: sidebar-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      @keyframes sidebar-in {
+        from { transform: translateX(-16px); }
+        to { transform: translateX(0); }
+      }
+      .sidebar-collapsed .sidebar-inner {
+        transform: translateX(-12px);
+        transition: transform 130ms ease-in, opacity 130ms ease-in;
+      }
+      .app-shell .expand-sidebar-btn {
+        transition: width 190ms var(--ease-out), margin-right 190ms var(--ease-out),
+          opacity 150ms ease-out 30ms, transform 190ms var(--ease-out), background-color 160ms, color 160ms;
+      }
+      .app-shell:not(.sidebar-collapsed) .expand-sidebar-btn {
+        transform: scale(0.8);
+        transition-delay: 0s;
+      }
     }
 
     .sidebar-top {
@@ -297,6 +358,7 @@ _CONSOLE_HTML = r"""<!doctype html>
     }
 
     .nav-item {
+      position: relative;
       width: 100%;
       display: flex;
       align-items: center;
@@ -309,6 +371,18 @@ _CONSOLE_HTML = r"""<!doctype html>
       text-align: left;
       transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
     }
+
+    .nav-item::before {
+      content: "";
+      position: absolute;
+      left: 3px;
+      width: 3px;
+      height: 18px;
+      border-radius: 3px;
+      background: currentColor;
+      opacity: 0;
+    }
+    .nav-item.active::before { opacity: 1; color: var(--accent); }
 
     .nav-item svg {
       width: 18px;
@@ -650,12 +724,11 @@ _CONSOLE_HTML = r"""<!doctype html>
     }
 
     .expand-sidebar-btn {
-      display: none;
+      flex-shrink: 0;
+      overflow: hidden;
     }
 
-    .app-shell.sidebar-collapsed .expand-sidebar-btn {
-      display: inline-flex;
-    }
+    .expand-sidebar-btn svg { flex-shrink: 0; }
 
     .topbar-status-text {
       font-size: var(--text-sm);
@@ -984,9 +1057,8 @@ _CONSOLE_HTML = r"""<!doctype html>
       transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
     }
 
-    .send-circle:hover {
+    .send-circle:enabled:hover {
       opacity: 0.9;
-      transform: translateY(-1px);
     }
 
     .send-circle svg {
@@ -1024,11 +1096,18 @@ _CONSOLE_HTML = r"""<!doctype html>
       color: var(--text-primary);
     }
 
-    .seg-btn.active {
+    .segmented-control, .mode-mini-seg { position: relative; isolation: isolate; }
+    .seg-indicator {
+      position: absolute;
+      top: 0;
+      left: 0;
+      z-index: -1;
+      pointer-events: none;
+      border-radius: 999px;
       background: var(--bg-segment-active);
-      color: var(--text-primary);
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
     }
+    .seg-btn.active { color: var(--text-primary); }
 
     .idle-suggestions {
       margin-top: 30px;
@@ -1337,9 +1416,7 @@ _CONSOLE_HTML = r"""<!doctype html>
     }
 
     .mode-mini-btn.active {
-      background: var(--bg-segment-active);
       color: var(--text-primary);
-      font-weight: 500;
     }
 
     .timeline-meta {
@@ -1514,6 +1591,174 @@ _CONSOLE_HTML = r"""<!doctype html>
       font-size: var(--text-body);
       color: var(--text-secondary);
       max-width: 65ch;
+    }
+
+    .tool-group-wrap {
+      position: relative;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      background: var(--bg-surface);
+      margin-top: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    #toolsSummary, .tool-group-count {
+      padding: 3px 9px;
+      border-radius: 999px;
+      background-color: var(--bg-active-pill);
+      color: var(--text-secondary);
+      font-size: var(--text-sm);
+      font-variant-numeric: tabular-nums;
+    }
+
+    #toolsSummary { margin-inline-end: auto; }
+    #toolsSummary:empty { visibility: hidden; }
+    .tool-group-count { white-space: nowrap; }
+    .tool-group-summary {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 54px;
+      padding: 10px 14px;
+      padding-inline-end: 76px;
+      list-style: none;
+      cursor: pointer;
+      border-radius: 15px;
+    }
+    .tool-group-summary::-webkit-details-marker { display: none; }
+    .tool-group-title { font-weight: 600; flex: 0 1 auto; }
+    .tool-chevron { flex: none; rotate: -90deg; color: var(--text-secondary); }
+    details[open] .tool-chevron { rotate: 0deg; }
+    details.tool-group::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+    details.tool-group:not([open])::details-content { block-size: 0; }
+
+    .tool-row {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 10px 12px 10px 16px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .tool-row:last-child { border-radius: 0 0 15px 15px; }
+    .tool-row:hover { background-color: var(--bg-hover); border-color: var(--border-strong); }
+    .tool-info { flex: 1; min-width: 0; }
+    .tool-row[data-enabled="false"] .tool-info code { opacity: .72; }
+    .tool-info code { font: 600 var(--text-body) var(--font-mono); transition: opacity 160ms ease-out; }
+    .tool-info p {
+      margin: 4px 0 0;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+    }
+
+    .tool-tag {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-active-pill);
+    }
+
+    .tool-tag.source { color: var(--accent); background: var(--accent-soft); }
+    html[data-theme="light"] .tool-tag.source { color: #1557b0; background: #edf5ff; }
+    .tool-tag.danger { color: var(--status-danger); background: var(--status-danger-soft); }
+    #toolsWarnings:not(:empty) {
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--status-warn-soft);
+      color: var(--status-warn);
+      white-space: pre-line;
+    }
+    html[data-theme="light"] #toolsWarnings:not(:empty) { color: #8a4b08; }
+
+    #toolControls :is(.tool-row, summary, .tool-track, .tool-thumb, .tool-tag) {
+      transition: background-color 160ms ease-out, border-color 160ms ease-out,
+                  color 160ms ease-out, box-shadow 160ms ease-out;
+    }
+    #toolControls .inline-form > button { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
+    #toolControls :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    #toolControls :is(button, summary):focus:not(:focus-visible) { outline: none; }
+    .tool-group-summary:hover { color: var(--accent); background-color: var(--bg-hover); }
+    .tool-group-switch {
+      position: absolute;
+      inset-inline-end: 12px;
+      inset-block-start: 5px;
+    }
+    .tool-switch, .tool-group-switch {
+      display: grid;
+      place-items: center;
+      padding: 0;
+      width: 46px;
+      height: 44px;
+      flex: none;
+      border-radius: 12px;
+    }
+    .tool-track {
+      display: block;
+      width: 42px;
+      height: 24px;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--text-muted);
+    }
+
+    .tool-thumb {
+      display: grid;
+      place-items: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--bg-surface);
+      box-shadow: 0 1px 3px rgba(0,0,0,.22);
+      translate: 0;
+    }
+    [aria-checked="true"] .tool-track { background-color: var(--accent); }
+    [aria-checked="true"] .tool-thumb { translate: 18px; }
+    [aria-checked="mixed"] .tool-track {
+      background-color: var(--status-info);
+      background-color: color-mix(in srgb, var(--accent) 48%, var(--text-muted));
+    }
+    [aria-checked="mixed"] .tool-thumb { translate: 9px; }
+    [aria-checked="mixed"] .tool-thumb::after {
+      content: "";
+      width: 10px;
+      height: 2px;
+      border-radius: 2px;
+      background-color: var(--accent);
+    }
+    #toolControls button:is(:disabled, [aria-disabled="true"]) { cursor: not-allowed; }
+    #toolControls .inline-form > button:is(:disabled, [aria-disabled="true"]) { opacity: .6; }
+    #toolControls .inline-form > button:enabled:not([aria-disabled="true"]):hover,
+    #toolControls button:enabled:hover .tool-track { box-shadow: 0 0 0 4px var(--accent-soft); }
+    #toolControls button.is-pending { cursor: progress; }
+    #toolControls button.is-pending .tool-track, #toolControls .inline-form > button.is-pending {
+      box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--accent-soft);
+    }
+    .tool-row.is-pending { border-color: var(--accent-soft); }
+
+    @media (prefers-reduced-motion: no-preference) {
+      details.tool-group::details-content {
+        transition: block-size, content-visibility, display;
+        transition-duration: 240ms;
+        transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+        transition-behavior: allow-discrete;
+      }
+      .tool-chevron { transition: rotate 220ms var(--ease-out); }
+      #toolControls .tool-thumb {
+        transition: translate 280ms ease-out, scale 150ms ease-out, background-color 160ms ease-out;
+        transition-timing-function: ease-out;
+        transition-timing-function: linear(0, 0.42 14%, 1.07 38%, 0.98 62%, 1.01 82%, 1), ease-out, ease-out;
+      }
+      #toolControls button:enabled:active .tool-thumb { scale: 1.08 .91; }
+      @keyframes tool-count-flash {
+        35% { background-color: var(--accent-soft); color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+      }
+      #toolControls .count-flash { animation: tool-count-flash 320ms ease-out forwards; }
     }
 
     .dir-list {
@@ -1721,6 +1966,80 @@ _CONSOLE_HTML = r"""<!doctype html>
       box-shadow: var(--shadow-popover);
     }
 
+    button:not(.tool-switch, .tool-group-switch) {
+      transition: color 150ms, background-color 150ms, border-color 150ms, box-shadow 150ms,
+                  opacity 150ms, scale 150ms var(--ease-out);
+    }
+    button:focus:not(:focus-visible) { outline: none; }
+    button:focus-visible { outline-offset: 3px; }
+    .task-row:focus-visible { outline-offset: -2px; }
+    button.copy-button:where(:not(.suggestion-row)) { display: inline-flex; align-items: center; gap: 6px; }
+    .copy-icons { display: grid; flex: none; }
+    .copy-icons svg { grid-area: 1 / 1; transition: opacity 150ms; }
+    :where(.copy-icons) svg { width: 16px; height: 16px; }
+    .copy-check, [data-copied] .copy-icons svg:first-child { opacity: 0; }
+    [data-copied] .copy-check { opacity: 1; color: inherit; }
+    button[data-copied] { color: var(--status-ok); background: var(--status-ok-soft); }
+    html[data-theme="light"] button[data-copied] { color: #096343; }
+    button[data-failed] { color: var(--status-danger); background: var(--status-danger-soft); }
+    .theme-switching, .theme-switching :where(body, .app-shell, .main-stage, .tool-group-wrap,
+        .chat-bubble, .kv-row, .dir-row, .code-editor, .code-surface, .capsule-composer, .text-input,
+        .segmented-control, .mode-mini-seg, .section-desc, .sheet-sub, .topbar-status-text, .task-title,
+        .task-focus-line, .col-heading, .timeline-msg, .activity-summary, .approval-card, .modal-dialog) {
+      transition: background-color 180ms, color 180ms, border-color 180ms, box-shadow 180ms;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      button:enabled:not([aria-disabled="true"], .tool-switch, .tool-group-switch):active { scale: 0.97; }
+      .nav-item::before { scale: 1 0; transition: scale 180ms var(--ease-out), opacity 150ms; }
+      .nav-item.active::before { scale: 1 1; }
+      .seg-indicator[data-ready] {
+        transition: transform 280ms, width 280ms;
+        transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+        transition-timing-function: linear(0, .45 14%, .85 30%, 1.025 52%, .997 78%, 1);
+      }
+      .view-panel.active, .pause-banner.open, .approval-tray:not(:empty) {
+        transition: opacity 180ms var(--ease-out), translate 180ms var(--ease-out);
+      }
+      .pause-banner[data-closing], .approval-tray[data-closing] {
+        opacity: 0;
+        translate: 0 -5px;
+      }
+      :is(.pause-banner, .approval-tray)[data-discrete][data-closing] {
+        display: none;
+        transition-property: opacity, translate, display;
+        transition-behavior: allow-discrete;
+      }
+      .modal-backdrop {
+        transition: opacity 180ms ease-out;
+      }
+      .modal-backdrop[data-discrete][data-closing] {
+        display: none;
+        transition: opacity 140ms ease-out, display 140ms;
+        transition-behavior: allow-discrete;
+      }
+      .toast-msg, .modal-dialog {
+        transition: opacity 180ms ease-out, translate 220ms var(--ease-out), scale 220ms var(--ease-out);
+      }
+      .toast-msg[data-closing], .modal-backdrop[data-closing], .modal-backdrop[data-closing] .modal-dialog {
+        opacity: 0;
+        transition-duration: 140ms;
+      }
+      .toast-msg[data-closing], .modal-backdrop[data-closing] .modal-dialog { translate: 0 4px; scale: .98; }
+      @starting-style {
+        .view-panel.active { opacity: 0; translate: 0 6px; }
+        .pause-banner.open, .approval-tray:not(:empty) { opacity: 0; translate: 0 -5px; }
+        .toast-msg { opacity: 0; translate: 0 10px; scale: 0.97; }
+        .modal-backdrop.open { opacity: 0; }
+        .modal-backdrop.open .modal-dialog { opacity: 0; translate: 0 8px; scale: 0.96; }
+      }
+      #themeIcon { transition: rotate 240ms var(--ease-out), scale 240ms var(--ease-out); }
+      html[data-theme="light"] #themeIcon { rotate: -24deg; scale: .92; }
+      .copy-icons svg { transition: opacity 150ms, scale 220ms cubic-bezier(.2, 1.45, .4, 1); }
+      .copy-check, [data-copied] .copy-icons svg:first-child { scale: .65; }
+      [data-copied] .copy-check { scale: 1; }
+    }
+
     /* ---------- Responsive ---------- */
 
     @media (max-width: 900px) {
@@ -1745,23 +2064,39 @@ _CONSOLE_HTML = r"""<!doctype html>
 
     @media (max-width: 760px) {
       .sidebar {
+        --sidebar-width: 272px;
         position: fixed;
         top: 0;
         left: 0;
         bottom: 0;
         transform: translateX(-100%);
-        width: 272px !important;
-        flex-basis: auto !important;
-        padding: 14px 12px 12px !important;
+        visibility: hidden;
+        box-shadow: 6px 0 28px rgba(0, 0, 0, 0.2);
       }
       .app-shell.mobile-drawer-open .sidebar {
         transform: translateX(0);
+        visibility: visible;
       }
       .app-shell.mobile-drawer-open .sidebar-backdrop {
-        display: block;
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
       }
-      .expand-sidebar-btn {
-        display: inline-flex !important;
+      .mobile-drawer-open :is(.stage-body, .task-columns, .task-col) {
+        overflow: hidden;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .sidebar {
+          transition: transform 180ms cubic-bezier(0.4, 0, 0.2, 1), visibility 0s 180ms,
+            box-shadow 180ms ease-in, background-color 180ms;
+          box-shadow: none;
+        }
+        .mobile-drawer-open .sidebar {
+          transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 260ms ease-out, background-color 180ms;
+          box-shadow: 6px 0 28px rgba(0, 0, 0, 0.2);
+        }
+        .sidebar-backdrop { transition: opacity 170ms ease-in, visibility 0s 170ms; }
+        .mobile-drawer-open .sidebar-backdrop { transition: opacity 240ms ease-out; }
       }
       .stage-topbar {
         padding: 0 14px;
@@ -1779,8 +2114,8 @@ _CONSOLE_HTML = r"""<!doctype html>
 
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
-        transition-duration: 0.01ms !important;
-        animation-duration: 0.01ms !important;
+        transition: none !important;
+        animation: none !important;
       }
     }
   </style>
@@ -1789,7 +2124,8 @@ _CONSOLE_HTML = r"""<!doctype html>
   <div class="app-shell" id="appShell">
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 
-    <aside class="sidebar" aria-label="主导航">
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="sidebar-inner">
       <div class="sidebar-top">
         <div class="brand">
           <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
@@ -1811,17 +2147,17 @@ _CONSOLE_HTML = r"""<!doctype html>
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
             </svg>
           </button>
-          <button class="icon-btn" id="collapseSidebarBtn" title="收起侧栏" aria-label="收起侧栏">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <button class="icon-btn" id="collapseSidebarBtn" title="收起侧栏" aria-label="收起侧栏" aria-controls="sidebar" aria-expanded="true">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="4" width="18" height="16" rx="3"></rect>
-              <path d="M9 4v16"></path>
+              <path d="M9 4v16M16.5 9l-3 3 3 3"></path>
             </svg>
           </button>
         </div>
       </div>
 
       <nav class="nav-list">
-        <button class="nav-item active" data-view="workspace" id="navWorkspace">
+        <button class="nav-item active" data-view="workspace" id="navWorkspace" aria-current="page">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 20h9"></path>
             <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path>
@@ -1896,15 +2232,16 @@ _CONSOLE_HTML = r"""<!doctype html>
           <button class="quit-pill" id="shutdownAppBtn" type="button" title="彻底停止 WinMCP Guard、隧道与托盘并关闭窗口" style="display:none;">退出</button>
         </div>
       </div>
+      </div>
     </aside>
 
     <main class="main-stage">
       <header class="stage-topbar">
         <div class="topbar-left">
-          <button class="icon-btn expand-sidebar-btn" id="expandSidebarBtn" title="展开侧栏" aria-label="展开侧栏">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <button class="icon-btn expand-sidebar-btn" id="expandSidebarBtn" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar" aria-expanded="true" inert>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="4" width="18" height="16" rx="3"></rect>
-              <path d="M9 4v16"></path>
+              <path d="M9 4v16M13.5 9l3 3-3 3"></path>
             </svg>
           </button>
           <span class="status-dot active" id="topbarDot"></span>
@@ -1986,7 +2323,7 @@ _CONSOLE_HTML = r"""<!doctype html>
             </div>
 
             <div class="idle-mode-wrap">
-              <div class="segmented-control" role="radiogroup" aria-label="安全护栏模式" id="idleModeSegment">
+              <div class="segmented-control" role="group" aria-label="安全护栏模式" id="idleModeSegment">
                 <button class="seg-btn" data-mode="turbo" type="button">极速 Turbo</button>
                 <button class="seg-btn" data-mode="guarded_workspace" type="button">白名单护栏</button>
                 <button class="seg-btn" data-mode="strict_readonly" type="button">仅只读</button>
@@ -2077,7 +2414,7 @@ _CONSOLE_HTML = r"""<!doctype html>
                 ></textarea>
                 <div class="capsule-toolbar">
                   <div class="capsule-tools-left">
-                    <div class="mode-mini-seg" id="chatModeSegment" role="radiogroup" aria-label="发话模式">
+                    <div class="mode-mini-seg" id="chatModeSegment" role="group" aria-label="发话模式">
                       <button class="mode-mini-btn active" data-chat-mode="auto" type="button">必回对话</button>
                       <button class="mode-mini-btn" data-chat-mode="whisper" type="button">静默附带</button>
                     </div>
@@ -2131,7 +2468,7 @@ _CONSOLE_HTML = r"""<!doctype html>
             <div class="section-block">
               <h2 class="section-h2">实时切换护栏模式</h2>
               <div>
-                <div class="segmented-control" id="accessModeSegment">
+                <div class="segmented-control" id="accessModeSegment" role="group" aria-label="安全护栏模式">
                   <button class="seg-btn" data-mode="turbo" type="button">极速 Turbo</button>
                   <button class="seg-btn" data-mode="guarded_workspace" type="button">白名单护栏</button>
                   <button class="seg-btn" data-mode="strict_readonly" type="button">仅只读</button>
@@ -2158,6 +2495,41 @@ _CONSOLE_HTML = r"""<!doctype html>
               <p class="section-desc">来自本地配置文件，启动时自动生效。</p>
               <div class="dir-list" id="permanentDirsList"></div>
             </div>
+
+            <section class="section-block" id="toolControls" aria-labelledby="toolsTitle">
+              <div class="inline-form">
+                <h2 class="section-h2" id="toolsTitle">工具开关</h2>
+                <div class="segmented-control" id="toolsProfile" role="group" aria-label="工具预设档位">
+                  <button class="seg-btn" type="button" data-tool-profile="full" aria-pressed="false" title="完整 (full)：全部可用工具" disabled>完整</button>
+                  <button class="seg-btn" type="button" data-tool-profile="dev" aria-pressed="false" title="开发 (dev)：精简档加目录、补丁、Git、后台任务和 Everything" disabled>开发</button>
+                  <button class="seg-btn" type="button" data-tool-profile="minimal" aria-pressed="false" title="精简 (minimal)：基础文件操作、命令脚本和任务协作" disabled>精简</button>
+                </div>
+                <span id="toolsSummary" role="status"></span>
+                <button class="btn-secondary" id="enableAllToolsBtn" type="button" disabled>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 12 5 5L17 7m-5 9 2 2 8-9"/></svg>
+                  全部启用
+                </button>
+                <button class="ghost-action" id="resetToolsBtn" type="button" aria-disabled="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
+                  恢复默认
+                </button>
+              </div>
+              <p class="section-desc">切换预设会清除所有单项覆写，包括上游工具。禁用后立即拦截调用；网页端 Gemini 需重连或新开会话刷新可见列表。</p>
+              <div id="toolsWarnings" role="status"></div>
+              <div id="toolGroups"></div>
+              <template id="toolGroupTemplate">
+                <div class="tool-group-wrap">
+                  <button class="tool-group-switch" type="button" role="checkbox"></button>
+                  <details class="tool-group" open>
+                    <summary class="tool-group-summary">
+                      <svg class="tool-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                      <span class="tool-group-title"></span>
+                      <span class="tool-group-count"></span>
+                    </summary>
+                  </details>
+                </div>
+              </template>
+            </section>
           </div>
         </section>
 
@@ -2246,7 +2618,7 @@ _CONSOLE_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+  <div class="toast-host" id="toastHost" role="log" aria-live="polite" aria-relevant="additions"></div>
 
   <script>
     (() => {
@@ -2290,15 +2662,61 @@ _CONSOLE_HTML = r"""<!doctype html>
           .replace(/"/g, "&quot;");
       }
 
+      function canTransitionDisplay() {
+        if (!window.CSS?.supports("transition-behavior", "allow-discrete")) return false;
+        const probe = document.createElement("div");
+        probe.style.cssText = "position:fixed;visibility:hidden;transition:display 1s allow-discrete";
+        document.body.append(probe);
+        try {
+          void probe.offsetWidth;
+          probe.style.display = "none";
+          return getComputedStyle(probe).display !== "none";
+        } finally {
+          probe.remove();
+        }
+      }
+
+      async function playExit(el) {
+        el.setAttribute("data-closing", "");
+        const animations = el.getAnimations?.({ subtree: true }) || [];
+        if (!animations.length) return;
+        let timer;
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, 300); });
+        await Promise.race([Promise.allSettled(animations.map(animation => animation.finished)), timeout]);
+        clearTimeout(timer);
+      }
+
+      const bannerExits = new WeakMap();
+      async function setBannerVisible(el, visible) {
+        if (visible) {
+          bannerExits.delete(el);
+          el.removeAttribute("data-closing");
+          el.inert = false;
+          el.classList.add("open");
+          return;
+        }
+        if (!el.classList.contains("open") || bannerExits.has(el)) return;
+        el.inert = true;
+        const exit = playExit(el);
+        bannerExits.set(el, exit);
+        await exit;
+        if (bannerExits.get(el) !== exit) return;
+        bannerExits.delete(el);
+        el.classList.remove("open");
+        if (el === $("approvalTray")) el.replaceChildren();
+        el.removeAttribute("data-closing");
+        el.inert = false;
+      }
+
       function toast(msg) {
         const host = $("toastHost");
         const el = document.createElement("div");
         el.className = "toast-msg";
         el.textContent = msg;
         host.appendChild(el);
-        setTimeout(() => {
-          el.style.opacity = "0";
-          setTimeout(() => el.remove(), 220);
+        setTimeout(async () => {
+          await playExit(el);
+          el.remove();
         }, 2200);
       }
 
@@ -2319,24 +2737,72 @@ _CONSOLE_HTML = r"""<!doctype html>
         return res.json();
       }
 
-      async function copyText(text, label) {
-        if (!text) {
-          toast("没有可复制的内容");
-          return;
+      const copyTimers = new WeakMap();
+      function copyFeedback(button, success, message) {
+        const attribute = success ? "data-copied" : "data-failed";
+        const repeated = button.hasAttribute(attribute);
+        clearTimeout(copyTimers.get(button));
+        const reset = () => {
+          button.removeAttribute("data-copied");
+          button.removeAttribute("data-failed");
+          copyTimers.delete(button);
+        };
+        reset();
+        button.setAttribute(attribute, "");
+        const icons = button.querySelector(".copy-icons");
+        icons.getAnimations?.().forEach(animation => animation.cancel());
+        if (repeated && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+          icons.animate?.([{ scale: .8 }, { scale: 1.08 }, { scale: 1 }], { duration: 220, easing: "ease-out" });
         }
+        copyTimers.set(button, setTimeout(reset, 1800));
+        toast(message);
+      }
+
+      async function copyText(text) {
         try {
           await navigator.clipboard.writeText(text);
-          toast("已复制" + label);
         } catch (_) {
+          const previous = document.activeElement;
           const ta = document.createElement("textarea");
           ta.value = text;
           ta.style.position = "fixed";
           ta.style.opacity = "0";
           document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          ta.remove();
-          toast("已复制" + label);
+          try {
+            ta.select();
+            if (!document.execCommand("copy")) throw new Error("复制失败");
+          } finally {
+            ta.remove();
+            previous?.focus({ preventScroll: true });
+          }
+        }
+      }
+
+      function bindCopy(ids, label, readText) {
+        for (const id of ids) {
+          const button = $(id);
+          button.classList.add("copy-button");
+          const icons = document.createElement("span");
+          icons.className = "copy-icons";
+          icons.setAttribute("aria-hidden", "true");
+          icons.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 15H3V3h12v2"/></svg>' +
+            '<svg class="copy-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>';
+          const original = button.querySelector("svg");
+          if (original) icons.firstElementChild.replaceWith(original);
+          button.prepend(icons);
+          let latest = 0;
+          button.addEventListener("click", async () => {
+            const attempt = ++latest;
+            try {
+              const text = await readText();
+              if (attempt !== latest) return;
+              if (!text) return copyFeedback(button, false, "没有可复制的内容");
+              await copyText(text);
+              if (attempt === latest) copyFeedback(button, true, "已复制" + label);
+            } catch (_) {
+              if (attempt === latest) copyFeedback(button, false, "复制" + label + "失败，请重试");
+            }
+          });
         }
       }
 
@@ -2352,12 +2818,57 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
       }
 
+      function alignSegment(segment, animate = false) {
+        const indicator = segment.querySelector(".seg-indicator");
+        const active = segment.querySelector("button.active");
+        if (!active?.offsetWidth) {
+          indicator.removeAttribute("data-ready");
+          indicator.hidden = true;
+          return;
+        }
+        const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = active;
+        indicator.toggleAttribute("data-ready", animate && !indicator.hidden);
+        indicator.hidden = false;
+        indicator.style.width = offsetWidth + "px";
+        indicator.style.height = offsetHeight + "px";
+        indicator.style.transform = `translateX(${offsetLeft}px) translateY(${offsetTop}px)`;
+      }
+
+      const segments = document.querySelectorAll(".segmented-control, .mode-mini-seg");
+      const segmentObserver = window.ResizeObserver && new ResizeObserver(entries => {
+        for (const entry of entries) alignSegment(entry.target);
+      });
+      for (const segment of segments) {
+        const indicator = document.createElement("span");
+        indicator.className = "seg-indicator";
+        indicator.setAttribute("aria-hidden", "true");
+        indicator.hidden = true;
+        segment.prepend(indicator);
+        segmentObserver?.observe(segment);
+        alignSegment(segment);
+      }
+      if (!segmentObserver) window.addEventListener("resize", () => segments.forEach(segment => alignSegment(segment)));
+
+      function selectSegment(segment, key, value) {
+        if (segment.dataset.selected === value) return;
+        segment.dataset.selected = value;
+        for (const button of segment.querySelectorAll("button")) {
+          const selected = button.dataset[key] === value;
+          button.classList.toggle("active", selected);
+          button.setAttribute("aria-pressed", String(selected));
+        }
+        alignSegment(segment, true);
+      }
+      selectSegment($("chatModeSegment"), "chatMode", state.chatMode);
+      selectSegment($("activityFilterSegment"), "filter", state.activityFilter);
+
       function setView(viewName) {
         state.currentView = viewName;
         document.querySelectorAll(".nav-item").forEach((btn) => {
           btn.classList.toggle("active", btn.dataset.view === viewName);
+          if (btn.dataset.view === viewName) btn.setAttribute("aria-current", "page");
+          else btn.removeAttribute("aria-current");
         });
-        document.querySelectorAll(".view-panel").forEach((p) => p.classList.remove("active"));
         const map = {
           workspace: "viewWorkspace",
           activity: "viewActivity",
@@ -2365,8 +2876,10 @@ _CONSOLE_HTML = r"""<!doctype html>
           connect: "viewConnect",
         };
         const target = $(map[viewName] || "viewWorkspace");
-        if (target) target.classList.add("active");
-        $("appShell").classList.remove("mobile-drawer-open");
+        document.querySelectorAll(".view-panel").forEach(panel => panel.classList.toggle("active", panel === target));
+        target.querySelectorAll(".segmented-control, .mode-mini-seg").forEach(segment => alignSegment(segment));
+        if (viewName === "access") refreshTools();
+        closeDrawer();
       }
 
       function renderGuardChrome() {
@@ -2393,7 +2906,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
 
         const isPaused = !!state.control.ai_paused;
-        $("pauseBanner").classList.toggle("open", isPaused);
+        setBannerVisible($("pauseBanner"), isPaused);
         if (isPaused) {
           $("pauseBannerReason").textContent = state.control.pause_reason
             ? "叫停说明：" + state.control.pause_reason + "（已锁定执行工具，等待 Gemini 回复及你点击恢复）"
@@ -2414,9 +2927,8 @@ _CONSOLE_HTML = r"""<!doctype html>
         $("closeBehaviorBtn").classList.toggle("active", exitOnClose);
         $("closeBehaviorText").textContent = exitOnClose ? "关窗自动停止服务" : "关窗最小化到托盘";
 
-        document.querySelectorAll("#idleModeSegment .seg-btn, #accessModeSegment .seg-btn").forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.mode === g.policy_mode);
-        });
+        selectSegment($("idleModeSegment"), "mode", g.policy_mode);
+        selectSegment($("accessModeSegment"), "mode", g.policy_mode);
 
         $("connectMcpUrl").textContent = g.mcp_url || g.listen;
         $("connectSpillMeta").textContent =
@@ -2442,10 +2954,8 @@ _CONSOLE_HTML = r"""<!doctype html>
       function renderApprovals() {
         const tray = $("approvalTray");
         const list = (state.guard && state.guard.pending_approvals) || [];
-        if (!list.length) {
-          tray.innerHTML = "";
-          return;
-        }
+        setBannerVisible(tray, list.length > 0);
+        if (!list.length) return;
         tray.innerHTML = list.map((req) => {
           const dirBtn = req.grant_dir_candidate && req.risk !== "critical"
             ? '<button class="btn-secondary" data-apr-id="' + esc(req.request_id) + '" data-outcome="allow_dir_session" type="button">本会话放行目录</button>'
@@ -2519,8 +3029,10 @@ _CONSOLE_HTML = r"""<!doctype html>
       function renderWorkspace() {
         const task = state.activeTask;
         const showTask = !!(task && !state.forceIdle);
+        const changed = ($("taskWorkspace").style.display === "flex") !== showTask;
         $("idleStage").style.display = showTask ? "none" : "flex";
         $("taskWorkspace").style.display = showTask ? "flex" : "none";
+        if (changed) alignSegment($(showTask ? "chatModeSegment" : "idleModeSegment"));
         if (!showTask) return;
 
         $("activeTaskTitle").textContent = task.title;
@@ -2693,6 +3205,237 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
       }
 
+      const toolSources = new Map([
+        ["profile", "Profile 关闭"], ["config", "配置禁用"], ["ui", "UI 覆写"], ["missing_dep", "缺依赖"],
+      ]);
+      const toolList = value => Array.isArray(value) ? value.filter(Boolean) : [];
+      const schemaSize = bytes => ((Number(bytes) || 0) / 1024).toFixed(1) + " KB";
+
+      function toolElement(tag, className, text = "") {
+        const element = document.createElement(tag);
+        element.className = className;
+        element.textContent = text;
+        return element;
+      }
+
+      function setToolText(element, text) {
+        if (element.textContent !== text) element.textContent = text;
+      }
+
+      function updateToolCount(element, text) {
+        if (element.textContent === text) return;
+        if (element.textContent && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+          const pulse = element.getAnimations?.().find(animation => animation.animationName === "tool-count-flash");
+          if (pulse) {
+            pulse.currentTime = 0;
+            pulse.play();
+          } else element.classList.add("count-flash");
+        }
+        element.textContent = text;
+      }
+
+      function addToolTrack(button) {
+        const track = toolElement("span", "tool-track");
+        track.setAttribute("aria-hidden", "true");
+        track.append(toolElement("span", "tool-thumb"));
+        button.append(track);
+      }
+
+      function updateToolSwitch(button, checked, pending) {
+        button.setAttribute("aria-checked", checked);
+        button.dataset.state = checked;
+        button.classList.toggle("is-pending", pending);
+        button.setAttribute("aria-busy", String(pending));
+      }
+
+      function toolRow(name) {
+        const row = toolElement("div", "tool-row");
+        const info = toolElement("div", "tool-info");
+        const tags = toolElement("div", "inline-form");
+        const size = toolElement("span", "tool-tag");
+        const readOnly = toolElement("span", "tool-tag", "只读");
+        const danger = toolElement("span", "tool-tag danger", "高危");
+        const source = toolElement("span", "tool-tag source");
+        const description = toolElement("p", "");
+        const hints = toolElement("p", "");
+        tags.append(toolElement("code", "", name), size, readOnly, danger, source);
+        info.append(tags, description, hints);
+        const toggle = toolElement("button", "tool-switch");
+        toggle.type = "button";
+        toggle.setAttribute("role", "switch");
+        toggle.setAttribute("aria-label", name);
+        addToolTrack(toggle);
+        toggle.onclick = () => refreshTools({ name, enabled: toggle.dataset.state !== "true" }, toggle);
+        row.append(info, toggle);
+        return { row, size, readOnly, danger, source, description, hints, toggle };
+      }
+
+      function updateToolRow(view, tool) {
+        const pending = pendingTools.has(tool.name);
+        const enabled = tool.available === true && (pendingTools.get(tool.name) ?? !!tool.enabled);
+        view.row.dataset.enabled = String(enabled);
+        view.row.classList.toggle("is-pending", pending);
+        updateToolSwitch(view.toggle, String(enabled), pending);
+        view.toggle.disabled = tool.available !== true;
+        view.toggle.title = tool.unavailable_reason || tool.name;
+        setToolText(view.size, schemaSize(tool.schema_bytes));
+        view.readOnly.hidden = !tool.read_only;
+        view.danger.hidden = !tool.destructive;
+        setToolText(view.source, toolSources.get(tool.source) || "");
+        view.source.hidden = !view.source.textContent;
+        setToolText(view.description, tool.description || "");
+        view.description.hidden = !tool.description;
+        const hints = tool.hints || {};
+        const notes = Array.isArray(hints) ? toolList(hints) : Object.entries(hints)
+          .filter(([key, value]) => !["readOnlyHint", "destructiveHint"].includes(key) && value != null)
+          .map(([key, value]) => `${key}: ${value}`);
+        if (tool.unavailable_reason) notes.push(tool.unavailable_reason);
+        setToolText(view.hints, notes.join(" · "));
+        view.hints.hidden = !notes.length;
+        return enabled;
+      }
+
+      function createToolGroup() {
+        const wrap = $("toolGroupTemplate").content.firstElementChild.cloneNode(true);
+        const toggle = wrap.querySelector(".tool-group-switch");
+        addToolTrack(toggle);
+        return { wrap, toggle, details: wrap.querySelector("details.tool-group"), rows: new Map(),
+          title: wrap.querySelector(".tool-group-title"), count: wrap.querySelector(".tool-group-count") };
+      }
+
+      function bindToolBatch(button, names, enabled) {
+        button.disabled = !names.length;
+        button.onclick = () => refreshTools({ tools: Object.fromEntries(names.map(name => [name, enabled])) }, button);
+      }
+
+      let toolSnapshot;
+      let toolGroups = new Map();
+      const pendingTools = new Map();
+      let toolQueue = Promise.resolve();
+      let pendingProfile = null;
+      const profileButtons = $("toolsProfile").querySelectorAll("[data-tool-profile]");
+      for (const button of profileButtons) {
+        button.onclick = () => refreshTools({ profile: button.dataset.toolProfile }, button);
+      }
+
+      function profileBusy() {
+        return !!pendingProfile || pendingTools.size > 0 || $("resetToolsBtn").classList.contains("is-pending");
+      }
+
+      function renderToolControls(data) {
+        const summary = data?.summary || {};
+        const groups = toolList(data?.groups);
+        selectSegment($("toolsProfile"), "toolProfile", pendingProfile ?? data.tool_profile);
+        const busy = profileBusy();
+        for (const button of profileButtons) button.disabled = busy;
+        setToolText($("toolsWarnings"), toolList(summary.warnings).join("\n"));
+        const reset = $("resetToolsBtn");
+        reset.setAttribute("aria-disabled", String(!summary.has_overrides));
+        reset.title = summary.has_overrides ? "清除所有 UI 覆写，恢复配置默认值" : "当前没有 UI 覆写";
+        reset.onclick = () => summary.has_overrides ? refreshTools({ reset: true }, reset) : toast(reset.title);
+
+        const host = $("toolGroups");
+        const nextGroups = new Map();
+        const allNames = [];
+        let enabledCount = summary.enabled_count ?? 0;
+        let enabledBytes = summary.schema_bytes_enabled ?? 0;
+        for (const group of groups) {
+          const tools = toolList(group.tools).filter(tool => tool.name);
+          if (!tools.length) continue;
+          const label = group.label || group.id || "其他";
+          const key = group.id || label;
+          const view = toolGroups.get(key) || createToolGroup();
+          nextGroups.set(key, view);
+          setToolText(view.title, label);
+          const rows = new Map();
+          const names = [];
+          let count = 0;
+          for (const tool of tools) {
+            const entry = view.rows.get(tool.name) || toolRow(tool.name);
+            if (!view.rows.has(tool.name)) view.details.append(entry.row);
+            rows.set(tool.name, entry);
+            const enabled = updateToolRow(entry, tool);
+            if (tool.available === true) names.push(tool.name);
+            if (enabled) count++;
+            const delta = Number(enabled) - Number(!!tool.enabled);
+            enabledCount += delta;
+            enabledBytes += delta * (tool.schema_bytes || 0);
+          }
+          for (const [name, entry] of view.rows) if (!rows.has(name)) entry.row.remove();
+          view.rows = rows;
+          allNames.push(...names);
+          const checked = !count ? "false" : count === names.length ? "true" : "mixed";
+          view.wrap.dataset.state = checked;
+          updateToolCount(view.count, `${count} / ${names.length}`);
+          updateToolSwitch(view.toggle, checked, view.toggle.classList.contains("is-pending"));
+          view.toggle.title = `${checked === "true" ? "全部关闭" : "全部开启"}「${label}」`;
+          view.toggle.setAttribute("aria-label", view.toggle.title);
+          bindToolBatch(view.toggle, names, checked !== "true");
+          if (!toolGroups.has(key)) host.append(view.wrap);
+        }
+        for (const [key, view] of toolGroups) if (!nextGroups.has(key)) view.wrap.remove();
+        toolGroups = nextGroups;
+        bindToolBatch($("enableAllToolsBtn"), allNames, true);
+        updateToolCount($("toolsSummary"), `已启用 ${enabledCount} / ${summary.total ?? 0} 项 · ` +
+          `Schema 约 ${schemaSize(enabledBytes)} / ${schemaSize(summary.schema_bytes_total)}`);
+      }
+
+      async function refreshTools(payload, button) {
+        const changes = payload?.name ? { [payload.name]: payload.enabled } : payload?.tools || {};
+        const names = Object.keys(changes);
+        if (button && (payload.reset || payload.profile ? profileBusy() :
+            pendingProfile || $("resetToolsBtn").classList.contains("is-pending") || names.some(name => pendingTools.has(name)))) return;
+        toolQueue = toolQueue.then(() => submitTools(payload, button, names))
+          .catch(err => console.error("工具开关同步失败", err));
+        if (button) {
+          try {
+            if (payload.profile) pendingProfile = payload.profile;
+            for (const name of names) pendingTools.set(name, changes[name]);
+            button.classList.add("is-pending");
+            button.setAttribute("aria-busy", "true");
+            renderToolControls(toolSnapshot);
+          } catch (err) {
+            console.error("工具开关预览失败", err);
+          }
+        }
+        return toolQueue;
+      }
+
+      async function submitTools(payload, button, names) {
+        let saved = false;
+        try {
+          if (payload) {
+            try {
+              toolSnapshot = await api("/api/local/tools", { method: "POST", body: JSON.stringify(payload) });
+              saved = true;
+            } catch (err) {
+              toast("更新工具开关失败：" + err.message);
+            }
+          }
+          if (!saved) toolSnapshot = await api("/api/local/tools");
+        } catch (err) {
+          toast("加载工具开关失败：" + err.message);
+        } finally {
+          if (payload?.profile) pendingProfile = null;
+          for (const name of names) pendingTools.delete(name);
+          button?.classList.remove("is-pending");
+          button?.setAttribute("aria-busy", "false");
+          if (saved) {
+            refreshToolState().catch(err => console.error("刷新协作指令失败", err));
+            toast("工具开关已保存");
+          }
+          if (toolSnapshot) renderToolControls(toolSnapshot);
+        }
+      }
+
+      let toolStateRefresh = Promise.resolve();
+      function refreshToolState() {
+        toolStateRefresh = toolStateRefresh.catch(() => {}).then(async () => {
+          await loadInitialState();
+        });
+        return toolStateRefresh;
+      }
+
       function renderAll() {
         renderGuardChrome();
         renderTaskSidebar();
@@ -2800,80 +3543,81 @@ _CONSOLE_HTML = r"""<!doctype html>
 
       /* ---------- Event Wiring ---------- */
 
+      let themeTimer;
       $("themeToggleBtn").addEventListener("click", () => {
-        const cur = document.documentElement.getAttribute("data-theme") || "dark";
-        const next = cur === "dark" ? "light" : "dark";
-        document.documentElement.setAttribute("data-theme", next);
+        const root = document.documentElement;
+        const next = root.dataset.theme === "dark" ? "light" : "dark";
+        clearTimeout(themeTimer);
+        root.classList.add("theme-switching");
+        root.dataset.theme = next;
+        updateThemeIcon();
         try { localStorage.setItem("wmg_theme", next); } catch (_) {}
-        $("closeBehaviorBtn").addEventListener("click", async () => {
-        const cur = state.guard ? state.guard.exit_on_console_close !== false : true;
-        const next = !cur;
-        try {
-          const res = await api("/api/local/preferences", {
-            method: "POST",
-            body: JSON.stringify({ exit_on_console_close: next }),
-          });
-          if (res.guard) state.guard = res.guard;
-          renderGuardChrome();
-          toast(next ? "已开启：关闭此窗口将自动停止全部服务" : "已切换：关闭此窗口后驻留右下角托盘继续运行");
-        } catch (err) {
-          toast(err.message);
-        }
+        themeTimer = setTimeout(() => root.classList.remove("theme-switching"), 180);
       });
 
-      $("shutdownAppBtn").addEventListener("click", async () => {
-        state.shuttingDown = true;
-        if (state.sse) {
-          try { state.sse.close(); } catch (_) {}
-        }
-        try {
-          await api("/api/local/shutdown", { method: "POST", body: JSON.stringify({}) });
-          $("topbarStatus").textContent = "正在停止 WinMCP Guard 与隧道...";
-          toast("已停止 WinMCP Guard 服务");
-          setTimeout(() => {
-            try { window.close(); } catch (_) {}
-          }, 180);
-        } catch (err) {
-          state.shuttingDown = false;
-          toast(err.message);
-          connectSse();
-        }
-      });
+      const collapseBtn = $("collapseSidebarBtn");
+      const expandBtn = $("expandSidebarBtn");
+      const shell = $("appShell");
+      const sidebar = $("sidebar");
+      const mainStage = shell.querySelector(".main-stage");
+      const narrowScreen = matchMedia("(max-width: 760px)");
+      const sidebarMotion = matchMedia("(prefers-reduced-motion: no-preference)");
+      const measureSegments = () => segments.forEach(segment => alignSegment(segment));
 
-      window.addEventListener("pagehide", () => {
-        if (state.shuttingDown) return;
-        if (state.sse) {
-          try { state.sse.close(); } catch (_) {}
+      function syncSidebar(expanded, transferFocus) {
+        const drawer = narrowScreen.matches && expanded;
+        shell.classList.toggle("mobile-drawer-open", drawer);
+        sidebar.inert = !expanded;
+        mainStage.inert = drawer;
+        expandBtn.inert = expanded;
+        for (const button of [collapseBtn, expandBtn]) {
+          button.setAttribute("aria-expanded", String(expanded));
         }
-        try {
-          navigator.sendBeacon("/api/local/console-closed", new Blob(["{}"], { type: "application/json" }));
-        } catch (_) {}
-      });
-
-      updateThemeIcon();
-      });
-
-      $("collapseSidebarBtn").addEventListener("click", () => {
-        const shell = $("appShell");
-        if (window.innerWidth <= 760) {
-          shell.classList.remove("mobile-drawer-open");
+        if (drawer) {
+          sidebar.setAttribute("role", "dialog");
+          sidebar.setAttribute("aria-modal", "true");
         } else {
-          shell.classList.add("sidebar-collapsed");
+          sidebar.removeAttribute("role");
+          sidebar.removeAttribute("aria-modal");
         }
-      });
-
-      $("expandSidebarBtn").addEventListener("click", () => {
-        const shell = $("appShell");
-        if (window.innerWidth <= 760) {
-          shell.classList.add("mobile-drawer-open");
-        } else {
-          shell.classList.remove("sidebar-collapsed");
+        if (transferFocus && !shell.inert) {
+          (expanded ? collapseBtn : expandBtn).focus({ preventScroll: true });
         }
-      });
+      }
 
-      $("sidebarBackdrop").addEventListener("click", () => {
-        $("appShell").classList.remove("mobile-drawer-open");
+      function toggleSidebar(expanded) {
+        if (!narrowScreen.matches) {
+          shell.classList.toggle("sidebar-collapsed", !expanded);
+          shell.classList.toggle("sidebar-entering", expanded && sidebarMotion.matches);
+          if (!sidebarMotion.matches) requestAnimationFrame(measureSegments);
+        }
+        syncSidebar(expanded, true);
+      }
+
+      function closeDrawer() {
+        if (shell.classList.contains("mobile-drawer-open")) syncSidebar(false, true);
+      }
+
+      function syncViewport() {
+        const expanded = !narrowScreen.matches && !shell.classList.contains("sidebar-collapsed");
+        const transferFocus = expanded ? document.activeElement === expandBtn : sidebar.contains(document.activeElement);
+        shell.classList.remove("sidebar-entering");
+        syncSidebar(expanded, transferFocus);
+        requestAnimationFrame(measureSegments);
+      }
+
+      sidebar.addEventListener("transitionend", event => {
+        if (event.target === sidebar && event.propertyName === "flex-basis") measureSegments();
       });
+      sidebarMotion.addEventListener("change", () => {
+        shell.classList.remove("sidebar-entering");
+        requestAnimationFrame(measureSegments);
+      });
+      narrowScreen.addEventListener("change", syncViewport);
+      syncViewport();
+      collapseBtn.addEventListener("click", () => toggleSidebar(false));
+      expandBtn.addEventListener("click", () => toggleSidebar(true));
+      $("sidebarBackdrop").addEventListener("click", closeDrawer);
 
       document.querySelectorAll(".nav-item").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -2911,9 +3655,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         const btn = e.target.closest("[data-chat-mode]");
         if (!btn) return;
         state.chatMode = btn.dataset.chatMode;
-        document.querySelectorAll("#chatModeSegment .mode-mini-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.chatMode === state.chatMode);
-        });
+        selectSegment($("chatModeSegment"), "chatMode", state.chatMode);
       });
 
       async function togglePauseAi(forcePaused) {
@@ -2952,21 +3694,14 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
       });
 
-      async function copyPinSecurely() {
-        try {
-          const res = await api("/api/local/secrets/pin", { method: "POST", body: "{}" });
-          await copyText(res.pin, " OAuth 管理员 PIN");
-        } catch (err) {
-          toast(err.message);
-        }
-      }
-
-      $("quickCopyMcpBtn").addEventListener("click", () => copyText(state.guard && state.guard.mcp_url, " MCP 地址"));
-      $("connectCopyMcpBtn").addEventListener("click", () => copyText(state.guard && state.guard.mcp_url, " MCP 地址"));
-      $("connectCopyPinBtn").addEventListener("click", copyPinSecurely);
-      $("sugCopyPinBtn").addEventListener("click", copyPinSecurely);
-      $("sugCopyPromptBtn").addEventListener("click", () => copyText($("geminiPromptEditor").value || state.prompts.gemini_system_prompt, " Gemini 全局协作指令"));
-      $("copySystemPromptBtn").addEventListener("click", () => copyText($("geminiPromptEditor").value || state.prompts.gemini_system_prompt, " Gemini 全局协作指令"));
+      bindCopy(["quickCopyMcpBtn", "connectCopyMcpBtn"], " MCP 地址", () => state.guard?.mcp_url);
+      bindCopy(["connectCopyPinBtn", "sugCopyPinBtn"], " OAuth 管理员 PIN", async () => {
+        const res = await api("/api/local/secrets/pin", { method: "POST", body: "{}" });
+        return res.pin;
+      });
+      bindCopy(["sugCopyPromptBtn", "copySystemPromptBtn"], " Gemini 全局协作指令",
+        () => $("geminiPromptEditor").value || state.prompts.gemini_system_prompt);
+      bindCopy(["copyHandoffBtn", "connectCopyHandoffBtn"], "换窗交接单", () => state.prompts.active_handoff_prompt);
       $("geminiPromptEditor").addEventListener("input", () => {
         state.promptDirty = true;
         $("promptStatusNote").textContent = "有未保存修改，点击「保存指令」立即生效并同步进 MCP 协议。";
@@ -3004,8 +3739,6 @@ _CONSOLE_HTML = r"""<!doctype html>
           toast(err.message);
         }
       });
-      $("copyHandoffBtn").addEventListener("click", () => copyText(state.prompts.active_handoff_prompt, "换窗交接单"));
-      $("connectCopyHandoffBtn").addEventListener("click", () => copyText(state.prompts.active_handoff_prompt, "换窗交接单"));
       $("sugOpenActivityBtn").addEventListener("click", () => setView("activity"));
 
       async function sendIdleMessage() {
@@ -3137,11 +3870,42 @@ _CONSOLE_HTML = r"""<!doctype html>
       });
 
       // Modal for structured new task
-      const openModal = () => {
-        $("newTaskModal").classList.add("open");
+      const modal = $("newTaskModal");
+      modal.toggleAttribute("data-discrete", canTransitionDisplay());
+      for (const banner of [$("pauseBanner"), $("approvalTray")]) {
+        banner.toggleAttribute("data-discrete", modal.hasAttribute("data-discrete"));
+      }
+      let previousFocus;
+      let modalGen = 0;
+      let creatingTask = false;
+      const openModal = event => {
+        ++modalGen;
+        previousFocus = event.currentTarget;
+        modal.inert = false;
+        modal.removeAttribute("data-closing");
+        modal.classList.add("open");
+        $("appShell").inert = true;
         $("modalTaskTitle").focus();
       };
-      const closeModal = () => $("newTaskModal").classList.remove("open");
+      const closeModal = async () => {
+        if (!modal.classList.contains("open") || modal.hasAttribute("data-closing")) return;
+        const gen = ++modalGen;
+        modal.inert = true;
+        await playExit(modal);
+        if (gen !== modalGen) return;
+        modal.classList.remove("open");
+        modal.removeAttribute("data-closing");
+        modal.inert = false;
+        $("appShell").inert = false;
+        const target = [previousFocus, expandBtn, $("steeringInput"), $("idleInput"), document.querySelector(".nav-item.active")]
+          .find(el => el && el.isConnected && !el.closest("[inert]") && el.offsetParent !== null && !el.disabled);
+        target?.focus({ preventScroll: true });
+      };
+      document.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || event.isComposing || event.repeat || event.defaultPrevented) return;
+        if (modal.classList.contains("open")) closeModal();
+        else closeDrawer();
+      });
 
       $("openNewTaskModalBtn").addEventListener("click", openModal);
       $("newTaskSidebarBtn").addEventListener("click", openModal);
@@ -3151,7 +3915,9 @@ _CONSOLE_HTML = r"""<!doctype html>
         if (e.target === $("newTaskModal")) closeModal();
       });
 
-      $("modalCreateBtn").addEventListener("click", async () => {
+      const createBtn = $("modalCreateBtn");
+      createBtn.addEventListener("click", async () => {
+        if (creatingTask || modal.inert || !modal.classList.contains("open")) return;
         const title = $("modalTaskTitle").value.trim();
         const goal = $("modalTaskGoal").value.trim();
         const steps = $("modalTaskSteps").value.trim();
@@ -3159,23 +3925,32 @@ _CONSOLE_HTML = r"""<!doctype html>
           toast("请先填写任务名称");
           return;
         }
+        const gen = modalGen;
+        creatingTask = true;
+        createBtn.disabled = true;
         try {
           const res = await api("/api/local/tasks", {
             method: "POST",
             body: JSON.stringify({ title, goal, steps }),
           });
-          $("modalTaskTitle").value = "";
-          $("modalTaskGoal").value = "";
-          $("modalTaskSteps").value = "";
-          closeModal();
           state.activeTask = res.task;
           state.prompts.active_handoff_prompt = res.handoff_prompt || "";
           state.forceIdle = false;
-          setView("workspace");
+          if (gen === modalGen) {
+            $("modalTaskTitle").value = "";
+            $("modalTaskGoal").value = "";
+            $("modalTaskSteps").value = "";
+            setView("workspace");
+            renderWorkspace();
+            closeModal();
+          }
           await loadInitialState();
           toast("已创建长任务");
         } catch (err) {
           toast(err.message);
+        } finally {
+          creatingTask = false;
+          createBtn.disabled = false;
         }
       });
 
@@ -3184,9 +3959,7 @@ _CONSOLE_HTML = r"""<!doctype html>
         const btn = e.target.closest("[data-filter]");
         if (!btn) return;
         state.activityFilter = btn.dataset.filter;
-        document.querySelectorAll("#activityFilterSegment .seg-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.filter === state.activityFilter);
-        });
+        selectSegment($("activityFilterSegment"), "filter", state.activityFilter);
         renderActivity();
       });
 
