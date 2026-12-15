@@ -169,6 +169,8 @@ python -m venv .venv
 
 ## 32 个内置工具一览
 
+控制台「权限与目录」页可一键切换 `tool_profile`（`full`/`dev`/`minimal`），再逐项或按组微调工具开关；切档会清除之前的单项覆写。禁用后立即拦截调用；网页端 Gemini 需重连或新开会话刷新可见列表。开关状态默认保存在 `state/tools_state.json`（随 `oauth.state_dir` 配置），优先于 `native_tools.tool_profile` 和 `native_tools.disabled_tools`，不改写 `config.local.yaml`。点击「恢复默认」即可清除覆写。
+
 | 分类 | 工具列表 | 核心能力 |
 |---|---|---|
 | **连续工作与对讲（4）** | `task_begin` `task_report` `task_context` `console_say` | 持久化任务步骤板、SSE 80ms 合并实时进度与气泡对讲、硬刹车急停、跨对话无损交接快照（`resume`/`checkpoint`/`complete`） |

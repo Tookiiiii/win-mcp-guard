@@ -289,35 +289,42 @@ def _merge_unique(target: list[str], additions: list[str] | str | None, max_item
         del target[:-max_items]
 
 
-def build_mcp_server_instructions() -> str:
-    """Protocol-level instructions injected in MCP `initialize` for fast, continuous multi-step work."""
-    return (
-        "WinMCP Guard Fast Continuous Work, Live Console Chat & Interrupt Protocol:\n"
-        "1. Speed & lean context: Inspect large code files via `file_outline` first, then read target functions with "
-        "`file_read(symbol=...)` or line ranges; batch reads via `file_read(paths=[...])`, batch short commands via "
-        "`run_shell(commands=[...])`, and use `file_grep(files_only=true)` before reading. Combine multi-step transforms "
-        "into one `run_python` script — NEVER rewrite >200-line documents verbatim via `file_write`.\n"
-        "2. Multi-step tasks (3+ calls): Call `task_begin` once to register goal & steps, and call `task_report` after each "
-        "wave with a brief Chinese update, step statuses, facts, and ruled-out paths.\n"
-        "3. Live console chat: Call `console_say(message=...)` to speak directly to the user in the local desktop console. "
-        "When a tool returns [LIVE USER MESSAGE], [USER PAUSED TASK], or `_console_user_notes`, respond immediately via `console_say`; "
-        "if paused, STOP calling execution tools so you also respond in web chat.\n"
-        "4. Continuity & handles: Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff. "
-        "When large output spills, read on demand using its short handle `file_read(path='spill:xxxxxx', start_line/end_line or char_offset/max_chars)` "
-        "or `file_grep(cwd='spill:xxxxxx')`; filter background logs with `job_tail(grep=..., since_line=...)` or `job:<id>`."
-    )
+def _always_enabled(name: str) -> bool:
+    return True
 
 
-def build_gemini_user_prompt_snippet() -> str:
-    """Default editable global collaboration prompt for Gemini Web."""
-    return (
-        "你通过 WinMCP Guard 连接我的本地 Windows 电脑执行任务。请严格遵守以下高效连续工作与实时对话习惯：\n"
-        "1. 高速省上下文：看大代码先用 `file_outline` 看结构再用 `file_read(symbol=...)` 精准读函数；读多个文件用 `file_read(paths=[...])`；"
-        "跑多条短命令用 `run_shell(commands=[...])`；搜词先 `file_grep(files_only=true)`；批量处理或大文档生成优先写一小段 `run_python`，严禁逐字重写超 200 行大文件。\n"
-        "2. 任务看板与边做边汇报：多步骤任务先调用 `task_begin` 建目标和步骤，接续旧活先调 `task_context(action=\"resume\")`；每推进一轮或遇卡点立刻用 `task_report` 发 1~3 句中文进度；想直接对我说话或答疑时随时调 `console_say` 弹气泡。\n"
-        "3. 实时对讲与叫停：如果工具返回 `[WinMCP Guard LIVE USER MESSAGE]` 或 `[WinMCP Guard USER PAUSED TASK]`，请立刻先调 `console_say` 正面回复我；如果是叫停/切换话题，回复完立即停手并直接在网页主框与我沟通。\n"
-        "4. 短句柄按需翻看：长输出若自动落盘，直接用预览里的短句柄 `file_read(path=\"spill:xxxxxx\", start_line=..., end_line=...)` 或 `file_grep` 查细节；查后台日志可用 `job_tail(grep=..., since_line=...)`；阶段收尾调 `task_context(action=\"checkpoint\")` 或 `complete`。"
-    )
+_GUIDANCE = (
+    ("file_outline", "Inspect large files with `file_outline` first.", "大文件先用 `file_outline` 看结构。"),
+    ("file_grep", "Search with `file_grep(files_only=true)` or `file_grep(cwd='spill:xxxxxx')`.",
+     "用 `file_grep(files_only=true)` 搜文件，或用 `file_grep(cwd='spill:xxxxxx')` 搜落盘结果。"),
+    ("file_read", "Use `file_read(symbol=...)`, `file_read(paths=[...])` or `file_read(path='spill:xxxxxx')` by range.",
+     "用 `file_read(symbol=...)` 精读函数，`file_read(paths=[...])` 批量读，`file_read(path='spill:xxxxxx')` 分段读落盘结果。"),
+    ("run_shell", "Batch short commands with `run_shell(commands=[...])`.", "用 `run_shell(commands=[...])` 合并短命令。"),
+    ("run_python", "Combine transforms in one `run_python` script.", "批量处理优先用 `run_python`。"),
+    ("job_tail", "Filter logs via `job_tail(grep=..., since_line=...)`.", "用 `job_tail(grep=..., since_line=...)` 查日志。"),
+    ("task_begin", "For 3+ calls, register goal and steps once with `task_begin`.", "多步骤任务先用 `task_begin` 登记目标与步骤。"),
+    ("task_context", "Use `task_context(action='resume'|'checkpoint'|'complete')` for handoff.",
+     "用 `task_context(action='resume'|'checkpoint'|'complete')` 接续、保存或完成任务。"),
+    ("task_report", "After each wave use `task_report` for brief Chinese progress, facts and ruled-out paths.",
+     "每轮推进或遇阻时，用 `task_report` 简短汇报中文进度、事实和已排除的路径。"),
+    ("console_say", "Reply immediately to live console messages via `console_say(message=...)`.",
+     "收到控制台消息时，立即用 `console_say(message=...)` 回复。"),
+)
+
+
+def build_mcp_server_instructions(is_tool_enabled: Callable[[str], bool] = _always_enabled) -> str:
+    return "\n".join([
+        "WinMCP Guard: prioritize [LIVE USER MESSAGE] and `_console_user_notes`. On [USER PAUSED TASK], "
+        "STOP execution and reply in web chat. Never rewrite >200-line documents verbatim.",
+        *(english for name, english, _ in _GUIDANCE if is_tool_enabled(name)),
+    ])
+
+
+def build_gemini_user_prompt_snippet(is_tool_enabled: Callable[[str], bool] = _always_enabled) -> str:
+    return "\n".join([
+        "你通过 WinMCP Guard 连接我的本地 Windows 电脑。优先处理控制台留言；收到叫停指令立即停手并在网页主框回复。严禁逐字重写超 200 行大文件。",
+        *(chinese for name, _, chinese in _GUIDANCE if is_tool_enabled(name)),
+    ])
 
 
 class TaskContinuityStore:
@@ -330,7 +337,9 @@ class TaskContinuityStore:
         flush_interval_s: float = 2.5,
         max_spillover_files: int = 200,
         max_spillover_bytes: int = 500_000_000,
+        is_tool_enabled: Callable[[str], bool] = _always_enabled,
     ):
+        self._is_tool_enabled = is_tool_enabled
         self._state_dir = state_dir
         self._tasks_dir = state_dir / "tasks"
         self._spillover_dir = state_dir / "spillover"
@@ -633,9 +642,10 @@ class TaskContinuityStore:
                 prefix = "用户插话" if e.kind == "user_note" else (e.phase or e.kind)
                 lines.append(f"- [{ts}] **{prefix}**: {e.message}")
 
-        lines.append(
-            f"\n> 请先调用 `task_context(action=\"resume\", task_id=\"{task.task_id}\")` 接续以上工作，并继续按阶段调用 `task_report` 实时汇报进度。"
-        )
+        if self._is_tool_enabled("task_context"):
+            lines.append(f'\n> 请先调用 `task_context(action="resume", task_id="{task.task_id}")` 接续以上工作。')
+        if self._is_tool_enabled("task_report"):
+            lines.append("> 按阶段调用 `task_report` 实时汇报进度。")
         return "\n".join(lines).strip() + "\n"
 
     def begin_task(
@@ -820,7 +830,8 @@ class TaskContinuityStore:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
             if rec is None:
-                return {"ok": False, "error": "No active task found. Call task_begin first."}
+                hint = " Call task_begin first." if self._is_tool_enabled("task_begin") else ""
+                return {"ok": False, "error": "No active task found." + hint}
             now = time.time()
             if next_action is not None:
                 rec.next_action = next_action.strip()
@@ -942,8 +953,7 @@ class TaskContinuityStore:
                         return self._custom_prompt_cache
                 except OSError:
                     pass
-            self._custom_prompt_cache = (build_gemini_user_prompt_snippet(), False)
-            return self._custom_prompt_cache
+            return build_gemini_user_prompt_snippet(self._is_tool_enabled), False
 
     def set_custom_instructions(self, text: str | None) -> tuple[str, bool]:
         clean = (text or "").strip()
@@ -954,16 +964,16 @@ class TaskContinuityStore:
                         self._custom_prompt_file.unlink()
                     except OSError:
                         pass
-                result = (build_gemini_user_prompt_snippet(), False)
+                result = (build_gemini_user_prompt_snippet(self._is_tool_enabled), False)
             else:
                 self._custom_prompt_file.write_text(clean + "\n", encoding="utf-8")
                 result = (clean, True)
-            self._custom_prompt_cache = result
+            self._custom_prompt_cache = result if clean else None
         self._emit_change("instructions_updated", {"is_customized": result[1]})
         return result
 
     def build_effective_mcp_instructions(self) -> str:
-        base = build_mcp_server_instructions()
+        base = build_mcp_server_instructions(self._is_tool_enabled)
         prompt_text, is_custom = self.get_custom_instructions()
         if not is_custom:
             return base
@@ -990,7 +1000,9 @@ class TaskContinuityStore:
                 return {
                     "ok": True,
                     "has_active_task": False,
-                    "message": "No active or recent tasks yet. Call task_begin to start tracking a multi-step task.",
+                    "message": "No active or recent tasks yet." + (
+                        " Call task_begin to start tracking a multi-step task." if self._is_tool_enabled("task_begin") else ""
+                    ),
                     "pending_user_notes": [n.to_dict() for n in self._steering_notes if not n.delivered],
                 }
             recent = [e.to_dict() for e in rec.entries[-8:]]
@@ -1314,13 +1326,14 @@ class TaskContinuityStore:
                     f"User's message: \"{latest}\"\n"
                     "MANDATORY ACTION:\n"
                     "1. STOP executing original task steps — all file/shell/python/gui/browser execution tools are LOCKED until the user clicks Resume.\n"
-                    "2. Call `console_say(message=\"...\")` right now to answer the user directly in the desktop console (e.g. acknowledge stopping, answer their question, or tell the requested joke).\n"
-                    "3. After calling `console_say` (or immediately), STOP calling tools so your text reply also appears in the main web chat, and wait for further instructions."
+                    "2. Reply in the main web chat and wait for further instructions."
                 )
+                if self._is_tool_enabled("console_say"):
+                    msg += "\nAcknowledge the pause via `console_say(message=...)`."
                 return {"blocked": True, "gate": "paused", "user_message": latest, "message": msg}
 
             unreplied = [n for n in self._steering_notes if n.mode == "reply" and not n.replied]
-            if unreplied:
+            if unreplied and self._is_tool_enabled("console_say"):
                 # Speed optimization: for non-pause chat questions, let large file writes (>=2000 chars)
                 # finish cleanly instead of discarding minutes of LLM output; reply-gate fires on the next call!
                 if self._is_large_write_call(tool_name, arguments):
@@ -1363,9 +1376,12 @@ class TaskContinuityStore:
             self._unreported_tool_streak += 1
             streak = self._unreported_tool_streak
             if streak > 0 and streak % _NUDGE_INTERVAL == 0:
+                channels = [f"`{name}`" for name in ("task_report", "console_say") if self._is_tool_enabled(name)]
+                if not channels:
+                    return None
                 return (
                     f"You have executed {streak} tool calls since your last desktop console update. "
-                    "Briefly update the user via `task_report` (step progress) or `console_say` (direct chat message) "
+                    f"Briefly update the user via {' or '.join(channels)} "
                     "so they are not left waiting in silence."
                 )
             return None
@@ -1388,7 +1404,8 @@ class TaskContinuityStore:
         delivered_batch: list[dict[str, Any]] = []
         touched_task_snap: dict[str, Any] | None = None
         with self._lock:
-            pending = [n for n in self._steering_notes if n.mode == "whisper" and not n.delivered]
+            modes = {"whisper"} if self._is_tool_enabled("console_say") else {"whisper", "reply"}
+            pending = [note for note in self._steering_notes if note.mode in modes and not note.delivered]
             if not pending:
                 return []
             pending_ids = {n.note_id for n in pending}
@@ -1576,17 +1593,20 @@ class TaskContinuityStore:
             if source_truncated
             else ""
         )
-        extra_hint = (
-            " Prefer `file_outline` or `file_read(path=..., start_line=..., end_line=...)`."
-            if strategy == "head_tail" and tool_name == "file_read"
-            else ""
-        )
+        options = []
+        if self._is_tool_enabled("file_read"):
+            options.extend([f"`file_read(path='{handle}', start_line=..., end_line=...)`",
+                            f"`file_read(path='{handle}', char_offset=..., max_chars=...)`"])
+        if self._is_tool_enabled("file_grep"):
+            options.append(f"`file_grep(cwd='{handle}', query=...)`")
+        extra_hint = "Inspect on demand via " + " or ".join(options) + "." if options else ""
+        if strategy == "head_tail" and tool_name == "file_read" and self._is_tool_enabled("file_outline"):
+            extra_hint += " Prefer `file_outline` for the original file."
         banner = (
             f"... [WinMCP Guard Context Saver ({strategy}): full scrubbed output ({len(text)} chars, {total_lines} lines) saved to disk; "
             f"omitted {omitted_chars} chars from inline preview.{trunc_note}\n"
             f"Full output handle: {handle} (path: {spill_path})\n"
-            f"Inspect on demand via `file_read(path='{handle}', start_line=..., end_line=...)`, "
-            f"`file_read(path='{handle}', char_offset=..., max_chars=...)`, or `file_grep(cwd='{handle}', query=...)`.{extra_hint}] ..."
+            f"{extra_hint}] ..."
         )
         if tail_sec:
             preview = f"{head_sec}\n\n{banner}\n\n{tail_sec}"

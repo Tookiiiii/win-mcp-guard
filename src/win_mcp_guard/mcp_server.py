@@ -20,7 +20,7 @@ from .console_ui import render_console_html
 from .oauth import OAuthServer
 from .policy import PolicyDecision
 from .proxy import GuardRuntime, create_app as create_proxy_app
-from .task_store import build_mcp_server_instructions
+from .tool_controls import call_name
 from .tokens import estimate_tokens
 from .tools_builtin import BuiltinToolset, ToolOutput
 
@@ -143,7 +143,7 @@ def _format_tool_output(
         )
 
     # If a large write was allowed through while a reply-required console message is waiting, remind AI immediately
-    unreplied_chat = runtime.tasks.peek_unreplied_reply_notes()
+    unreplied_chat = runtime.tasks.peek_unreplied_reply_notes() if runtime.tool_enabled("console_say") else []
     if unreplied_chat and tool_name not in {"console_say", "task_report"} and isinstance(scrubbed_data, dict):
         scrubbed_data = {
             "_console_reply_needed_next": {
@@ -397,20 +397,15 @@ def create_standalone_app(
             return _rpc_result(req_id, {"prompts": []}), session_id
 
         if method == "tools/call":
-            tool_name = str(params.get("name") or "")
+            tool_name = call_name(params)
+            if tool_name is None:
+                return _rpc_error(req_id, -32602, "Invalid params"), session_id
             arguments = params.get("arguments")
             if not isinstance(arguments, dict):
                 arguments = {}
 
-            if not tools.is_tool_enabled(tool_name):
-                return (
-                    _mcp_tool_text_error(
-                        req_id,
-                        f"[WinMCP Guard] Tool '{tool_name}' is disabled under current tool_profile "
-                        f"({runtime.config.native_tools.tool_profile}).",
-                    ),
-                    session_id,
-                )
+            if not runtime.tool_enabled(tool_name):
+                return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
 
             # Check live desktop console Pause / Reply-Required Gate BEFORE policy approval or execution
             gate = runtime.tasks.check_execution_gate(tool_name, arguments=arguments)
@@ -513,6 +508,8 @@ def create_standalone_app(
                     detail=decision.rule_id,
                 )
 
+            if not runtime.tool_enabled(tool_name):
+                return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
             output = await tools.call(tool_name, arguments)
             touched_path: str | None = None
             if not output.is_error and tool_name in {"file_write", "file_edit", "file_delete"}:
@@ -628,9 +625,8 @@ def create_standalone_app(
             def _is_parallel_readonly(item: dict[str, Any]) -> bool:
                 if str(item.get("method") or "") != "tools/call":
                     return False
-                params = item.get("params") or {}
-                tname = str(params.get("name") or "")
-                return tools.is_readonly_tool(tname)
+                name = call_name(item.get("params"))
+                return name is not None and tools.is_readonly_tool(name)
 
             idx = 0
             n_items = len(body)
@@ -735,6 +731,7 @@ def create_guard_app(
     if runtime.config.server.mode == "proxy":
         app = create_proxy_app(runtime)
         if runtime.config.server.console_enabled:
+            passthrough = app.router.routes.pop()
             mount_console_routes(
                 app,
                 runtime,
@@ -745,6 +742,7 @@ def create_guard_app(
                 on_app_shutdown=on_app_shutdown,
                 close_grace_s=close_grace_s,
             )
+            app.router.routes.append(passthrough)
         return app
     return create_standalone_app(
         runtime,

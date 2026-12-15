@@ -18,6 +18,7 @@ from .native_tools import NativeToolsRegistry
 from .policy import PolicyDecision, PolicyEngine
 from .redactor import SecretRedactor
 from .task_store import TaskContinuityStore
+from .tool_controls import NATIVE_NAMES, ToolControls, call_name
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -55,8 +56,10 @@ class GuardRuntime:
             backup_count=config.audit.backup_count,
         )
         self.approval = approval_manager or ApprovalManager(timeout_s=config.policy.approval_timeout_s)
+        self.tool_controls = ToolControls(config)
         self.tasks = TaskContinuityStore(
             state_dir,
+            is_tool_enabled=self.tool_enabled,
             max_spillover_files=config.redactor.max_spillover_files,
             max_spillover_bytes=config.redactor.max_spillover_bytes,
         )
@@ -64,6 +67,7 @@ class GuardRuntime:
             config,
             self.policy,
             task_store=self.tasks,
+            tool_controls=self.tool_controls,
             event_bus=self.event_bus,
         )
         # Ephemeral high-entropy token for localhost-only desktop console authentication
@@ -76,6 +80,16 @@ class GuardRuntime:
         self._exit_on_console_close = bool(config.server.exit_on_console_close)
         self._status_callbacks: list[Any] = []
         self._shutdown_callbacks: list[Any] = []
+
+    def tool_enabled(self, name: str) -> bool:
+        if self.tool_controls.proxy and name not in NATIVE_NAMES:
+            return self.tool_controls.is_upstream_enabled(name)
+        return self.tool_controls.is_enabled(name)
+
+    def disabled_message(self, name: str) -> str:
+        message = f"[WinMCP Guard DENIED] Tool '{name}' is disabled."
+        self.event_bus.emit(kind="decision", tool=name, outcome="denied", risk="low", summary=message)
+        return message
 
     @property
     def is_killed(self) -> bool:
@@ -236,10 +250,7 @@ def _mcp_tool_ok_rpc(req_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _inject_native_tools_into_rpc(payload: Any, native_schemas: list[dict[str, Any]]) -> Any:
-    if not native_schemas:
-        return payload
-
+def _inject_native_tools_into_rpc(payload: Any, native_schemas: list[dict[str, Any]], controls: ToolControls) -> Any:
     def _inject_one(msg: Any) -> Any:
         if not isinstance(msg, dict):
             return msg
@@ -249,11 +260,10 @@ def _inject_native_tools_into_rpc(payload: Any, native_schemas: list[dict[str, A
         tools = result.get("tools")
         if not isinstance(tools, list):
             return msg
-        existing_names = {t.get("name") for t in tools if isinstance(t, dict)}
-        merged = list(tools)
-        for schema in native_schemas:
-            if schema["name"] not in existing_names:
-                merged.append(schema)
+        remote = [schema for schema in tools if call_name(schema) and schema["name"] not in NATIVE_NAMES]
+        controls.register_upstream_tools((schema["name"] for schema in remote), schemas=remote)
+        merged = [schema for schema in remote if controls.is_upstream_enabled(schema["name"])]
+        merged.extend(native_schemas)
         updated = dict(msg)
         updated["result"] = dict(result)
         updated["result"]["tools"] = merged
@@ -310,8 +320,8 @@ def _transform_sse_body(
             out_blocks.append("\n".join(rebuilt))
             continue
 
-        if inject_schemas:
-            parsed = _inject_native_tools_into_rpc(parsed, inject_schemas)
+        if inject_schemas is not None:
+            parsed = _inject_native_tools_into_rpc(parsed, inject_schemas, runtime.tool_controls)
 
         scrubbed_obj, rep = runtime.redactor.scrub_json(parsed)
         if rep.redacted_count or rep.truncated:
@@ -335,6 +345,7 @@ def create_app(
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     upstream_base = runtime.config.server.upstream_url.rstrip("/")
+    runtime.tool_controls.proxy = True
     timeout = httpx.Timeout(runtime.config.server.request_timeout_s, connect=10.0)
     owns_client = http_client is None
 
@@ -453,8 +464,8 @@ def create_app(
                     headers=out_headers,
                     media_type=content_type,
                 )
-            if inject_schemas:
-                parsed = _inject_native_tools_into_rpc(parsed, inject_schemas)
+            if inject_schemas is not None:
+                parsed = _inject_native_tools_into_rpc(parsed, inject_schemas, runtime.tool_controls)
             scrubbed, rep = runtime.redactor.scrub_json(parsed)
             if rep.redacted_count or rep.truncated:
                 runtime.event_bus.emit(
@@ -486,13 +497,17 @@ def create_app(
           - (None, None) if approved to forward to upstream
         """
         req_id = rpc_msg.get("id")
-        params = rpc_msg.get("params") or {}
-        tool_name = str(params.get("name") or "")
+        params = rpc_msg.get("params")
+        tool_name = call_name(params)
+        if tool_name is None:
+            return None, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+        if not runtime.tool_enabled(tool_name):
+            return None, _mcp_tool_error_rpc(req_id, runtime.disabled_message(tool_name))
         arguments = params.get("arguments")
         if not isinstance(arguments, dict):
             arguments = {}
 
-        is_native = runtime.native_tools.handles(tool_name)
+        is_native = tool_name in NATIVE_NAMES
         decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments)
 
         # Auth-first guard: NEVER execute native tools or pop up desktop approval dialogs
@@ -563,6 +578,8 @@ def create_app(
                 detail=decision.rule_id,
             )
 
+        if not runtime.tool_enabled(tool_name):
+            return None, _mcp_tool_error_rpc(req_id, runtime.disabled_message(tool_name))
         if is_native:
             res_payload = await runtime.native_tools.call(tool_name, arguments)
             rpc_out = _mcp_tool_ok_rpc(req_id, res_payload)
@@ -633,7 +650,6 @@ def create_app(
                     request, raw_body, is_tools_list=True, tool_label="tools/list"
                 )
             if method == "tools/call":
-                tool_name = str((parsed.get("params") or {}).get("name") or "unknown")
                 auth_resp, local_rpc = await handle_single_tool_call(request, parsed)
                 if auth_resp is not None:
                     return auth_resp
@@ -644,7 +660,7 @@ def create_app(
                         resp_headers["Mcp-Session-Id"] = sess
                     return JSONResponse(content=local_rpc, status_code=200, headers=resp_headers)
                 return await forward_mcp_and_scrub(
-                    request, raw_body, is_tools_list=False, tool_label=tool_name
+                    request, raw_body, is_tools_list=False, tool_label=parsed["params"]["name"]
                 )
             return await forward_mcp_and_scrub(
                 request, raw_body, is_tools_list=False, tool_label=method or "mcp"
@@ -668,13 +684,26 @@ def create_app(
                     if auth_resp is not None:
                         return auth_resp
                     if local_rpc is not None:
-                        local_results[idx] = local_rpc
+                        if "id" in item:
+                            local_results[idx] = local_rpc
                     else:
                         forward_items.append((idx, item))
                 else:
                     forward_items.append((idx, item))
 
+            ready = []
+            for idx, item in forward_items:
+                name = call_name(item.get("params")) if item.get("method") == "tools/call" else None
+                if name and not runtime.tool_enabled(name):
+                    message = runtime.disabled_message(name)
+                    if "id" in item:
+                        local_results[idx] = _mcp_tool_error_rpc(item["id"], message)
+                else:
+                    ready.append((idx, item))
+            forward_items = ready
             if not forward_items:
+                if not local_results:
+                    return Response(status_code=202)
                 ordered = [local_results[i] for i in sorted(local_results)]
                 return JSONResponse(content=ordered, status_code=200)
 
@@ -688,8 +717,13 @@ def create_app(
             fwd_resp = await forward_mcp_and_scrub(
                 request, fwd_payload, is_tools_list=has_tools_list, tool_label="mcp_batch"
             )
+            if fwd_resp.status_code == 202:
+                return JSONResponse(content=list(local_results.values()))
             if fwd_resp.status_code != 200:
                 return fwd_resp
+            if "text/event-stream" in fwd_resp.headers.get("content-type", ""):
+                frames = "".join(f"data: {json.dumps(reply)}\n\n" for reply in local_results.values())
+                return Response(frames.encode() + fwd_resp.body, media_type="text/event-stream")
             try:
                 fwd_json = json.loads(fwd_resp.body.decode("utf-8"))
             except Exception:

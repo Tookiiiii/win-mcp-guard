@@ -18,6 +18,7 @@ from .event_bus import EventBus
 from .everything import EverythingClient
 from .policy import PolicyEngine
 from .task_store import TaskContinuityStore
+from .tool_controls import ToolControls
 
 NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "everything_search": {
@@ -245,7 +246,9 @@ class NativeToolsRegistry:
         *,
         task_store: TaskContinuityStore | None = None,
         event_bus: EventBus | None = None,
+        tool_controls: ToolControls | None = None,
     ):
+        self.tool_controls = tool_controls or ToolControls(config, tasks_available=task_store is not None)
         self._config = config
         self._policy = policy
         self._tasks = task_store
@@ -255,49 +258,15 @@ class NativeToolsRegistry:
         self._notify_lock = threading.Lock()
         self._toolchain_cache: dict[str, str | None] | None = None
         self._profile_cache: tuple[Path, int, dict[str, Any]] | None = None
-        self._schemas_cache_key: tuple[bool, bool, bool, bool, bool] | None = None
-        self._schemas_cache: list[dict[str, Any]] | None = None
+
+    def all_tool_schemas(self) -> list[dict[str, Any]]:
+        return list(NATIVE_TOOL_SCHEMAS.values())
 
     def enabled_tool_schemas(self) -> list[dict[str, Any]]:
-        if not self._config.native_tools.enabled:
-            return []
-        key = (
-            self._config.native_tools.enabled,
-            self._config.native_tools.everything.enabled,
-            self._config.native_tools.desktop_notify.enabled,
-            self._config.native_tools.machine_profile.enabled,
-            self._tasks is not None,
-        )
-        if self._schemas_cache is not None and self._schemas_cache_key == key:
-            return list(self._schemas_cache)
-        schemas: list[dict[str, Any]] = []
-        if self._config.native_tools.everything.enabled:
-            schemas.append(NATIVE_TOOL_SCHEMAS["everything_search"])
-        if self._config.native_tools.desktop_notify.enabled:
-            schemas.append(NATIVE_TOOL_SCHEMAS["desktop_notify"])
-        if self._config.native_tools.machine_profile.enabled:
-            schemas.append(NATIVE_TOOL_SCHEMAS["machine_profile"])
-        if self._tasks is not None:
-            schemas.append(NATIVE_TOOL_SCHEMAS["task_begin"])
-            schemas.append(NATIVE_TOOL_SCHEMAS["task_report"])
-            schemas.append(NATIVE_TOOL_SCHEMAS["task_context"])
-            schemas.append(NATIVE_TOOL_SCHEMAS["console_say"])
-        self._schemas_cache_key = key
-        self._schemas_cache = schemas
-        return list(schemas)
+        return self.tool_controls.filter_schemas(self.all_tool_schemas())
 
     def handles(self, tool_name: str) -> bool:
-        if not self._config.native_tools.enabled:
-            return False
-        if tool_name == "everything_search":
-            return self._config.native_tools.everything.enabled
-        if tool_name == "desktop_notify":
-            return self._config.native_tools.desktop_notify.enabled
-        if tool_name == "machine_profile":
-            return self._config.native_tools.machine_profile.enabled
-        if tool_name in {"task_begin", "task_report", "task_context", "console_say"}:
-            return self._tasks is not None
-        return False
+        return tool_name in NATIVE_TOOL_SCHEMAS and self.tool_controls.is_enabled(tool_name)
 
     def _detect_toolchains(self) -> dict[str, str | None]:
         if self._toolchain_cache is not None:
@@ -349,6 +318,8 @@ class NativeToolsRegistry:
         return send_windows_toast(title, message, app_id=app_id, level=level)
 
     async def call(self, tool_name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+        if not self.handles(tool_name):
+            return {"ok": False, "error": f"Tool '{tool_name}' is disabled"}
         args = arguments or {}
 
         if tool_name == "everything_search":
@@ -399,7 +370,7 @@ class NativeToolsRegistry:
                 active = self._tasks.active_task_summary()
                 guard_info["active_task"] = active
                 guard_info["pending_user_notes_count"] = len(self._tasks.pending_user_notes())
-                if active and active.get("status") == "active":
+                if active and active.get("status") == "active" and self.handles("task_context"):
                     guard_info["continuity_hint"] = (
                         f"Active task '{active['title']}' ({active['task_id']}) is in progress. "
                         "Call task_context(action='resume') to restore full compact working memory."
@@ -489,7 +460,7 @@ class NativeToolsRegistry:
                     summary=f"[{task['progress']['done']}/{task['progress']['total']}] {task['focus'] or task['title']}",
                     detail=report_text[:220],
                 )
-            if bool(args.get("notify", False)) and self._config.native_tools.desktop_notify.enabled:
+            if bool(args.get("notify", False)) and self.handles("desktop_notify"):
                 should_toast = False
                 with self._notify_lock:
                     now = time.monotonic()
@@ -569,7 +540,7 @@ class NativeToolsRegistry:
                     summary="Gemini 在控制台回复了消息",
                     detail=message[:200],
                 )
-            if bool(args.get("notify", False)) and self._config.native_tools.desktop_notify.enabled:
+            if bool(args.get("notify", False)) and self.handles("desktop_notify"):
                 should_toast = False
                 with self._notify_lock:
                     now = time.monotonic()

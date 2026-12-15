@@ -50,31 +50,6 @@ class ToolOutput:
 
 _MAX_JOB_LINE_CHARS = 4096
 _JOB_LOG_RETENTION_S = 7 * 86400
-_MINIMAL_PROFILE_TOOLS = frozenset({
-    "file_read",
-    "file_write",
-    "file_edit",
-    "file_grep",
-    "file_outline",
-    "run_shell",
-    "run_python",
-    "task_begin",
-    "task_report",
-    "task_context",
-    "console_say",
-})
-_DEV_PROFILE_TOOLS = _MINIMAL_PROFILE_TOOLS | frozenset({
-    "file_patch",
-    "file_list",
-    "file_tree",
-    "job_start",
-    "job_list",
-    "job_tail",
-    "job_stop",
-    "job_cleanup",
-    "git_checkpoint",
-    "everything_search",
-})
 
 
 @dataclass
@@ -596,14 +571,6 @@ def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
     return raw.decode("utf-8", errors="replace"), "utf-8-replace"
 
 
-def _has_module(name: str) -> bool:
-    try:
-        __import__(name)
-        return True
-    except Exception:
-        return False
-
-
 _DECL_LINE_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public|private|protected|internal|static|async|final|abstract|override|virtual|inline|extern|\s)*"
     r"(?P<kind>class|interface|struct|enum|trait|impl|type|function|func|fn|def|namespace)\s+"
@@ -826,24 +793,20 @@ class BuiltinToolset:
         self._pw_pages: dict[str, Any] = {}
         self._pw_last_used: float = 0.0
 
-        self._gui_available = (
-            sys.platform == "win32" and self._tcfg.enable_gui_tools and _has_module("uiautomation")
-        )
-        self._browser_available = self._tcfg.enable_browser_tools and _has_module("playwright")
+        self.tool_controls = native_tools.tool_controls
+        self._gui_available = self.tool_controls.available("gui_list")
+        self._browser_available = self.tool_controls.available("browser_open")
         self._schemas_cache_key: tuple[Any, ...] | None = None
         self._schemas_cache: list[dict[str, Any]] | None = None
         self._readonly_tools_cache: frozenset[str] = frozenset()
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        native_schemas = self._native.enabled_tool_schemas()
+        return self.tool_controls.filter_schemas(self.all_tool_schemas())
+
+    def all_tool_schemas(self) -> list[dict[str, Any]]:
         cache_key = (
-            self._gui_available,
-            self._browser_available,
-            self._tcfg.tool_profile,
-            tuple(self._tcfg.disabled_tools),
             self._tcfg.browser_snapshot_default_screenshot,
             self._tcfg.browser_text_max_chars,
-            tuple(s["name"] for s in native_schemas),
         )
         if self._schemas_cache is not None and self._schemas_cache_key == cache_key:
             return list(self._schemas_cache)
@@ -1104,10 +1067,9 @@ class BuiltinToolset:
             },
         ]
 
-        schemas.extend(native_schemas)
+        schemas.extend(self._native.all_tool_schemas())
 
-        if self._gui_available:
-            schemas.extend([
+        schemas.extend([
                 {
                     "name": "gui_list",
                     "description": "List visible desktop windows.",
@@ -1156,10 +1118,6 @@ class BuiltinToolset:
                     },
                     "annotations": {"readOnlyHint": False, "destructiveHint": False},
                 },
-            ])
-
-        if self._browser_available:
-            schemas.extend([
                 {
                     "name": "browser_open",
                     "description": "Open http/https URL in Playwright Chromium (optional isolated persistent profile).",
@@ -1227,23 +1185,7 @@ class BuiltinToolset:
                     },
                     "annotations": {"readOnlyHint": False, "destructiveHint": False},
                 },
-            ])
-
-        profile = self._tcfg.tool_profile
-        disabled = {t.strip() for t in self._tcfg.disabled_tools if t and t.strip()}
-        allowed_set = (
-            _MINIMAL_PROFILE_TOOLS
-            if profile == "minimal"
-            else _DEV_PROFILE_TOOLS
-            if profile == "dev"
-            else None
-        )
-        if allowed_set is not None or disabled:
-            schemas = [
-                s
-                for s in schemas
-                if s["name"] not in disabled and (allowed_set is None or s["name"] in allowed_set)
-            ]
+        ])
 
         self._schemas_cache_key = cache_key
         self._schemas_cache = schemas
@@ -1253,15 +1195,7 @@ class BuiltinToolset:
         return list(schemas)
 
     def is_tool_enabled(self, tool_name: str) -> bool:
-        disabled = {t.strip() for t in self._tcfg.disabled_tools if t and t.strip()}
-        if tool_name in disabled:
-            return False
-        profile = self._tcfg.tool_profile
-        if profile == "minimal":
-            return tool_name in _MINIMAL_PROFILE_TOOLS
-        if profile == "dev":
-            return tool_name in _DEV_PROFILE_TOOLS
-        return True
+        return self.tool_controls.is_enabled(tool_name)
 
     def _cleanup_old_job_logs(self) -> None:
         cutoff = time.time() - _JOB_LOG_RETENTION_S
@@ -1438,7 +1372,10 @@ class BuiltinToolset:
                 return {
                     "ok": False,
                     "path": str(path),
-                    "error": f"Symbol {sym_query!r} not found (call file_outline to list available symbols).",
+                    "error": f"Symbol {sym_query!r} not found." + next(
+                        (f" Try {name}." for name in ("file_outline", "file_grep", "file_read")
+                         if self.is_tool_enabled(name)), ""
+                    ),
                 }
             start_line = int(hit["start_line"])
             end_line = int(hit["end_line"])
@@ -3210,6 +3147,8 @@ foreach ($__step in $__manifest.steps) {
     # ---------- Dispatch & Shutdown ----------
 
     async def call(self, tool_name: str, arguments: dict[str, Any] | None) -> ToolOutput:
+        if not self.is_tool_enabled(tool_name):
+            return ToolOutput({"ok": False, "error": f"Tool '{tool_name}' is disabled"}, is_error=True)
         args = arguments or {}
 
         if self._native.handles(tool_name):
@@ -3282,7 +3221,7 @@ foreach ($__step in $__manifest.steps) {
     def is_readonly_tool(self, tool_name: str) -> bool:
         if not self._readonly_tools_cache:
             self.tool_schemas()
-        return tool_name in self._readonly_tools_cache
+        return tool_name in self._readonly_tools_cache and self.is_tool_enabled(tool_name)
 
     def close(self) -> None:
         self.kill_all_jobs()
