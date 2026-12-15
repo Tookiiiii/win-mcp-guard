@@ -49,6 +49,22 @@ def _filetime_to_iso(ft: int) -> str | None:
     return datetime.fromtimestamp(unix_ts, tz=timezone.utc).isoformat()
 
 
+_DEFAULT_NOISE_DIRS = (".venv", "venv", "__pycache__", "node_modules", ".git")
+
+
+def _active_noise_dirs(query: str, path_prefix: str | None) -> tuple[str, ...]:
+    """Return noise dirs to exclude unless explicitly referenced in query or path_prefix."""
+    hay = f"{query or ''} {path_prefix or ''}".casefold()
+    return tuple(d for d in _DEFAULT_NOISE_DIRS if d not in hay)
+
+
+def _is_noise_path(path_str: str, noise_dirs: tuple[str, ...]) -> bool:
+    if not noise_dirs:
+        return False
+    parts = {p.casefold() for p in Path(path_str).parts}
+    return any(d in parts for d in noise_dirs)
+
+
 def _build_everything_query_string(
     query: str,
     *,
@@ -57,6 +73,7 @@ def _build_everything_query_string(
     files_only: bool = False,
     folders_only: bool = False,
     regex: bool = False,
+    exclude_noise: bool = True,
 ) -> str:
     parts: list[str] = []
     if path_prefix:
@@ -70,6 +87,9 @@ def _build_everything_query_string(
         parts.append("file:")
     elif folders_only and not files_only:
         parts.append("folder:")
+    if exclude_noise:
+        for nd in _active_noise_dirs(query, path_prefix):
+            parts.append(f"!\\{nd}\\")
     if regex:
         parts.append(f"regex:{query}")
     else:
@@ -399,7 +419,9 @@ class EverythingClient:
         case_sensitive: bool,
         files_only: bool,
         folders_only: bool,
+        exclude_noise: bool = True,
     ) -> list[dict[str, Any]]:
+        noise_dirs = set(_active_noise_dirs(query, path_prefix)) if exclude_noise else set()
         roots: list[Path] = []
         if path_prefix:
             roots = [Path(path_prefix)]
@@ -453,7 +475,7 @@ class EverythingClient:
                         except OSError:
                             continue
                         name = entry.name
-                        if is_dir and name.casefold() in {".git", "node_modules", ".venv", "venv", "__pycache__"}:
+                        if is_dir and noise_dirs and name.casefold() in noise_dirs:
                             continue
 
                         matched = bool(pattern.search(name))
@@ -497,6 +519,7 @@ class EverythingClient:
         case_sensitive: bool = False,
         files_only: bool = False,
         folders_only: bool = False,
+        exclude_noise: bool = True,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
 
@@ -507,6 +530,7 @@ class EverythingClient:
                 "error": f"path_prefix is inside a WinMCP Guard forbidden zone: {path_prefix}",
             }
 
+        active_noise = _active_noise_dirs(query, path_prefix) if exclude_noise else ()
         query_str = _build_everything_query_string(
             query,
             path_prefix=path_prefix,
@@ -514,6 +538,7 @@ class EverythingClient:
             files_only=files_only,
             folders_only=folders_only,
             regex=regex,
+            exclude_noise=exclude_noise,
         )
 
         # Over-fetch slightly so forbidden-zone filtering still leaves up to max_results items
@@ -548,16 +573,21 @@ class EverythingClient:
                 case_sensitive=case_sensitive,
                 files_only=files_only,
                 folders_only=folders_only,
+                exclude_noise=exclude_noise,
             )
 
         safe_results: list[dict[str, Any]] = []
         filtered_forbidden = 0
+        filtered_noise = 0
         for item in raw_items:
             p = item.get("path", "")
             if not p:
                 continue
             if self._policy.is_forbidden_path(p):
                 filtered_forbidden += 1
+                continue
+            if active_noise and _is_noise_path(p, active_noise):
+                filtered_noise += 1
                 continue
             safe_results.append(item)
             if len(safe_results) >= max_results:
@@ -572,6 +602,7 @@ class EverythingClient:
             "count": len(safe_results),
             "total_available": total_available,
             "filtered_forbidden_count": filtered_forbidden,
+            "filtered_noise_count": filtered_noise,
             "results": safe_results,
         }
         if engine == "scandir_fallback":

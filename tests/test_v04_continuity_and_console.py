@@ -465,7 +465,8 @@ async def test_reply_required_gate_unlocks_after_console_say_and_periodic_nudge(
         assert r_reply.json()["result"]["isError"] is False
         assert json.loads(r_reply.json()["result"]["content"][0]["text"])["ai_paused"] is False
 
-        # Now run 4 consecutive silent file_list calls: 1..3 clean, 4th carries _live_console_nudge
+        # Now run 4 consecutive silent file_list calls (cooldown disabled to assert exact count threshold)
+        runtime.tasks._nudge_cooldown_s = 0.0
         for idx in range(1, 5):
             r_call = await client.post(
                 "/mcp",

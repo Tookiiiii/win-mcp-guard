@@ -72,6 +72,8 @@ _STOP_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _NUDGE_INTERVAL = 4
+_NUDGE_COOLDOWN_S = 20.0
+_NUDGE_IDLE_RESET_S = 300.0
 _MAX_TASKS = 40
 _MAX_ENTRIES_PER_TASK = 120
 _MAX_SPILLOVER_FILES = 40
@@ -338,6 +340,8 @@ class TaskContinuityStore:
         max_spillover_files: int = 200,
         max_spillover_bytes: int = 500_000_000,
         is_tool_enabled: Callable[[str], bool] = _always_enabled,
+        nudge_cooldown_s: float = _NUDGE_COOLDOWN_S,
+        nudge_idle_reset_s: float = _NUDGE_IDLE_RESET_S,
     ):
         self._is_tool_enabled = is_tool_enabled
         self._state_dir = state_dir
@@ -358,6 +362,10 @@ class TaskContinuityStore:
         self._pause_reason: str = ""
         self._paused_at: float | None = None
         self._unreported_tool_streak: int = 0
+        self._last_tool_call_mono: float = 0.0
+        self._last_console_report_mono: float = time.monotonic()
+        self._nudge_cooldown_s: float = max(0.0, float(nudge_cooldown_s))
+        self._nudge_idle_reset_s: float = max(1.0, float(nudge_idle_reset_s))
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._custom_prompt_cache: tuple[str, bool] | None = None
 
@@ -717,6 +725,8 @@ class TaskContinuityStore:
                 )
             )
             self._active_task_id = rec.task_id
+            self._unreported_tool_streak = 0
+            self._last_console_report_mono = time.monotonic()
             self._save_locked()
             snapshot = rec.to_dict()
 
@@ -748,6 +758,8 @@ class TaskContinuityStore:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
+            if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
+                rec = None
             if rec is None:
                 # Auto-create an active task so reporting never fails mid-flight
                 auto_title = focus.strip() or (report.strip()[:48] if report.strip() else "进行中的连续任务")
@@ -771,6 +783,7 @@ class TaskContinuityStore:
             if focus.strip():
                 rec.focus = focus.strip()
 
+            step_warning: str | None = None
             if steps is not None:
                 parsed: list[TaskStep] = []
                 for raw in steps:
@@ -779,12 +792,20 @@ class TaskContinuityStore:
                         parsed.append(st)
                 if parsed:
                     rec.steps = parsed
-            elif step_index is not None and 1 <= step_index <= len(rec.steps):
-                target_step = rec.steps[step_index - 1]
-                if step_status and step_status.strip().lower() in _VALID_STEP_STATUSES:
-                    target_step.status = step_status.strip().lower()  # type: ignore[assignment]
-                if step_note is not None:
-                    target_step.note = step_note.strip()
+            elif step_index is not None:
+                if 1 <= step_index <= len(rec.steps):
+                    target_step = rec.steps[step_index - 1]
+                    if step_status and step_status.strip().lower() in _VALID_STEP_STATUSES:
+                        target_step.status = step_status.strip().lower()  # type: ignore[assignment]
+                    if step_note is not None:
+                        target_step.note = step_note.strip()
+                elif not rec.steps:
+                    step_warning = f"step_index={step_index} ignored because this task has no steps defined yet."
+                else:
+                    step_warning = (
+                        f"step_index={step_index} is out of range (step_index is 1-based: valid 1..{len(rec.steps)}); "
+                        "no step was updated."
+                    )
 
             _merge_unique(rec.key_facts, facts, max_items=24)
             _merge_unique(rec.ruled_out, ruled_out, max_items=16)
@@ -819,8 +840,11 @@ class TaskContinuityStore:
 
             rec.updated_at = now
             self._unreported_tool_streak = 0
+            self._last_console_report_mono = time.monotonic()
             self._save_locked()
             snapshot = rec.to_dict()
+            if step_warning:
+                snapshot["step_warning"] = step_warning
 
         self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
         return snapshot
@@ -829,6 +853,8 @@ class TaskContinuityStore:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
+            if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
+                rec = None
             if rec is None:
                 hint = " Call task_begin first." if self._is_tool_enabled("task_begin") else ""
                 return {"ok": False, "error": "No active task found." + hint}
@@ -866,6 +892,8 @@ class TaskContinuityStore:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
+            if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
+                rec = None
             if rec is None:
                 return {"ok": False, "error": "No active task to complete."}
             now = time.time()
@@ -873,6 +901,7 @@ class TaskContinuityStore:
             rec.completed_at = now
             rec.updated_at = now
             rec.blockers.clear()
+            rec.next_action = ""
             for step in rec.steps:
                 if step.status == "in_progress":
                     step.status = "done"
@@ -887,6 +916,8 @@ class TaskContinuityStore:
                     message=msg,
                 )
             )
+            self._unreported_tool_streak = 0
+            self._last_console_report_mono = time.monotonic()
             self._save_locked()
             snapshot = rec.to_dict()
 
@@ -984,6 +1015,8 @@ class TaskContinuityStore:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
+            if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
+                rec = None
             if rec is None:
                 return ""
             return self._render_handoff_markdown_locked(rec)
@@ -1228,6 +1261,8 @@ class TaskContinuityStore:
         with self._lock:
             target_id = task_id or self._active_task_id
             rec = self._tasks.get(target_id) if target_id else None
+            if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
+                rec = None
             if rec is None:
                 tid = f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
                 rec = TaskRecord(
@@ -1271,6 +1306,7 @@ class TaskContinuityStore:
                         entry.delivered_via_tool = "console_say"
 
             self._unreported_tool_streak = 0
+            self._last_console_report_mono = time.monotonic()
             rec.updated_at = now
             self._save_locked()
             snapshot = rec.to_dict()
@@ -1366,19 +1402,35 @@ class TaskContinuityStore:
 
         return None
 
+    def on_new_session(self) -> None:
+        """Reset transient silent-nudge streak when a fresh MCP client session initializes."""
+        with self._lock:
+            self._unreported_tool_streak = 0
+            self._last_console_report_mono = time.monotonic()
+            self._last_tool_call_mono = self._last_console_report_mono
+
     def should_nudge_reporting(self, tool_name: str) -> str | None:
-        """Gently remind a silent web AI to speak/report to the console after N consecutive execution calls."""
+        """Gently remind a silent web AI to speak/report after N consecutive calls AND cooldown elapsed."""
+        now = time.monotonic()
         with self._lock:
             if tool_name in _GATE_EXEMPT_TOOLS:
                 if tool_name in {"task_begin", "task_report", "console_say"}:
                     self._unreported_tool_streak = 0
+                    self._last_console_report_mono = now
+                self._last_tool_call_mono = now
                 return None
+            if self._last_tool_call_mono > 0 and (now - self._last_tool_call_mono) >= self._nudge_idle_reset_s:
+                self._unreported_tool_streak = 0
+                self._last_console_report_mono = now
+            self._last_tool_call_mono = now
             self._unreported_tool_streak += 1
             streak = self._unreported_tool_streak
-            if streak > 0 and streak % _NUDGE_INTERVAL == 0:
+            if streak >= _NUDGE_INTERVAL and (now - self._last_console_report_mono) >= self._nudge_cooldown_s:
                 channels = [f"`{name}`" for name in ("task_report", "console_say") if self._is_tool_enabled(name)]
                 if not channels:
                     return None
+                self._unreported_tool_streak = 0
+                self._last_console_report_mono = now
                 return (
                     f"You have executed {streak} tool calls since your last desktop console update. "
                     f"Briefly update the user via {' or '.join(channels)} "

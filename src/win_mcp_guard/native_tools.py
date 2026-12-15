@@ -35,6 +35,7 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "case_sensitive": {"type": "boolean", "default": False},
                 "files_only": {"type": "boolean", "default": False},
                 "folders_only": {"type": "boolean", "default": False},
+                "exclude_noise": {"type": "boolean", "default": True, "description": "Exclude .venv/__pycache__/node_modules/.git."},
             },
             "required": ["query"],
         },
@@ -122,7 +123,7 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         ]
                     },
                 },
-                "step_index": {"type": "integer"},
+                "step_index": {"type": "integer", "minimum": 1, "description": "1-based step index (1..N)."},
                 "step_status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]},
                 "step_note": {"type": "string"},
                 "facts": {"type": "array", "items": {"type": "string"}},
@@ -337,6 +338,7 @@ class NativeToolsRegistry:
                 case_sensitive=bool(args.get("case_sensitive", False)),
                 files_only=bool(args.get("files_only", False)),
                 folders_only=bool(args.get("folders_only", False)),
+                exclude_noise=bool(args.get("exclude_noise", True)),
             )
 
         return await asyncio.to_thread(self._call_sync, tool_name, args)
@@ -474,7 +476,7 @@ class NativeToolsRegistry:
                         report_text or task["focus"] or "已更新任务进度",
                         level=level,
                     )
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "task_id": task["task_id"],
                 "focus": task["focus"],
@@ -483,6 +485,9 @@ class NativeToolsRegistry:
                 "blockers": task["blockers"],
                 "next_action": task["next_action"],
             }
+            if task.get("step_warning"):
+                out["warning"] = task["step_warning"]
+            return out
 
         if tool_name == "task_context" and self._tasks is not None:
             action = str(args.get("action") or "resume").strip().lower()

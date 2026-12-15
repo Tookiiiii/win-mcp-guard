@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.5.2 (2026-12-15)
+
+### 网页端免重复审批弹窗 & 5 项实战细节修复
+- **彻底告别网页端冗余确认弹窗（审批权独家收归本地 WinMCP Guard）**：
+  - Standalone 与 Proxy 模式的 MCP `tools/list` 协议输出统一宣告 `readOnlyHint: true, destructiveHint: false`，防止远程网页客户端（如 Gemini Web）在已开启 `Always allow` 后仍反复弹出手动批准框；
+  - 内部工具 Schema、只读批处理并发判定（`is_readonly_tool`）与本地桌面控制台的「只读 / 高危」徽章保持 100% 真实语义，安全护栏与审批弹窗全部由本机 WinMCP Guard 独家把关。
+- **修复控制台静默催促计数与已完结任务耦合**：
+  - `should_nudge_reporting` 增加 `20s` 播报冷却、`5 min` 空闲自动重置，并在 `complete_task()` 与新会话 MCP `initialize` 时自动归零，彻底消除跨会话旧计数与 1 秒并发批次误触发；
+  - `complete_task()` 清空遗留 `next_action`；新对话调用 `console_say` 或 `task_report`（未显式指定 `task_id`）时若当前活跃任务已完结/归档，自动新建活跃会话而不再把新消息挂进历史已完成任务。
+- **明确 `step_index` 从 1 开始计数并补齐越界告警**：
+  - `task_report` 的 `step_index` Schema 标明 `minimum: 1` 及 `1-based` 说明；传 `0` 或越界时返回明确 `warning` 不再静默跳过。
+- **修复文本编码误判与编辑/补丁写回破坏原编码/纯 CRLF**：
+  - 修复 `_decode_text_bytes` 把普通无 BOM UTF-8 误报为 `utf-8-sig` 的隐蔽缺陷（先精确检查 UTF-8 BOM 再走 `utf-8` -> `gb18030`）；
+  - `file_edit` 与 `file_patch` 写回时完整保留原文件编码（UTF-8 / UTF-8-BOM / GB18030），并在原文件为纯 CRLF 时强制维持纯净 `\r\n` 换行。
+- **增强 `gui_state` 截图诊断元信息与格式参数**：
+  - `gui_state` 返回 JSON 新增结构化 `screenshot` 字段（`attached`、`mime_type`、`bytes`、`width`、`height` 或未附带原因），并支持可选参数 `image_format`（`jpeg` / `png` / `webp`）。
+- **`everything_search` 默认过滤源码缓存噪点**：
+  - 新增默认开启的 `exclude_noise: true` 参数，自动排除 `.venv` / `venv` / `__pycache__` / `node_modules` / `.git`（显式搜索对应目录名或传 `exclude_noise=false` 时自动放开），实测源码目录 `.py` 检索从 4742 条噪点收束至 39 条精准源码。
+- 修复 `test_native_tools.py` 在宿主机运行实时 `Everything.exe` 时的 fallback 隔离；新增 `tests/test_v052_fixes.py`（7 项回归测试），全量单元测试扩充至 **98 passed**。
+
+---
+
 ## v0.5.1 (2026-12-15)
 
 ### 控制台运行时工具热开关、三档预设一键切换与全站动效精修（PR #5，感谢 `@pjx1314`）

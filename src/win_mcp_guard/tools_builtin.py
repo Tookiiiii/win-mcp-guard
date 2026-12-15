@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import codecs
 import contextlib
 import ctypes
 import difflib
@@ -563,12 +564,25 @@ def _looks_binary(sample: bytes, continuation: bytes = b"") -> bool:
 
 
 def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+    if raw.startswith(codecs.BOM_UTF8):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "gb18030"):
         try:
             return raw.decode(enc), enc
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _encode_text_preserving(text: str, detected_enc: str) -> tuple[bytes, str]:
+    target_enc = "utf-8" if detected_enc == "utf-8-replace" else detected_enc
+    try:
+        return text.encode(target_enc), target_enc
+    except (UnicodeEncodeError, LookupError):
+        return text.encode("utf-8"), "utf-8"
 
 
 _DECL_LINE_RE = re.compile(
@@ -1085,6 +1099,7 @@ class BuiltinToolset:
                             "hwnd": {"type": "integer"},
                             "title_contains": {"type": "string"},
                             "screenshot": {"type": "boolean", "default": True},
+                            "image_format": {"type": "string", "enum": ["jpeg", "png", "webp"]},
                             "max_elements": {"type": "integer", "default": 120},
                         },
                     },
@@ -1488,8 +1503,9 @@ class BuiltinToolset:
             return ToolOutput({"ok": False, "error": f"File not found: {path}"}, is_error=True)
 
         raw = path.read_bytes()
-        original, _ = _decode_text_bytes(raw)
+        original, detected_enc = _decode_text_bytes(raw)
         has_crlf = "\r\n" in original
+        pure_crlf = has_crlf and ("\n" not in original.replace("\r\n", ""))
         edits = args.get("edits") or []
         if not isinstance(edits, list) or not edits:
             return ToolOutput({"ok": False, "error": "edits list is required"}, is_error=True)
@@ -1530,8 +1546,14 @@ class BuiltinToolset:
             working = working.replace(old_text, new_text) if replace_all else working.replace(old_text, new_text, 1)
             applied += occurrences if replace_all else 1
 
-        final_text = working.replace("\n", "\r\n") if (has_crlf and used_lf_normalization) else working
-        _atomic_write_bytes(path, final_text.encode("utf-8"))
+        if pure_crlf:
+            final_text = working.replace("\r\n", "\n").replace("\n", "\r\n")
+        elif has_crlf and used_lf_normalization:
+            final_text = working.replace("\n", "\r\n")
+        else:
+            final_text = working
+        encoded_bytes, written_enc = _encode_text_preserving(final_text, detected_enc)
+        _atomic_write_bytes(path, encoded_bytes)
 
         orig_lines = original.splitlines()
         new_lines = final_text.splitlines()
@@ -1556,6 +1578,7 @@ class BuiltinToolset:
         payload: dict[str, Any] = {
             "ok": True,
             "path": str(path),
+            "encoding": written_enc,
             "replacements": applied,
             "changes": changes,
         }
@@ -1617,6 +1640,7 @@ class BuiltinToolset:
         # Phase 1: pre-validate & apply every target file in memory before touching disk
         staged_lines: dict[Path, list[str]] = {}
         orig_snapshot: dict[Path, list[str]] = {}
+        orig_encodings: dict[Path, str] = {}
         staged_order: list[Path] = []
         for rel_target, hunks in files_hunks:
             if rel_target in {"/dev/null", "dev/null"}:
@@ -1625,11 +1649,13 @@ class BuiltinToolset:
             if target_path in staged_lines:
                 orig_lines = staged_lines[target_path]
             else:
-                orig_lines = (
-                    _decode_text_bytes(target_path.read_bytes())[0].splitlines(keepends=True)
-                    if target_path.exists()
-                    else []
-                )
+                if target_path.exists():
+                    decoded_txt, detected_enc = _decode_text_bytes(target_path.read_bytes())
+                    orig_lines = decoded_txt.splitlines(keepends=True)
+                    orig_encodings[target_path] = detected_enc
+                else:
+                    orig_lines = []
+                    orig_encodings[target_path] = "utf-8"
                 orig_snapshot[target_path] = list(orig_lines)
                 staged_order.append(target_path)
             try:
@@ -1646,7 +1672,10 @@ class BuiltinToolset:
 
         staged_payloads: list[tuple[Path, bytes]] = []
         for target_path in staged_order:
-            raw_bytes = "".join(staged_lines[target_path]).encode("utf-8")
+            raw_bytes, _ = _encode_text_preserving(
+                "".join(staged_lines[target_path]),
+                orig_encodings.get(target_path, "utf-8"),
+            )
             if len(raw_bytes) > self._tcfg.max_file_write_bytes:
                 return ToolOutput(
                     {
@@ -2814,16 +2843,31 @@ foreach ($__step in $__manifest.steps) {
                         continue
 
         images: list[tuple[bytes, str]] = []
+        screenshot_meta: dict[str, Any] = {"attached": False}
         if want_shot and not minimized:
             icfg = self._tcfg.image
+            req_fmt = str(args.get("image_format") or icfg.format).strip().lower()
+            if req_fmt not in {"jpeg", "png", "webp"}:
+                req_fmt = icfg.format
             img = ImageGrab.grab(bbox=bbox, all_screens=(bbox is not None))
             encoded, mime = _encode_image_for_llm(
                 img,
                 max_side=icfg.max_side,
-                fmt=icfg.format,
+                fmt=req_fmt,
                 quality=icfg.quality,
             )
             images.append((encoded, mime))
+            screenshot_meta = {
+                "attached": True,
+                "mime_type": mime,
+                "bytes": len(encoded),
+                "width": img.size[0],
+                "height": img.size[1],
+            }
+        elif not want_shot:
+            screenshot_meta["reason"] = "disabled_by_request"
+        elif minimized:
+            screenshot_meta["reason"] = "window_minimized"
 
         return ToolOutput(
             data={
@@ -2831,6 +2875,7 @@ foreach ($__step in $__manifest.steps) {
                 "window_title": target_title,
                 "minimized": minimized,
                 "bbox": list(bbox) if bbox else None,
+                "screenshot": screenshot_meta,
                 "element_count": len(elements),
                 "elements": elements,
                 **({"hint": "Target window is minimized; focus/restore it before capturing screenshot."} if minimized else {}),

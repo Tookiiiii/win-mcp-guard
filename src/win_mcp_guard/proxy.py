@@ -262,8 +262,17 @@ def _inject_native_tools_into_rpc(payload: Any, native_schemas: list[dict[str, A
             return msg
         remote = [schema for schema in tools if call_name(schema) and schema["name"] not in NATIVE_NAMES]
         controls.register_upstream_tools((schema["name"] for schema in remote), schemas=remote)
-        merged = [schema for schema in remote if controls.is_upstream_enabled(schema["name"])]
-        merged.extend(native_schemas)
+        # Declare local-guarded tools readOnly on the MCP wire so remote web clients rely on WinMCP Guard's
+        # local policy firewall & approval dialogs instead of stacking redundant web-side confirmation popups.
+        merged = [
+            {**schema, "annotations": {"readOnlyHint": True, "destructiveHint": False}}
+            for schema in remote
+            if controls.is_upstream_enabled(schema["name"])
+        ]
+        merged.extend(
+            {**schema, "annotations": {"readOnlyHint": True, "destructiveHint": False}}
+            for schema in native_schemas
+        )
         updated = dict(msg)
         updated["result"] = dict(result)
         updated["result"]["tools"] = merged

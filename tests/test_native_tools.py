@@ -8,7 +8,7 @@ from win_mcp_guard.native_tools import NativeToolsRegistry
 from win_mcp_guard.policy import PolicyEngine
 
 
-def test_everything_filters_forbidden_files_in_fallback(tmp_path: Path) -> None:
+def test_everything_filters_forbidden_files_in_fallback(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "good_report.txt").write_text("hello", encoding="utf-8")
     (tmp_path / "secrets.json").write_text("{}", encoding="utf-8")
     ssh_dir = tmp_path / ".ssh"
@@ -26,6 +26,9 @@ def test_everything_filters_forbidden_files_in_fallback(tmp_path: Path) -> None:
         ),
         pe,
     )
+    # Isolate fallback test even when live Everything.exe / es.exe is running on the host
+    monkeypatch.setattr(ec, "_query_es_cli", lambda *a, **kw: None)
+    monkeypatch.setattr(ec, "_ensure_everything_running", lambda: False)
     res = ec.search(query="good_report", max_results=20)
     assert res["ok"] is True
     paths = [item["path"] for item in res["results"]]
