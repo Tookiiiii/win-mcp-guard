@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.6.0 (2026-12-19)
+
+### 极速宿主机外骨骼 & 官方 Gemini Windows 桌面端协同架构升级
+本版本确立「顺势放权瘦身 + 5 项硬核集中发力」路线：将屏幕视觉、公网搜索与轻度单目录整理交由官方 Gemini 桌面端原生处理（不引入重型 OCR/OpenCV 依赖、不增加冗余预设档位、不切不稳的 QUIC），集中打造宿主机核心执行力、桌面精准宏与隧道高可用：
+
+- **常驻 PowerShell 会话池（`src/win_mcp_guard/shell_pool.py`）**：
+  - 接入 `run_shell` 单命令与 `commands=[...]` 批处理（后台长任务 `job_start` 保持独立进程）；优先复用 `pwsh`（PowerShell 7）并无缝回退 `powershell.exe`，非 Windows 提供同协议 `bash` 回退以支持跨平台 CI；
+  - 单条命令采用子作用域与 .NET 环境变量快照恢复，彻底隔绝 `cwd` / 环境变量 / 局部变量泄漏；批处理在单一子作用域内顺序共享变量与 `cwd`、结束后自动清理；支持 `exit N`、硬退出、超时杀进程树与后台自动补池，连续 20 条热命令提速 **10×–16×**（~23ms/条）；
+  - 新增 `native_tools.shell_pool` 配置段（`enabled`、`size`、`prefer_pwsh`、`max_commands_per_shell`、`isolate_env`）。
+- **常驻 Python 内核（`src/win_mcp_guard/py_kernel.py`）**：
+  - `run_python` 新增可选参数 `session`（命名常驻会话，如 `session="main"`）与 `reset`（强制重置）；不传 `session` 仍走原一次性进程 100% 向后兼容；
+  - 采用 `os.dup(0/1)` 隔离私有 JSON-line 协议信道，即便 C 扩展直写 OS fd 1/2 也不污染协议；支持类 Jupyter AST 末行表达式自动回显、异常后保留变量、超时强杀并标记 `kernel_restarted: true`、LRU 淘汰与后台空闲回收；复用宿主机库（如 `numpy`）时二次调用低至 **~3ms**；
+  - 新增 `native_tools.py_kernel` 配置段（`enabled`、`max_sessions`、`idle_timeout_s`）。
+- **超轻量深层 UIA 定位 & 桌面宏批处理（`gui_state` / `gui_action`）**：
+  - `gui_state` 默认 `screenshot=false`（把看屏放权给官方 Window Sharing，仍支持显式 `screenshot=true` 与 `image_format`）；默认遍历深度由 6 提升至 **16**（可调至 24，带 2500 节点访问上限防卡死），自动穿透无名 `PaneControl`/`GroupControl`/`CustomControl` 布局容器而不浪费配额，精准捕获 Electron/Chromium 深层交互控件；同步提升 `_find_uia_control` 深度上限；
+  - `gui_action` 新增最多 20 步有序宏 `steps=[...]`（新增 `wait` 延时步骤、`stop_on_error`、`title_contains`）以及 `return_state=true`（等待 `settle_ms` 后同轮附带精炼无图 `post_state`），把 4–5 轮公网往返压缩为 1 轮；同步更新 `PolicyEngine` 宏摘要与风险评估；
+  - 新增 `native_tools.gui_state_default_screenshot` 与 `native_tools.gui_state_max_depth` 配置项。
+- **Cloudflare 隧道假 IP 自愈、一键重连入口 & 非 SSE GZip 压缩**：
+  - `ProcessSupervisor` 新增后台增量日志看门狗，精准识别 Clash/TUN 遗留 `198.18.x.x:7844` Fake-IP 超时、`there are no free edge addresses left`、边沿断链与意外退出，按 5s→60s 指数退避自动重连并同步刷新公网 URL（保持 `http2` 默认协议、忽略正常的 `context canceled`、紧急熔断时立刻停止看门狗）；
+  - 新增本机独占接口 `POST /api/local/tunnel/reconnect`（受三重防公网锁保护），控制台「接入与指令」页与系统托盘菜单均新增一键 **「重连隧道」**；新增 `tunnel.auto_reconnect` 与 `tunnel.watchdog_interval_s` 配置；
+  - `mcp_server.py` 新增外科级 `_NonSseGZipMiddleware`（`server.gzip_responses` / `server.gzip_min_bytes`），自动压缩 ≥1KB 的 JSON/HTML 响应（大载荷自动下沉线程），并严格绕过 `text/event-stream` SSE 与 `HEAD`，保证 SSE 保活心跳与控制台实时流零缓冲。
+- **柔化默认汇报催促 & 升级协作指令**：
+  - 新增 `tasks` 配置段（`nudge_enabled`、`nudge_interval: 8`、`nudge_cooldown_s: 45.0`、`nudge_idle_reset_s: 300.0`），减少与官方 Task 模式进度条的重复打扰，完整保留 `console_say` 必回对话、硬刹车急停与 `task_context` 跨窗交接；
+  - 精炼更新 `build_mcp_server_instructions()` 与 `build_gemini_user_prompt_snippet()`，按实时工具启用态动态引导 `run_python(session=...)`、无图深层 `gui_state` 与 1-RTT 宏 `gui_action`。
+- **实测基准与测试覆盖**：
+  - 本机实测：`shell_pool` 20 条热命令 **343.6 ms（17.2 ms/条）**、`py_kernel` 20 次热调用 **48.5 ms（2.4 ms/次）**、`tools/list` GZip 后 **2,510 B（原体积 21.5%）**；
+  - 新增 `tests/test_v060_shell_pool.py`、`tests/test_v060_py_kernel.py`、`tests/test_v060_gui_tunnel_gzip.py`（16 项专项测试），全量测试扩充至 **114 passed**。
+
+---
+
 ## v0.5.2 (2026-12-15)
 
 ### 网页端免重复审批弹窗 & 5 项实战细节修复

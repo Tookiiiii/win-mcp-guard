@@ -66,8 +66,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     runtime = GuardRuntime(cfg)
-    app = create_guard_app(runtime)
     supervisor = ProcessSupervisor(runtime)
+    app = create_guard_app(
+        runtime,
+        get_public_mcp_url=(lambda: (supervisor.active_public_url + "/mcp") if supervisor.active_public_url else ""),
+        on_reconnect_tunnel=(
+            (lambda: supervisor.reconnect_tunnel(reason="控制台手动重连隧道"))
+            if supervisor.manages_tunnel
+            else None
+        ),
+    )
     if supervisor.enabled:
         supervisor.start_all()
     try:

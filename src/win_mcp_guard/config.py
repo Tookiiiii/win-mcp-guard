@@ -113,6 +113,8 @@ class ServerConfig(BaseModel):
     public_base_url: str | None = None
     console_enabled: bool = True
     exit_on_console_close: bool = True
+    gzip_responses: bool = True
+    gzip_min_bytes: int = 1024
     # Proxy-mode-only fields (kept for optional compatibility mode)
     upstream_url: str = "http://127.0.0.1:8766"
     request_timeout_s: float = 180.0
@@ -134,6 +136,8 @@ class TunnelConfig(BaseModel):
     cloudflared_exe: str | None = None
     cloudflared_config: str | None = None
     protocol: str = "http2"
+    auto_reconnect: bool = True
+    watchdog_interval_s: float = 5.0
 
 
 class PolicyConfig(BaseModel):
@@ -199,6 +203,27 @@ class ImageOptimizationConfig(BaseModel):
     passthrough_max_bytes: int = 300_000
 
 
+class ShellPoolConfig(BaseModel):
+    enabled: bool = True
+    size: int = 2
+    prefer_pwsh: bool = True
+    max_commands_per_shell: int = 200
+    isolate_env: bool = True
+
+
+class PyKernelConfig(BaseModel):
+    enabled: bool = True
+    max_sessions: int = 6
+    idle_timeout_s: int = 900
+
+
+class TaskContinuityConfig(BaseModel):
+    nudge_enabled: bool = True
+    nudge_interval: int = 8
+    nudge_cooldown_s: float = 45.0
+    nudge_idle_reset_s: float = 300.0
+
+
 ToolProfile = Literal["full", "dev", "minimal"]
 
 
@@ -209,6 +234,8 @@ class NativeToolsConfig(BaseModel):
     tool_profile: ToolProfile = "full"
     disabled_tools: list[str] = Field(default_factory=list)
     python_executable: str | None = None
+    gui_state_default_screenshot: bool = False
+    gui_state_max_depth: int = 16
     browser_profiles_dir: str = "state/browser_profiles"
     browser_snapshot_default_screenshot: bool = False
     browser_text_max_chars: int = 8_000
@@ -218,6 +245,8 @@ class NativeToolsConfig(BaseModel):
     shell_max_timeout_s: int = 600
     max_file_read_bytes: int = 2_000_000
     max_file_write_bytes: int = 10_000_000
+    shell_pool: ShellPoolConfig = Field(default_factory=ShellPoolConfig)
+    py_kernel: PyKernelConfig = Field(default_factory=PyKernelConfig)
     image: ImageOptimizationConfig = Field(default_factory=ImageOptimizationConfig)
     everything: EverythingToolConfig = Field(default_factory=EverythingToolConfig)
     desktop_notify: NotifyToolConfig = Field(default_factory=NotifyToolConfig)
@@ -254,6 +283,7 @@ class GuardConfig(BaseModel):
     tunnel: TunnelConfig = Field(default_factory=TunnelConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     redactor: RedactorConfig = Field(default_factory=RedactorConfig)
+    tasks: TaskContinuityConfig = Field(default_factory=TaskContinuityConfig)
     native_tools: NativeToolsConfig = Field(default_factory=NativeToolsConfig)
     supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)

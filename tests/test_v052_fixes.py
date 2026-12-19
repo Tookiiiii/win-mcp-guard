@@ -124,14 +124,14 @@ async def test_nudge_cooldown_idle_reset_and_new_session_reset(tmp_path: Path) -
     app = create_guard_app(runtime)
     try:
         tasks = runtime.tasks
-        # Rapid burst of 6 tool calls within cooldown (default 20s) should NOT nudge
-        for _ in range(6):
+        # Rapid burst of 8 tool calls within cooldown (default 45s) should NOT nudge
+        for _ in range(8):
             assert tasks.should_nudge_reporting("file_list") is None
 
         # Once cooldown has elapsed, next call fires exactly once and resets streak + cooldown
-        tasks._last_console_report_mono -= 25.0
+        tasks._last_console_report_mono -= 50.0
         nudge = tasks.should_nudge_reporting("file_list")
-        assert nudge is not None and "7 tool calls" in nudge
+        assert nudge is not None and "9 tool calls" in nudge
         assert tasks.should_nudge_reporting("file_list") is None
 
         # Idle gap resets streak completely

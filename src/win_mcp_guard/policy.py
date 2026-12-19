@@ -920,13 +920,27 @@ class PolicyEngine:
 
         # 10. Desktop GUI action
         if tool_name in GUI_MUTATION_TOOLS:
+            raw_steps = args.get("steps")
+            raw_actions = args.get("actions")
+            if isinstance(raw_steps, list) and raw_steps:
+                step_names = [
+                    str(s.get("action") or "?") if isinstance(s, dict) else "?"
+                    for s in raw_steps[:5]
+                ]
+                suffix = ", ..." if len(raw_steps) > 5 else ""
+                gui_summary = f"gui_action(steps={len(raw_steps)}: {', '.join(step_names)}{suffix})"
+            elif isinstance(raw_actions, list):
+                gui_summary = f"gui_action(window={args.get('window_id')}, actions={len(raw_actions)})"
+            else:
+                gui_summary = f"gui_action({args.get('action') or args.get('window_id')})"
+
             if self._mode == "strict_readonly":
                 return PolicyDecision(
                     action="deny",
                     risk="high",
                     rule_id="strict_readonly_block",
                     reason="Strict read-only mode blocks desktop mouse/keyboard input.",
-                    summary=f"gui_action(window={args.get('window_id')})",
+                    summary=gui_summary,
                 )
             if self._mode == "turbo":
                 return PolicyDecision(
@@ -934,7 +948,7 @@ class PolicyEngine:
                     risk="medium",
                     rule_id="turbo_gui_allowed",
                     reason="Turbo mode allows desktop GUI actions.",
-                    summary=f"gui_action({args.get('action')})",
+                    summary=gui_summary,
                 )
             if self._config.gui_action_requires_approval or self._mode == "approval_all":
                 return PolicyDecision(
@@ -942,14 +956,14 @@ class PolicyEngine:
                     risk="high",
                     rule_id="gui_action_approval",
                     reason="Desktop GUI automation performs live mouse/keyboard actions on your PC.",
-                    summary=f"gui_action(window={args.get('window_id')}, actions={len(args.get('actions') or [])})",
+                    summary=gui_summary,
                 )
             return PolicyDecision(
                 action="allow",
                 risk="medium",
                 rule_id="gui_action_allowed",
                 reason="Desktop GUI action allowed by policy.",
-                summary=f"gui_action(window={args.get('window_id')})",
+                summary=gui_summary,
             )
 
         # 11. Browser tools

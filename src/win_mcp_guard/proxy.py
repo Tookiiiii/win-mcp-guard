@@ -62,6 +62,10 @@ class GuardRuntime:
             is_tool_enabled=self.tool_enabled,
             max_spillover_files=config.redactor.max_spillover_files,
             max_spillover_bytes=config.redactor.max_spillover_bytes,
+            nudge_enabled=config.tasks.nudge_enabled,
+            nudge_interval=config.tasks.nudge_interval,
+            nudge_cooldown_s=config.tasks.nudge_cooldown_s,
+            nudge_idle_reset_s=config.tasks.nudge_idle_reset_s,
         )
         self.native_tools = NativeToolsRegistry(
             config,

@@ -81,6 +81,7 @@ def mount_console_routes(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> None:
@@ -194,6 +195,7 @@ def mount_console_routes(
             "counts": _compute_counts(),
             "inline_spillover_chars": runtime.config.redactor.inline_spillover_chars,
             "can_pick_directory": on_pick_directory is not None,
+            "can_reconnect_tunnel": on_reconnect_tunnel is not None,
             "exit_on_console_close": runtime.exit_on_console_close,
             "can_shutdown": on_app_shutdown is not None,
         }
@@ -762,6 +764,19 @@ def mount_console_routes(
             except Exception:
                 pass
         return {"ok": True, "exit_on_console_close": runtime.exit_on_console_close}
+
+    @app.post("/api/local/tunnel/reconnect")
+    async def api_reconnect_tunnel(request: Request):
+        _require_local_api(request)
+        if on_reconnect_tunnel is None:
+            raise HTTPException(status_code=400, detail="Tunnel reconnect is unavailable (no managed tunnel).")
+        result = await asyncio.to_thread(on_reconnect_tunnel)
+        runtime._notify_status()
+        payload = result if isinstance(result, dict) else {"ok": bool(result)}
+        return JSONResponse(
+            {"ok": bool(payload.get("ok", False)), **payload, "guard": _build_guard_snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/local/shutdown")
     async def api_shutdown_app(request: Request):

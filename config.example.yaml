@@ -1,4 +1,4 @@
-# WinMCP Guard v0.5 — Public Sanitized Configuration Template (Standalone All-in-One)
+# WinMCP Guard v0.6 — Public Sanitized Configuration Template (Standalone All-in-One)
 # Run `win-mcp-guard init` or copy this file to `config.local.yaml` (gitignored).
 
 server:
@@ -14,6 +14,9 @@ server:
   console_enabled: true
   # Automatically stop WinMCP Guard + tunnel when the Console window is closed (set false to keep running in tray)
   exit_on_console_close: true
+  # GZip-compress compressible non-SSE responses >= gzip_min_bytes (strictly skips text/event-stream SSE!)
+  gzip_responses: true
+  gzip_min_bytes: 1024
 
 oauth:
   enabled: true
@@ -33,6 +36,9 @@ tunnel:
   cloudflared_exe: null
   cloudflared_config: null
   protocol: "http2"
+  # Auto-heal stale Fake-IP (198.18.x.x) / TUN dead-links or unexpected cloudflared exits
+  auto_reconnect: true
+  watchdog_interval_s: 5.0
 
 policy:
   # Modes (switchable live from the Windows System Tray):
@@ -69,6 +75,13 @@ redactor:
   # Additional local secret files whose exact values will never be allowed to leave your PC
   secret_files: []
 
+tasks:
+  # 控制台静默汇报温和提醒（8 次执行工具且距上次播报 >= 45s；兼容官方 Task 模式不刷屏）
+  nudge_enabled: true
+  nudge_interval: 8
+  nudge_cooldown_s: 45.0
+  nudge_idle_reset_s: 300.0
+
 native_tools:
   enabled: true
   enable_gui_tools: true
@@ -80,6 +93,21 @@ native_tools:
   # 控制台运行时热开关的覆写默认保存在 `state/tools_state.json`（随 `oauth.state_dir` 配置），不会改写 config.local.yaml。
   # Optional explicit Python executable for `run_python`. Leave null to auto-detect the host Python (skipping Guard's .venv & WindowsApps stub).
   python_executable: null
+  # gui_state 默认纯文本深层 UIA 树（不附带截图，把看屏交给官方窗口共享；其他客户端仍可传 screenshot=true）
+  gui_state_default_screenshot: false
+  gui_state_max_depth: 16
+  # 常驻 PowerShell 会话池（单条热命令从 ~370ms 降至 ~20-30ms，支持 cwd/环境变量隔离与超时自愈）
+  shell_pool:
+    enabled: true
+    size: 2
+    prefer_pwsh: true
+    max_commands_per_shell: 200
+    isolate_env: true
+  # 常驻 Python 内核（run_python 传 session='main' 复用导入库与变量，二次调用低至 ~3ms）
+  py_kernel:
+    enabled: true
+    max_sessions: 6
+    idle_timeout_s: 900
   # Isolated directory for Playwright persistent work profiles (`browser_open(profile=...)`), completely separate from daily Chrome/Edge.
   browser_profiles_dir: "state/browser_profiles"
   # browser_snapshot 默认是否附带截图（默认 false，按需传 screenshot=true，大幅节省网页端上下文 token）

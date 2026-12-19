@@ -71,8 +71,8 @@ _STOP_INTENT_RE = re.compile(
     r"\b(?:stop|pause|halt|abort|cancel\s+task|wait\s+stop)\b)",
     re.IGNORECASE,
 )
-_NUDGE_INTERVAL = 4
-_NUDGE_COOLDOWN_S = 20.0
+_NUDGE_INTERVAL = 8
+_NUDGE_COOLDOWN_S = 45.0
 _NUDGE_IDLE_RESET_S = 300.0
 _MAX_TASKS = 40
 _MAX_ENTRIES_PER_TASK = 120
@@ -302,13 +302,19 @@ _GUIDANCE = (
     ("file_read", "Use `file_read(symbol=...)`, `file_read(paths=[...])` or `file_read(path='spill:xxxxxx')` by range.",
      "用 `file_read(symbol=...)` 精读函数，`file_read(paths=[...])` 批量读，`file_read(path='spill:xxxxxx')` 分段读落盘结果。"),
     ("run_shell", "Batch short commands with `run_shell(commands=[...])`.", "用 `run_shell(commands=[...])` 合并短命令。"),
-    ("run_python", "Combine transforms in one `run_python` script.", "批量处理优先用 `run_python`。"),
+    ("run_python", "Combine transforms in `run_python`; pass `session='main'` to keep imports/vars warm across calls.",
+     "批量处理优先用 `run_python`，传 `session='main'` 可常驻复用库与变量。"),
     ("job_tail", "Filter logs via `job_tail(grep=..., since_line=...)`.", "用 `job_tail(grep=..., since_line=...)` 查日志。"),
-    ("task_begin", "For 3+ calls, register goal and steps once with `task_begin`.", "多步骤任务先用 `task_begin` 登记目标与步骤。"),
-    ("task_context", "Use `task_context(action='resume'|'checkpoint'|'complete')` for handoff.",
+    ("gui_state", "Use `gui_state` for fast text-only UIA targeting (rely on Window Sharing for vision; pass `screenshot=true` only if needed).",
+     "桌面控件定位用 `gui_state` 纯文本 UIA 树（看屏交给官方窗口共享，仅按需传 `screenshot=true`）。"),
+    ("gui_action", "Chain desktop steps in 1 call via `gui_action(steps=[...], return_state=true)`.",
+     "桌面多步操作用 `gui_action(steps=[...], return_state=true)` 一次完成并回看终态。"),
+    ("task_begin", "For long multi-chat tasks, optionally register goal and steps once with `task_begin`.",
+     "跨对话长任务可用 `task_begin` 登记目标与步骤。"),
+    ("task_context", "Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff.",
      "用 `task_context(action='resume'|'checkpoint'|'complete')` 接续、保存或完成任务。"),
-    ("task_report", "After each wave use `task_report` for brief Chinese progress, facts and ruled-out paths.",
-     "每轮推进或遇阻时，用 `task_report` 简短汇报中文进度、事实和已排除的路径。"),
+    ("task_report", "At major milestones or blockers, use `task_report` to save facts and ruled-out paths.",
+     "关键里程碑或遇阻时，用 `task_report` 简短记录结论、进展与已排除路径。"),
     ("console_say", "Reply immediately to live console messages via `console_say(message=...)`.",
      "收到控制台消息时，立即用 `console_say(message=...)` 回复。"),
 )
@@ -340,6 +346,8 @@ class TaskContinuityStore:
         max_spillover_files: int = 200,
         max_spillover_bytes: int = 500_000_000,
         is_tool_enabled: Callable[[str], bool] = _always_enabled,
+        nudge_enabled: bool = True,
+        nudge_interval: int = _NUDGE_INTERVAL,
         nudge_cooldown_s: float = _NUDGE_COOLDOWN_S,
         nudge_idle_reset_s: float = _NUDGE_IDLE_RESET_S,
     ):
@@ -364,6 +372,8 @@ class TaskContinuityStore:
         self._unreported_tool_streak: int = 0
         self._last_tool_call_mono: float = 0.0
         self._last_console_report_mono: float = time.monotonic()
+        self._nudge_enabled: bool = bool(nudge_enabled)
+        self._nudge_interval: int = max(1, int(nudge_interval))
         self._nudge_cooldown_s: float = max(0.0, float(nudge_cooldown_s))
         self._nudge_idle_reset_s: float = max(1.0, float(nudge_idle_reset_s))
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
@@ -1411,6 +1421,8 @@ class TaskContinuityStore:
 
     def should_nudge_reporting(self, tool_name: str) -> str | None:
         """Gently remind a silent web AI to speak/report after N consecutive calls AND cooldown elapsed."""
+        if not self._nudge_enabled:
+            return None
         now = time.monotonic()
         with self._lock:
             if tool_name in _GATE_EXEMPT_TOOLS:
@@ -1425,7 +1437,7 @@ class TaskContinuityStore:
             self._last_tool_call_mono = now
             self._unreported_tool_streak += 1
             streak = self._unreported_tool_streak
-            if streak >= _NUDGE_INTERVAL and (now - self._last_console_report_mono) >= self._nudge_cooldown_s:
+            if streak >= self._nudge_interval and (now - self._last_console_report_mono) >= self._nudge_cooldown_s:
                 channels = [f"`{name}`" for name in ("task_report", "console_say") if self._is_tool_enabled(name)]
                 if not channels:
                     return None
@@ -1434,7 +1446,7 @@ class TaskContinuityStore:
                 return (
                     f"You have executed {streak} tool calls since your last desktop console update. "
                     f"Briefly update the user via {' or '.join(channels)} "
-                    "so they are not left waiting in silence."
+                    "at the next natural milestone if helpful."
                 )
             return None
 

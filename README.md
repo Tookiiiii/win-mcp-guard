@@ -17,6 +17,21 @@
 
 ---
 
+## v0.6.0 极速宿主机外骨骼 & 官方 Gemini 桌面端深度协同
+
+顺势将看屏视觉、公网搜索与轻度单目录整理放权给官方 Gemini Windows 桌面端（Window Sharing / Connected Local Folders），集中发力官方沙盒做不到的 5 项硬核宿主机能力：
+
+- **常驻 PowerShell 会话池（10×–16× 提速）**：新增 `shell_pool.py` 维护热启动 `pwsh` / `powershell.exe` 常驻工作池（非 Windows 自动回退 `bash`），实测连续 20 条热命令低至 **~23 ms/条**（冷启动 PowerShell 5.1 约 370 ms/条）；保持单调用 `cwd`/环境变量/变量严格隔离、`run_shell(commands=[...])` 同批共享变量、超时精准杀树与自动补池。
+- **常驻 Python 内核（`run_python(session=..., reset=...)`）**：新增 `py_kernel.py` 支持命名常驻会话，首次加载 `numpy`/`pandas`/`openpyxl` 后跨调用复用变量与导入库（实测二次调用低至 **~3 ms**，较冷启动提速 **50×+**）；采用 `os.dup(0/1)` FD 级协议隔离（C 扩展直写 fd 1/2 不污染协议）、支持类 Jupyter 末行表达式自动回显与空闲自动回收。
+- **超轻量深层 UIA 定位 + 桌面宏批处理（`gui_state` / `gui_action`）**：
+  - `gui_state` 默认 `screenshot=false`（省下公网回传大图流量，把看屏交给官方窗口共享，仍保留 `screenshot=true` 与 `image_format` 兼容其他客户端），遍历深度提至 **16 层**（最高 24 层）并自动跳过无名布局容器，直达 Electron/Chromium 深层交互控件；
+  - `gui_action` 新增最多 20 步有序宏 `steps=[...]`（支持 `wait` 延时与 `stop_on_error`）以及 `return_state=true` 同轮附带精炼 UIA 终态，把 4–5 轮公网往返压缩到 **1 轮**。
+- **Cloudflare 隧道假 IP / TUN 断链自愈 + 非 SSE GZip 压缩**：
+  - `ProcessSupervisor` 新增后台增量日志看门狗，自动识别 Clash/TUN 切换遗留的 `198.18.x.x:7844` Fake-IP 僵死、`no free edge addresses left` 与进程异常退出，按指数退避自动重连（保留 `http2` 默认协议、绝不误杀正常 `context canceled`、紧急熔断时立即停止看门狗）；
+  - 控制台接入页与系统托盘菜单均新增一键 **「重连隧道」**（本机独占 `POST /api/local/tunnel/reconnect`）；
+  - 新增外科级 `_NonSseGZipMiddleware` 压缩 ≥1KB 的 JSON/HTML 响应，严格跳过 `text/event-stream` SSE 与 `HEAD`，保证保活心跳与实时流零缓冲。
+- **柔化默认汇报催促 & 零新增硬依赖**：默认静默催促调软为 **8 次 / 45s 冷却**（可在 `tasks.*` 自由配置或关闭），与官方 Task 模式进度条和谐共处，同时 100% 保留 `console_say` 实时对讲、硬刹车急停、`task_context` 跨窗交接与全套本地安全防线。
+
 ## v0.5.0 性能与上下文大瘦身亮点
 
 - **全链路异步化、主循环零阻塞**：脱敏引擎字面量预筛 + 去重复扫描（2MB 日志格式化从 **~662ms → ~25ms**，事件循环最大停顿从 **677ms → < 35ms**）；任务状态后台单线程异步落盘（满载汇报 **295ms → < 1ms**）；审计日志常驻写线程轮转与控制台 SSE 80ms 合并推送。
@@ -59,7 +74,7 @@ Cloudflare Tunnel（支持永久自定义域名 OR 免域名快捷隧道 *.trycl
         │
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                     WinMCP Guard（独立完全体 v0.5）                      │
+│                     WinMCP Guard（独立完全体 v0.6）                      │
 │                                                                         │
 │  [1] 内置 OAuth 2.1 授权服务端（RFC 9728 / 8414 / 7591 / 7636 PKCE）     │
 │      • 暗/亮自适应 PIN 授权页 + IP 爆破限流 + Refresh Token 轮换         │

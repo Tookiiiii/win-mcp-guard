@@ -9,12 +9,22 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
 from .proxy import GuardRuntime
 
 _QUICK_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_TUNNEL_HEALTHY_RE = re.compile(r"Registered tunnel connection", re.IGNORECASE)
+_TUNNEL_DEAD_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
+    # Clash/TUN stale Fake-IP (198.18.0.0/15) or exhausted edge pool -> heal quickly
+    (re.compile(r"dial tcp 198\.18\.\d+\.\d+:\d+:.*timeout", re.IGNORECASE), 2),
+    (re.compile(r"there are no free edge addresses left", re.IGNORECASE), 3),
+    (re.compile(r"Unable to establish connection with Cloudflare edge", re.IGNORECASE), 1),
+    (re.compile(r"dial tcp [^:\s]+:7844:\s*i/o timeout", re.IGNORECASE), 1),
+)
+_TUNNEL_DEAD_THRESHOLD = 3
 
 
 def _kill_process_tree(pid: int) -> None:
@@ -61,11 +71,21 @@ class ProcessSupervisor:
         self._lsm_proc: subprocess.Popen[bytes] | None = None
         self._cf_proc: subprocess.Popen[bytes] | None = None
         self._log_handles: list[object] = []
+        self._cf_log_handles: list[object] = []
         self._active_tunnel_url: str | None = (
             self._cfg.server.public_base_url.rstrip("/")
             if self._cfg.server.public_base_url
             else None
         )
+        self._reconnect_lock = threading.Lock()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._err_log_offset: int = 0
+        self._dead_score: int = 0
+        self._last_tunnel_error: str = ""
+        self._reconnect_backoff_s: float = 5.0
+        self._next_reconnect_mono: float = 0.0
+        self._tunnel_reconnect_count: int = 0
 
     @property
     def manages_tunnel(self) -> bool:
@@ -86,7 +106,16 @@ class ProcessSupervisor:
         with self._lock:
             return self._active_tunnel_url
 
+    def _close_cf_logs(self) -> None:
+        for h in self._cf_log_handles:
+            try:
+                h.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self._cf_log_handles.clear()
+
     def _close_logs(self) -> None:
+        self._close_cf_logs()
         for h in self._log_handles:
             try:
                 h.close()  # type: ignore[attr-defined]
@@ -103,9 +132,130 @@ class ProcessSupervisor:
             oauth.set_public_base_url(clean)
         self._runtime._notify_status()
 
+    def _tunnel_err_log_path(self) -> Path:
+        return self._cfg.resolve_local_path("logs") / "cloudflared.err.log"
+
+    def _start_watchdog_if_enabled(self) -> None:
+        if not self.manages_tunnel or not bool(getattr(self._tun_cfg, "auto_reconnect", True)):
+            return
+        with self._lock:
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            self._watchdog_stop.clear()
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                name="wmg-tunnel-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def _stop_watchdog(self) -> None:
+        self._watchdog_stop.set()
+        with self._lock:
+            th = self._watchdog_thread
+            self._watchdog_thread = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+
+    def check_tunnel_health_once(self) -> tuple[bool, str]:
+        """Incrementally inspect cloudflared liveness & err log for Fake-IP / TUN dead-link patterns."""
+        if not self.manages_tunnel or self._runtime.is_killed:
+            return True, ""
+
+        with self._lock:
+            proc = self._cf_proc
+        if proc is not None and proc.poll() is not None:
+            return False, f"cloudflared exited unexpectedly (code={proc.returncode})"
+
+        err_path = self._tunnel_err_log_path()
+        if err_path.exists():
+            try:
+                size = err_path.stat().st_size
+                if size < self._err_log_offset:
+                    self._err_log_offset = 0
+                if size > self._err_log_offset:
+                    with err_path.open("rb") as fh:
+                        fh.seek(self._err_log_offset)
+                        chunk = fh.read(min(262_144, size - self._err_log_offset))
+                        self._err_log_offset = fh.tell()
+                    for raw_ln in chunk.decode("utf-8", errors="replace").splitlines():
+                        line = raw_ln.strip()
+                        if not line:
+                            continue
+                        if _TUNNEL_HEALTHY_RE.search(line):
+                            self._dead_score = 0
+                            self._last_tunnel_error = ""
+                            self._reconnect_backoff_s = 5.0
+                            continue
+                        for pat, weight in _TUNNEL_DEAD_RULES:
+                            if pat.search(line):
+                                self._dead_score += weight
+                                self._last_tunnel_error = line[:180]
+                                break
+            except OSError:
+                pass
+
+        if self._dead_score >= _TUNNEL_DEAD_THRESHOLD:
+            return False, f"Tunnel dead-link detected ({self._last_tunnel_error})"
+        return True, ""
+
+    def _watchdog_loop(self) -> None:
+        interval = max(0.05, float(getattr(self._tun_cfg, "watchdog_interval_s", 5.0)))
+        while not self._watchdog_stop.wait(timeout=interval):
+            if self._runtime.is_killed:
+                continue
+            healthy, reason = self.check_tunnel_health_once()
+            if healthy:
+                continue
+            now = time.monotonic()
+            if now < self._next_reconnect_mono:
+                continue
+            self._next_reconnect_mono = now + self._reconnect_backoff_s
+            self._reconnect_backoff_s = min(60.0, self._reconnect_backoff_s * 2.0)
+            self._runtime.event_bus.emit(
+                kind="system",
+                tool="tunnel",
+                outcome="error",
+                risk="medium",
+                summary=f"检测到隧道断链/假 IP 僵死，自动重连中（{reason[:120]}）",
+            )
+            res = self.reconnect_tunnel(reason=f"自动自愈：{reason[:100]}", _from_watchdog=True)
+            if res.get("ok"):
+                self._reconnect_backoff_s = 5.0
+
+    def reconnect_tunnel(self, *, reason: str = "Manual tunnel reconnect", _from_watchdog: bool = False) -> dict[str, Any]:
+        """Thread-safe tunnel restart that clears stale Fake-IP/TUN connections and refreshes quick/named URL."""
+        if not self.manages_tunnel:
+            return {"ok": False, "detail": "No managed Cloudflare tunnel is configured."}
+        if self._runtime.is_killed:
+            return {"ok": False, "detail": "Kill Switch is active; resume guard before reconnecting tunnel."}
+        with self._reconnect_lock:
+            mode = self._tun_cfg.mode if self._cfg.server.mode == "standalone" else "named"
+            if not _from_watchdog:
+                self._runtime.event_bus.emit(
+                    kind="system",
+                    tool="tunnel",
+                    outcome="info",
+                    risk="low",
+                    summary=f"正在重连 Cloudflare {mode} 隧道...",
+                    detail=reason,
+                )
+            ok = self.start_tunnel(_start_watchdog=not _from_watchdog)
+            if ok:
+                self._tunnel_reconnect_count += 1
+            pub = self.active_public_url
+            return {
+                "ok": ok,
+                "mode": mode,
+                "public_url": pub,
+                "mcp_url": (pub.rstrip("/") + "/mcp") if pub else None,
+                "reconnect_count": self._tunnel_reconnect_count,
+                "detail": "Tunnel reconnected" if ok else "Tunnel restart did not reach ready state yet",
+            }
+
     # ---------- Standalone / Proxy Cloudflare Tunnel ----------
 
-    def start_tunnel(self) -> bool:
+    def start_tunnel(self, *, _start_watchdog: bool = True) -> bool:
         if not self.manages_tunnel:
             return True
 
@@ -132,6 +282,9 @@ class ProcessSupervisor:
 
         with self._lock:
             self.stop_cloudflared()
+            self._err_log_offset = 0
+            self._dead_score = 0
+            self._last_tunnel_error = ""
             if mode == "named":
                 if not cf_cfg_path or not Path(cf_cfg_path).exists():
                     self._runtime.event_bus.emit(
@@ -155,7 +308,7 @@ class ProcessSupervisor:
 
             out_f = out_path.open("wb")
             err_f = err_path.open("wb")
-            self._log_handles.extend([out_f, err_f])
+            self._cf_log_handles.extend([out_f, err_f])
 
             self._cf_proc = subprocess.Popen(
                 cmd,
@@ -189,6 +342,14 @@ class ProcessSupervisor:
                     ).rstrip("/")
                     break
             time.sleep(0.35)
+
+        try:
+            self._err_log_offset = err_path.stat().st_size if err_path.exists() else 0
+        except OSError:
+            self._err_log_offset = 0
+
+        if _start_watchdog:
+            self._start_watchdog_if_enabled()
 
         if ready_url:
             self._sync_public_url(ready_url)
@@ -317,6 +478,7 @@ class ProcessSupervisor:
             if self._cf_proc is not None:
                 _kill_process_tree(self._cf_proc.pid)
                 self._cf_proc = None
+            self._close_cf_logs()
 
     def start_all(self) -> bool:
         ok_up = self.start_upstream()
@@ -324,6 +486,7 @@ class ProcessSupervisor:
         return ok_up and ok_tun
 
     def stop_all(self) -> None:
+        self._stop_watchdog()
         self.stop_cloudflared()
         self.stop_upstream()
         toolset = getattr(self._runtime, "toolset", None)
@@ -333,6 +496,7 @@ class ProcessSupervisor:
 
     def emergency_kill(self, reason: str = "User triggered Kill Switch") -> None:
         self._runtime.engage_kill_switch(reason)
+        self._stop_watchdog()
         toolset = getattr(self._runtime, "toolset", None)
         if toolset is not None:
             killed = toolset.kill_all_jobs()

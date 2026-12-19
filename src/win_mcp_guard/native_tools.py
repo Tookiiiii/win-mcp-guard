@@ -23,19 +23,19 @@ from .tool_controls import ToolControls
 NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "everything_search": {
         "name": "everything_search",
-        "description": "Fast whole-PC file/folder search via Windows Everything index (forbidden zones filtered).",
+        "description": "Fast whole-PC search via Windows Everything index (excludes .venv/__pycache__/node_modules/.git by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query (supports ext:, filename, or regex)."},
+                "query": {"type": "string"},
                 "max_results": {"type": "integer", "default": 50},
-                "path_prefix": {"type": "string", "description": "Optional directory prefix."},
+                "path_prefix": {"type": "string"},
                 "extensions": {"type": "array", "items": {"type": "string"}},
                 "regex": {"type": "boolean", "default": False},
                 "case_sensitive": {"type": "boolean", "default": False},
                 "files_only": {"type": "boolean", "default": False},
                 "folders_only": {"type": "boolean", "default": False},
-                "exclude_noise": {"type": "boolean", "default": True, "description": "Exclude .venv/__pycache__/node_modules/.git."},
+                "exclude_noise": {"type": "boolean", "default": True},
             },
             "required": ["query"],
         },
@@ -66,30 +66,13 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "task_begin": {
         "name": "task_begin",
-        "description": "Start or reopen a tracked multi-step task with goal, steps, and initial focus.",
+        "description": "Start or reopen a tracked multi-step task with goal, steps (strings or {title,status,note}), and focus.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
                 "goal": {"type": "string"},
-                "steps": {
-                    "type": "array",
-                    "description": "Ordered step strings or {title,status,note}.",
-                    "items": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "title": {"type": "string"},
-                                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]},
-                                    "note": {"type": "string"},
-                                },
-                                "required": ["title"],
-                            },
-                        ]
-                    },
-                },
+                "steps": {"type": "array"},
                 "workspace": {"type": "string"},
                 "focus": {"type": "string"},
                 "task_id": {"type": "string"},
@@ -100,30 +83,14 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "task_report": {
         "name": "task_report",
-        "description": "Stream live progress update to local console and save facts, decisions, and next action.",
+        "description": "Stream progress update to console and save facts, decisions, and next action.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "report": {"type": "string", "description": "1-3 concise sentences of progress and next step."},
+                "report": {"type": "string"},
                 "focus": {"type": "string"},
-                "steps": {
-                    "type": "array",
-                    "items": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "title": {"type": "string"},
-                                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]},
-                                    "note": {"type": "string"},
-                                },
-                                "required": ["title"],
-                            },
-                        ]
-                    },
-                },
-                "step_index": {"type": "integer", "minimum": 1, "description": "1-based step index (1..N)."},
+                "steps": {"type": "array"},
+                "step_index": {"type": "integer", "minimum": 1, "description": "1-based step index."},
                 "step_status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]},
                 "step_note": {"type": "string"},
                 "facts": {"type": "array", "items": {"type": "string"}},

@@ -6,11 +6,13 @@ Usage (from repo root with venv active):
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import random
 import secrets
 import shutil
 import string
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -166,7 +168,41 @@ def bench_file_tree_and_schema() -> None:
 
         schemas = tools.tool_schemas()
         schema_bytes = len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")))
-        print(f"tools/list size      : {schema_bytes:,} chars ({len(schemas)} tools)")
+        schema_gz = len(gzip.compress(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), compresslevel=6))
+        print(f"tools/list size      : {schema_bytes:,} chars ({len(schemas)} tools) | gzip: {schema_gz:,} bytes ({schema_gz/schema_bytes*100:.1f}%)")
+        tools.close()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def bench_shell_pool_and_py_kernel() -> None:
+    td = Path(tempfile.mkdtemp(prefix="wmg_bench_exec_"))
+    try:
+        cfg, ws = _make_cfg(td)
+        policy = PolicyEngine(cfg.policy)
+        tools = BuiltinToolset(cfg, policy, NativeToolsRegistry(cfg, policy))
+        try:
+            # Shell pool: warmup + 20 commands
+            warm_cmd = "Write-Output 'warm'" if sys.platform == "win32" else "echo warm"
+            tools._run_shell({"command": warm_cmd, "cwd": str(ws)})
+            t0 = time.perf_counter()
+            for i in range(20):
+                cmd = f"Write-Output 'n-{i}'" if sys.platform == "win32" else f"echo n-{i}"
+                out = tools._run_shell({"command": cmd, "cwd": str(ws)})
+                assert not out.is_error
+            sh_ms = (time.perf_counter() - t0) * 1000.0
+            print(f"shell_pool x20       : {sh_ms:.1f}ms ({sh_ms/20:.1f}ms/cmd)")
+
+            # Python kernel: warmup + 20 warm calls
+            tools._run_python({"code": "import json, math", "cwd": str(ws), "session": "bench"})
+            t1 = time.perf_counter()
+            for i in range(20):
+                out = tools._run_python({"code": f"int(math.sqrt({(i+1)*(i+1)}))", "cwd": str(ws), "session": "bench"})
+                assert not out.is_error
+            py_ms = (time.perf_counter() - t1) * 1000.0
+            print(f"py_kernel x20 (warm) : {py_ms:.1f}ms ({py_ms/20:.1f}ms/call)")
+        finally:
+            tools.close()
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -237,4 +273,5 @@ if __name__ == "__main__":
     bench_task_store()
     bench_event_bus()
     bench_file_tree_and_schema()
+    bench_shell_pool_and_py_kernel()
     asyncio.run(bench_event_loop_stall())

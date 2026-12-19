@@ -32,6 +32,8 @@ from typing import Any
 from .config import GuardConfig
 from .native_tools import NativeToolsRegistry
 from .policy import PolicyEngine
+from .py_kernel import PyKernelManager
+from .shell_pool import ShellPool
 
 _BLOCKED_ENV_EXACT = frozenset({"CLOUDFLARE_TUNNEL_TOKEN"})
 _BLOCKED_ENV_PREFIXES = ("WIN_MCP_GUARD_", "LOCAL_SHELL_MCP_", "DOCKER_")
@@ -40,6 +42,38 @@ _BINARY_SAMPLE_BYTES = 8192
 _MAX_STREAM_CAPTURE_BYTES = 2 * 1024 * 1024  # 2 MB cap per stream prevents OOM
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 _DPI_INITIALIZED = False
+_UIA_INTERACTIVE_TYPES = frozenset({
+    "ButtonControl",
+    "EditControl",
+    "DocumentControl",
+    "TabItemControl",
+    "MenuItemControl",
+    "HyperlinkControl",
+    "CheckBoxControl",
+    "RadioButtonControl",
+    "ComboBoxControl",
+    "ListItemControl",
+    "TreeItemControl",
+    "SliderControl",
+    "DataItemControl",
+    "SplitButtonControl",
+    "SpinnerControl",
+})
+_UIA_CONTAINER_TYPES = frozenset({
+    "PaneControl",
+    "GroupControl",
+    "CustomControl",
+    "WindowControl",
+    "ToolBarControl",
+    "MenuBarControl",
+    "ScrollBarControl",
+    "ThumbControl",
+    "HeaderControl",
+    "TableControl",
+    "ListControl",
+    "TreeControl",
+    "TabControl",
+})
 
 
 @dataclass
@@ -790,9 +824,34 @@ class BuiltinToolset:
 
         self._jobs_lock = threading.RLock()
         self._jobs: dict[str, TrackedJob] = {}
-        self._jobs_dir = config.resolve_local_path(config.oauth.state_dir) / "jobs"
+        state_dir = config.resolve_local_path(config.oauth.state_dir)
+        self._state_dir = state_dir
+        self._jobs_dir = state_dir / "jobs"
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_old_job_logs()
+
+        self._shell_pool: ShellPool | None = (
+            ShellPool(
+                state_dir,
+                env_factory=_clean_subprocess_env,
+                size=self._tcfg.shell_pool.size,
+                prefer_pwsh=self._tcfg.shell_pool.prefer_pwsh,
+                max_commands_per_shell=self._tcfg.shell_pool.max_commands_per_shell,
+                isolate_env=self._tcfg.shell_pool.isolate_env,
+            )
+            if self._tcfg.shell_pool.enabled
+            else None
+        )
+        self._py_kernels: PyKernelManager | None = (
+            PyKernelManager(
+                state_dir,
+                env_factory=_clean_subprocess_env,
+                max_sessions=self._tcfg.py_kernel.max_sessions,
+                idle_timeout_s=self._tcfg.py_kernel.idle_timeout_s,
+            )
+            if self._tcfg.py_kernel.enabled
+            else None
+        )
 
         # Separate executors so long shell/python commands never starve fast file/grep reads
         self._io_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="wmg-io")
@@ -821,6 +880,8 @@ class BuiltinToolset:
         cache_key = (
             self._tcfg.browser_snapshot_default_screenshot,
             self._tcfg.browser_text_max_chars,
+            self._tcfg.gui_state_default_screenshot,
+            self._tcfg.gui_state_max_depth,
         )
         if self._schemas_cache is not None and self._schemas_cache_key == cache_key:
             return list(self._schemas_cache)
@@ -1010,7 +1071,7 @@ class BuiltinToolset:
             },
             {
                 "name": "run_python",
-                "description": "Run UTF-8 Python script via host Python.",
+                "description": "Run UTF-8 Python via host Python. Pass `session` to keep imports/vars warm across calls.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1018,6 +1079,8 @@ class BuiltinToolset:
                         "cwd": {"type": "string", "default": "."},
                         "timeout_s": {"type": "integer", "default": 60},
                         "python_bin": {"type": "string"},
+                        "session": {"type": "string"},
+                        "reset": {"type": "boolean", "default": False},
                         "explanation": {"type": "string"},
                     },
                     "required": ["code"],
@@ -1092,22 +1155,24 @@ class BuiltinToolset:
                 },
                 {
                     "name": "gui_state",
-                    "description": "Inspect UIA controls and optional compressed screenshot.",
+                    "description": "Inspect deep UIA controls (no screenshot by default; pass screenshot=true if needed).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "hwnd": {"type": "integer"},
                             "title_contains": {"type": "string"},
-                            "screenshot": {"type": "boolean", "default": True},
+                            "screenshot": {"type": "boolean", "default": self._tcfg.gui_state_default_screenshot},
                             "image_format": {"type": "string", "enum": ["jpeg", "png", "webp"]},
                             "max_elements": {"type": "integer", "default": 120},
+                            "max_depth": {"type": "integer", "default": self._tcfg.gui_state_max_depth},
+                            "include_containers": {"type": "boolean", "default": False},
                         },
                     },
                     "annotations": {"readOnlyHint": True, "destructiveHint": False},
                 },
                 {
                     "name": "gui_action",
-                    "description": "Mouse/keyboard/UIA control action (IME-safe paste + control_name).",
+                    "description": "Run 1 desktop action or ordered macro (`steps`, max 20, incl. `wait`), with IME-safe paste and `return_state`.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1116,20 +1181,25 @@ class BuiltinToolset:
                                 "enum": [
                                     "click", "double_click", "right_click",
                                     "click_control", "type_text", "paste_text",
-                                    "set_value", "hotkey", "scroll", "focus",
+                                    "set_value", "hotkey", "scroll", "focus", "wait",
                                 ],
                             },
+                            "steps": {"type": "array", "items": {"type": "object"}},
+                            "stop_on_error": {"type": "boolean", "default": True},
+                            "return_state": {"type": "boolean", "default": False},
+                            "settle_ms": {"type": "integer", "default": 250},
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
                             "text": {"type": "string"},
                             "paste": {"type": "boolean"},
                             "keys": {"type": "string"},
                             "delta": {"type": "integer", "default": -3},
+                            "ms": {"type": "integer", "default": 250},
                             "hwnd": {"type": "integer"},
+                            "title_contains": {"type": "string"},
                             "control_name": {"type": "string"},
                             "control_type": {"type": "string"},
                         },
-                        "required": ["action"],
                     },
                     "annotations": {"readOnlyHint": False, "destructiveHint": False},
                 },
@@ -2207,6 +2277,54 @@ class BuiltinToolset:
         stop_on_error: bool,
     ) -> ToolOutput:
         t0 = time.perf_counter()
+        if self._shell_pool is not None:
+            pool_res = self._shell_pool.run_steps(
+                commands,
+                cwd=cwd,
+                timeout_s=timeout_s,
+                stop_on_error=stop_on_error,
+            )
+            timed_out = bool(pool_res["timed_out"])
+            stream_trunc = bool(pool_res["truncated"])
+            results: list[dict[str, Any]] = []
+            for st in pool_res["steps"]:
+                so, _ = _decode_text_bytes(st["stdout_bytes"])
+                se, _ = _decode_text_bytes(st["stderr_bytes"])
+                results.append({
+                    "index": int(st["index"]),
+                    "command": str(st["command"]),
+                    "ok": bool(st["ok"]),
+                    "exit_code": st["exit_code"],
+                    "elapsed_ms": float(st["elapsed_ms"]),
+                    "stdout": so,
+                    "stderr": se,
+                })
+            executed_indices = {int(r["index"]) for r in results}
+            not_executed = [
+                {"index": idx, "command": cmd}
+                for idx, cmd in enumerate(commands, 1)
+                if idx not in executed_indices
+            ]
+            stopped_early = bool(not_executed) and (not timed_out)
+            all_ok = (len(results) == len(commands)) and all(bool(r["ok"]) for r in results) and not timed_out
+            return ToolOutput(
+                {
+                    "ok": all_ok,
+                    "batch": True,
+                    "pooled": True,
+                    "cwd": str(cwd),
+                    "total_commands": len(commands),
+                    "executed_count": len(results),
+                    "stopped_early": stopped_early,
+                    "timed_out": timed_out,
+                    "output_truncated": stream_trunc,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "results": results,
+                    "not_executed": not_executed,
+                },
+                is_error=not all_ok,
+            )
+
         if sys.platform != "win32":
             results: list[dict[str, Any]] = []
             stopped_early = False
@@ -2431,20 +2549,28 @@ foreach ($__step in $__manifest.steps) {
         if not command.strip():
             return ToolOutput({"ok": False, "error": "Either 'command' or 'commands' is required"}, is_error=True)
 
-        utf8_prefix = (
-            "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-        )
-        full_cmd = (
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
-            if sys.platform == "win32"
-            else ["/bin/bash", "-lc", command]
-        )
-
         t0 = time.perf_counter()
-        exit_code, out_b, err_b, timed_out, stream_trunc = _run_captured_process(
-            full_cmd, cwd=cwd, timeout_s=timeout_s
-        )
+        pooled = False
+        if self._shell_pool is not None:
+            exit_code, out_b, err_b, timed_out, stream_trunc = self._shell_pool.run(
+                command,
+                cwd=cwd,
+                timeout_s=timeout_s,
+            )
+            pooled = True
+        else:
+            utf8_prefix = (
+                "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            )
+            full_cmd = (
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
+                if sys.platform == "win32"
+                else ["/bin/bash", "-lc", command]
+            )
+            exit_code, out_b, err_b, timed_out, stream_trunc = _run_captured_process(
+                full_cmd, cwd=cwd, timeout_s=timeout_s
+            )
         stdout, _ = _decode_text_bytes(out_b)
         stderr, _ = _decode_text_bytes(err_b)
         return ToolOutput(
@@ -2453,6 +2579,7 @@ foreach ($__step in $__manifest.steps) {
                 "exit_code": exit_code,
                 "timed_out": timed_out,
                 "output_truncated": stream_trunc,
+                "pooled": pooled,
                 "cwd": str(cwd),
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "stdout": stdout,
@@ -2470,8 +2597,51 @@ foreach ($__step in $__manifest.steps) {
 
         custom_py = str(args.get("python_bin") or "").strip()
         py_exe = custom_py if (custom_py and Path(custom_py).is_file()) else self._host_python
+        session_name = str(args.get("session") or "").strip()
+        reset_session = bool(args.get("reset", False))
 
         t0 = time.perf_counter()
+        if session_name:
+            if self._py_kernels is None:
+                return ToolOutput(
+                    {"ok": False, "error": "Persistent Python kernel is disabled by configuration."},
+                    is_error=True,
+                )
+            try:
+                kres = self._py_kernels.run(
+                    session_name,
+                    code,
+                    cwd=cwd,
+                    python_executable=py_exe,
+                    timeout_s=timeout_s,
+                    reset=reset_session,
+                )
+            except ValueError as exc:
+                return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
+
+            exit_code = kres["exit_code"]
+            timed_out = bool(kres["timed_out"])
+            stream_trunc = bool(kres["truncated"])
+            stdout, _ = _decode_text_bytes(kres["stdout_bytes"])
+            stderr, _ = _decode_text_bytes(kres["stderr_bytes"])
+            payload: dict[str, Any] = {
+                "ok": (exit_code == 0 and not timed_out),
+                "session": session_name,
+                "kernel_restarted": bool(kres["kernel_restarted"]),
+                "python_sessions": self._py_kernels.list_sessions(),
+                "python_executable": py_exe,
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "output_truncated": stream_trunc,
+                "cwd": str(cwd),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "stdout": stdout,
+                "stderr": stderr,
+            }
+            if timed_out:
+                payload["hint"] = f"Session '{session_name}' timed out and was terminated; prior variables were cleared."
+            return ToolOutput(payload, is_error=(exit_code != 0 or timed_out))
+
         with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
             tf.write(code)
             script_path = Path(tf.name)
@@ -2717,6 +2887,83 @@ foreach ($__step in $__manifest.steps) {
 
     # ---------- Windows Desktop GUI (IME-safe Chinese paste + Control-name targeting) ----------
 
+    def _find_uia_window(
+        self,
+        auto_mod: Any,
+        *,
+        hwnd: int | None = None,
+        title_contains: str | None = None,
+    ) -> Any | None:
+        title_filter = (title_contains or "").casefold().strip()
+        if hwnd is None and not title_filter:
+            return None
+        root = auto_mod.GetRootControl()
+        for ctrl in root.GetChildren():
+            try:
+                if hwnd is not None and int(ctrl.NativeWindowHandle) == int(hwnd):
+                    return ctrl
+                if title_filter and title_filter in (ctrl.Name or "").casefold():
+                    return ctrl
+            except Exception:
+                continue
+        if hwnd is not None:
+            with contextlib.suppress(Exception):
+                return auto_mod.ControlFromHandle(int(hwnd))
+        return None
+
+    def _collect_uia_elements(
+        self,
+        target: Any,
+        *,
+        max_depth: int,
+        max_elements: int,
+        include_containers: bool = False,
+        max_visited: int = 2500,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Deep BFS UIA collector that traverses layout containers without wasting quota on empty wrappers."""
+        elements: list[dict[str, Any]] = []
+        queue: deque[tuple[Any, int]] = deque([(target, 0)])
+        visited = 0
+        truncated = False
+
+        while queue and len(elements) < max_elements and visited < max_visited:
+            node, depth = queue.popleft()
+            visited += 1
+            try:
+                name = (node.Name or "").strip()
+                ctype = str(node.ControlTypeName or "")
+                aid = (getattr(node, "AutomationId", "") or "").strip()
+                nr = node.BoundingRectangle
+                has_rect = nr is not None and nr.width() > 0 and nr.height() > 0
+
+                should_emit = False
+                if ctype in _UIA_INTERACTIVE_TYPES:
+                    should_emit = bool(name or aid or has_rect)
+                elif include_containers:
+                    should_emit = bool(name or aid)
+                elif ctype not in _UIA_CONTAINER_TYPES:
+                    should_emit = bool(name)
+
+                if should_emit:
+                    item: dict[str, Any] = {
+                        "type": ctype,
+                        "name": name[:120],
+                        "automation_id": aid[:80],
+                        "rect": [nr.left, nr.top, nr.right, nr.bottom] if has_rect else None,
+                        "center": [(nr.left + nr.right) // 2, (nr.top + nr.bottom) // 2] if has_rect else None,
+                    }
+                    elements.append(item)
+
+                if depth < max_depth:
+                    for ch in node.GetChildren():
+                        queue.append((ch, depth + 1))
+            except Exception:
+                continue
+
+        if queue and (len(elements) >= max_elements or visited >= max_visited):
+            truncated = True
+        return elements, visited, truncated
+
     def _find_uia_control(
         self,
         auto_mod: Any,
@@ -2724,18 +2971,23 @@ foreach ($__step in $__manifest.steps) {
         hwnd: int | None,
         control_name: str | None,
         control_type: str | None,
+        max_depth: int | None = None,
+        max_visited: int = 2500,
     ) -> Any | None:
         root = auto_mod.ControlFromHandle(int(hwnd)) if hwnd is not None else auto_mod.GetRootControl()
         if root is None:
             return None
         name_q = (control_name or "").casefold().strip()
         type_q = (control_type or "").casefold().strip()
+        depth_limit = max(8, min(int(max_depth or self._tcfg.gui_state_max_depth), 24))
 
         queue: deque[tuple[Any, int]] = deque([(root, 0)])
         best_partial = None
-        while queue:
+        visited = 0
+        while queue and visited < max_visited:
             node, depth = queue.popleft()
-            if depth > 8:
+            visited += 1
+            if depth > depth_limit:
                 continue
             try:
                 n_name = (node.Name or "").strip()
@@ -2748,8 +3000,9 @@ foreach ($__step in $__manifest.steps) {
                         best_partial = node
                 elif type_ok and not name_q and depth > 0:
                     return node
-                for ch in node.GetChildren():
-                    queue.append((ch, depth + 1))
+                if depth < depth_limit:
+                    for ch in node.GetChildren():
+                        queue.append((ch, depth + 1))
             except Exception:
                 continue
         return best_partial
@@ -2787,60 +3040,43 @@ foreach ($__step in $__manifest.steps) {
 
         _ensure_dpi_aware()
         hwnd = args.get("hwnd")
-        title_filter = str(args.get("title_contains") or "").casefold().strip()
-        want_shot = bool(args.get("screenshot", True))
+        title_filter = str(args.get("title_contains") or "").strip()
+        shot_explicit = ("screenshot" in args and args["screenshot"] is not None)
+        want_shot = bool(args["screenshot"]) if shot_explicit else bool(self._tcfg.gui_state_default_screenshot)
         max_elements = max(10, min(int(args.get("max_elements") or 120), 300))
+        max_depth = max(1, min(int(args.get("max_depth") or self._tcfg.gui_state_max_depth), 24))
+        include_containers = bool(args.get("include_containers", False))
 
         elements: list[dict[str, Any]] = []
+        visited_nodes = 0
+        tree_truncated = False
         bbox: tuple[int, int, int, int] | None = None
         target_title = "Desktop"
+        target_hwnd: int | None = None
         minimized = False
 
         with auto.UIAutomationInitializerInThread():
-            root = auto.GetRootControl()
-            target = None
-            for ctrl in root.GetChildren():
-                try:
-                    if hwnd is not None and int(ctrl.NativeWindowHandle) == int(hwnd):
-                        target = ctrl
-                        break
-                    if title_filter and title_filter in (ctrl.Name or "").casefold():
-                        target = ctrl
-                        break
-                except Exception:
-                    continue
+            target = self._find_uia_window(
+                auto,
+                hwnd=int(hwnd) if hwnd is not None else None,
+                title_contains=title_filter,
+            )
 
             if target is not None:
                 target_title = target.Name or ""
-                thwnd = int(target.NativeWindowHandle)
-                minimized = bool(ctypes.windll.user32.IsIconic(thwnd)) if thwnd else False
+                target_hwnd = int(getattr(target, "NativeWindowHandle", 0) or 0) or None
+                minimized = bool(ctypes.windll.user32.IsIconic(target_hwnd)) if (target_hwnd and sys.platform == "win32") else False
                 if not minimized:
                     r = target.BoundingRectangle
-                    if r.width() > 0 and r.height() > 0 and r.left > -10000 and r.top > -10000:
+                    if r is not None and r.width() > 0 and r.height() > 0 and r.left > -10000 and r.top > -10000:
                         bbox = (max(0, r.left), max(0, r.top), r.right, r.bottom)
 
-                queue: deque[tuple[Any, int]] = deque([(target, 0)])
-                while queue and len(elements) < max_elements:
-                    node, depth = queue.popleft()
-                    if depth > 6:
-                        continue
-                    try:
-                        name = (node.Name or "").strip()
-                        ctype = node.ControlTypeName
-                        nr = node.BoundingRectangle
-                        if name or ctype in {"ButtonControl", "EditControl", "DocumentControl", "TabItemControl", "MenuItemControl", "HyperlinkControl"}:
-                            has_rect = nr.width() > 0 and nr.height() > 0
-                            elements.append({
-                                "type": ctype,
-                                "name": name[:120],
-                                "automation_id": (getattr(node, "AutomationId", "") or "")[:80],
-                                "rect": [nr.left, nr.top, nr.right, nr.bottom] if has_rect else None,
-                                "center": [(nr.left + nr.right) // 2, (nr.top + nr.bottom) // 2] if has_rect else None,
-                            })
-                        for ch in node.GetChildren():
-                            queue.append((ch, depth + 1))
-                    except Exception:
-                        continue
+                elements, visited_nodes, tree_truncated = self._collect_uia_elements(
+                    target,
+                    max_depth=max_depth,
+                    max_elements=max_elements,
+                    include_containers=include_containers,
+                )
 
         images: list[tuple[bytes, str]] = []
         screenshot_meta: dict[str, Any] = {"attached": False}
@@ -2865,7 +3101,7 @@ foreach ($__step in $__manifest.steps) {
                 "height": img.size[1],
             }
         elif not want_shot:
-            screenshot_meta["reason"] = "disabled_by_request"
+            screenshot_meta["reason"] = "disabled_by_request" if shot_explicit else "disabled_by_default"
         elif minimized:
             screenshot_meta["reason"] = "window_minimized"
 
@@ -2873,9 +3109,13 @@ foreach ($__step in $__manifest.steps) {
             data={
                 "ok": True,
                 "window_title": target_title,
+                "hwnd": target_hwnd,
                 "minimized": minimized,
                 "bbox": list(bbox) if bbox else None,
                 "screenshot": screenshot_meta,
+                "max_depth": max_depth,
+                "visited_nodes": visited_nodes,
+                "truncated": tree_truncated,
                 "element_count": len(elements),
                 "elements": elements,
                 **({"hint": "Target window is minimized; focus/restore it before capturing screenshot."} if minimized else {}),
@@ -2883,90 +3123,229 @@ foreach ($__step in $__manifest.steps) {
             images=images,
         )
 
+    def _execute_single_gui_step(
+        self,
+        auto_mod: Any,
+        step_args: dict[str, Any],
+        *,
+        default_hwnd: int | None = None,
+        default_title: str | None = None,
+    ) -> dict[str, Any]:
+        action = str(step_args.get("action") or "").strip()
+        if not action:
+            return {"ok": False, "error": "Missing 'action' in gui_action step"}
+
+        if action == "wait":
+            ms = max(0, min(int(step_args.get("ms") if step_args.get("ms") is not None else 250), 5000))
+            time.sleep(ms / 1000.0)
+            return {"ok": True, "action": "wait", "ms": ms}
+
+        x = step_args.get("x")
+        y = step_args.get("y")
+        hwnd = step_args.get("hwnd")
+        if hwnd is None:
+            hwnd = default_hwnd
+        title_contains = str(step_args.get("title_contains") or default_title or "").strip()
+        control_name = step_args.get("control_name")
+        control_type = step_args.get("control_type")
+        text = str(step_args.get("text") or "")
+
+        if hwnd is None and title_contains:
+            win_found = self._find_uia_window(auto_mod, title_contains=title_contains)
+            if win_found is not None:
+                hwnd = int(getattr(win_found, "NativeWindowHandle", 0) or 0) or None
+
+        if hwnd is not None:
+            win_ctrl = auto_mod.ControlFromHandle(int(hwnd))
+            if win_ctrl:
+                win_ctrl.SetFocus()
+
+        matched_ctrl = None
+        if control_name or control_type:
+            matched_ctrl = self._find_uia_control(
+                auto_mod,
+                hwnd=int(hwnd) if hwnd is not None else None,
+                control_name=str(control_name) if control_name else None,
+                control_type=str(control_type) if control_type else None,
+            )
+            if matched_ctrl is None and action in {"click_control", "set_value"}:
+                return {
+                    "ok": False,
+                    "action": action,
+                    "error": f"UI control not found (name={control_name!r}, type={control_type!r})",
+                }
+            if matched_ctrl is not None and (x is None or y is None):
+                r = matched_ctrl.BoundingRectangle
+                if r is not None and r.width() > 0 and r.height() > 0:
+                    x = (r.left + r.right) // 2
+                    y = (r.top + r.bottom) // 2
+
+        if action == "focus":
+            if matched_ctrl is not None:
+                matched_ctrl.SetFocus()
+            return {"ok": True, "action": "focus", "hwnd": hwnd}
+
+        if action in {"click", "click_control"}:
+            if matched_ctrl is not None and x is None:
+                matched_ctrl.Click()
+            else:
+                if x is None or y is None:
+                    return {"ok": False, "action": action, "error": "x and y (or a resolvable control_name) are required"}
+                auto_mod.Click(int(x), int(y))
+        elif action == "double_click":
+            if x is None or y is None:
+                return {"ok": False, "action": action, "error": "x and y are required for double_click"}
+            auto_mod.DoubleClick(int(x), int(y))
+        elif action == "right_click":
+            if x is None or y is None:
+                return {"ok": False, "action": action, "error": "x and y are required for right_click"}
+            auto_mod.RightClick(int(x), int(y))
+        elif action == "set_value":
+            if matched_ctrl is not None:
+                vp = matched_ctrl.GetPattern(auto_mod.PatternId.ValuePattern)
+                if vp is not None:
+                    vp.SetValue(text)
+                    return {"ok": True, "action": "set_value", "method": "ValuePattern", "control": matched_ctrl.Name}
+                matched_ctrl.SetFocus()
+            ok = _paste_text_preserving_clipboard(auto_mod, text)
+            return {"ok": ok, "action": "set_value", "method": "clipboard_paste"}
+        elif action in {"type_text", "paste_text"}:
+            if matched_ctrl is not None:
+                matched_ctrl.SetFocus()
+            elif x is not None and y is not None:
+                auto_mod.Click(int(x), int(y))
+            has_non_ascii = any(ord(ch) > 127 for ch in text)
+            use_paste = (action == "paste_text") or bool(step_args.get("paste")) or has_non_ascii
+            if use_paste:
+                ok = _paste_text_preserving_clipboard(auto_mod, text)
+                return {"ok": ok, "action": action, "method": "clipboard_paste_restored", "chars": len(text)}
+            auto_mod.SendKeys(text, waitTime=0.02)
+            return {"ok": True, "action": action, "method": "send_keys", "chars": len(text)}
+        elif action == "hotkey":
+            auto_mod.SendKeys(str(step_args.get("keys") or ""), waitTime=0.05)
+        elif action == "scroll":
+            delta = int(step_args.get("delta") or -3)
+            if delta < 0:
+                auto_mod.WheelDown(wheelTimes=abs(delta))
+            else:
+                auto_mod.WheelUp(wheelTimes=abs(delta))
+        else:
+            return {"ok": False, "action": action, "error": f"Unsupported gui_action: {action}"}
+
+        return {"ok": True, "action": action, "x": x, "y": y, "control": getattr(matched_ctrl, "Name", None)}
+
+    def _capture_post_action_state(
+        self,
+        auto_mod: Any,
+        *,
+        hwnd: int | None,
+        title_contains: str | None,
+        settle_ms: int,
+    ) -> dict[str, Any]:
+        if settle_ms > 0:
+            time.sleep(settle_ms / 1000.0)
+        target = self._find_uia_window(auto_mod, hwnd=hwnd, title_contains=title_contains)
+        if target is None and hasattr(auto_mod, "GetForegroundControl"):
+            with contextlib.suppress(Exception):
+                target = auto_mod.GetForegroundControl()
+        if target is None:
+            return {"window_title": None, "hwnd": hwnd, "element_count": 0, "elements": []}
+        elems, visited, truncated = self._collect_uia_elements(
+            target,
+            max_depth=self._tcfg.gui_state_max_depth,
+            max_elements=40,
+            include_containers=False,
+        )
+        return {
+            "window_title": (getattr(target, "Name", None) or "")[:160],
+            "hwnd": int(getattr(target, "NativeWindowHandle", 0) or 0) or hwnd,
+            "element_count": len(elems),
+            "visited_nodes": visited,
+            "truncated": truncated,
+            "elements": elems,
+        }
+
     def _gui_action(self, args: dict[str, Any]) -> ToolOutput:
         import uiautomation as auto
 
         _ensure_dpi_aware()
-        action = str(args.get("action") or "")
-        x = args.get("x")
-        y = args.get("y")
-        hwnd = args.get("hwnd")
-        control_name = args.get("control_name")
-        control_type = args.get("control_type")
-        text = str(args.get("text") or "")
+        raw_steps = args.get("steps")
+        default_hwnd = int(args["hwnd"]) if args.get("hwnd") is not None else None
+        default_title = str(args.get("title_contains") or "").strip() or None
+        return_state = bool(args.get("return_state", False))
+        settle_ms = max(0, min(int(args.get("settle_ms") if args.get("settle_ms") is not None else 250), 3000))
 
         with auto.UIAutomationInitializerInThread():
-            if hwnd is not None:
-                win_ctrl = auto.ControlFromHandle(int(hwnd))
-                if win_ctrl:
-                    win_ctrl.SetFocus()
+            if isinstance(raw_steps, list) and raw_steps:
+                t0 = time.perf_counter()
+                steps = [s for s in raw_steps[:20] if isinstance(s, dict)]
+                if not steps:
+                    return ToolOutput({"ok": False, "error": "steps list cannot be empty"}, is_error=True)
+                stop_on_error = bool(args.get("stop_on_error", True))
+                results: list[dict[str, Any]] = []
+                stopped_early = False
+                last_hwnd = default_hwnd
+                for idx, step in enumerate(steps, 1):
+                    st0 = time.perf_counter()
+                    if step.get("hwnd") is not None:
+                        last_hwnd = int(step["hwnd"])
+                    try:
+                        res = self._execute_single_gui_step(
+                            auto,
+                            step,
+                            default_hwnd=last_hwnd,
+                            default_title=default_title,
+                        )
+                    except Exception as exc:
+                        res = {"ok": False, "action": str(step.get("action") or ""), "error": f"{type(exc).__name__}: {exc}"}
+                    res_entry = {
+                        "index": idx,
+                        "elapsed_ms": round((time.perf_counter() - st0) * 1000.0, 2),
+                        **res,
+                    }
+                    results.append(res_entry)
+                    if not res_entry.get("ok") and stop_on_error:
+                        stopped_early = idx < len(steps)
+                        break
 
-            matched_ctrl = None
-            if control_name or control_type:
-                matched_ctrl = self._find_uia_control(
-                    auto,
-                    hwnd=int(hwnd) if hwnd is not None else None,
-                    control_name=str(control_name) if control_name else None,
-                    control_type=str(control_type) if control_type else None,
-                )
-                if matched_ctrl is None and action in {"click_control", "set_value"}:
-                    return ToolOutput(
-                        {"ok": False, "error": f"UI control not found (name={control_name!r}, type={control_type!r})"},
-                        is_error=True,
+                not_executed = [
+                    {"index": i, "action": str(steps[i - 1].get("action") or "")}
+                    for i in range(len(results) + 1, len(steps) + 1)
+                ]
+                all_ok = all(bool(r.get("ok")) for r in results) and not not_executed
+                payload: dict[str, Any] = {
+                    "ok": all_ok,
+                    "batch": True,
+                    "total_steps": len(steps),
+                    "executed_count": len(results),
+                    "stopped_early": stopped_early,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "results": results,
+                    "not_executed": not_executed,
+                }
+                if return_state:
+                    payload["post_state"] = self._capture_post_action_state(
+                        auto,
+                        hwnd=last_hwnd,
+                        title_contains=default_title,
+                        settle_ms=settle_ms,
                     )
-                if matched_ctrl is not None and (x is None or y is None):
-                    r = matched_ctrl.BoundingRectangle
-                    if r.width() > 0 and r.height() > 0:
-                        x = (r.left + r.right) // 2
-                        y = (r.top + r.bottom) // 2
+                return ToolOutput(payload, is_error=not all_ok)
 
-            if action == "focus":
-                if matched_ctrl is not None:
-                    matched_ctrl.SetFocus()
-                return ToolOutput({"ok": True, "action": "focus", "hwnd": hwnd})
-
-            if action in {"click", "click_control"}:
-                if matched_ctrl is not None and x is None:
-                    matched_ctrl.Click()
-                else:
-                    auto.Click(int(x), int(y))
-            elif action == "double_click":
-                auto.DoubleClick(int(x), int(y))
-            elif action == "right_click":
-                auto.RightClick(int(x), int(y))
-            elif action == "set_value":
-                if matched_ctrl is not None:
-                    vp = matched_ctrl.GetPattern(auto.PatternId.ValuePattern)
-                    if vp is not None:
-                        vp.SetValue(text)
-                        return ToolOutput({"ok": True, "action": "set_value", "method": "ValuePattern", "control": matched_ctrl.Name})
-                    matched_ctrl.SetFocus()
-                ok = _paste_text_preserving_clipboard(auto, text)
-                return ToolOutput({"ok": ok, "action": "set_value", "method": "clipboard_paste"})
-            elif action in {"type_text", "paste_text"}:
-                if matched_ctrl is not None:
-                    matched_ctrl.SetFocus()
-                elif x is not None and y is not None:
-                    auto.Click(int(x), int(y))
-                has_non_ascii = any(ord(ch) > 127 for ch in text)
-                use_paste = (action == "paste_text") or bool(args.get("paste")) or has_non_ascii
-                if use_paste:
-                    ok = _paste_text_preserving_clipboard(auto, text)
-                    return ToolOutput({"ok": ok, "action": action, "method": "clipboard_paste_restored", "chars": len(text)})
-                auto.SendKeys(text, waitTime=0.02)
-                return ToolOutput({"ok": True, "action": action, "method": "send_keys", "chars": len(text)})
-            elif action == "hotkey":
-                auto.SendKeys(str(args.get("keys") or ""), waitTime=0.05)
-            elif action == "scroll":
-                delta = int(args.get("delta") or -3)
-                if delta < 0:
-                    auto.WheelDown(wheelTimes=abs(delta))
-                else:
-                    auto.WheelUp(wheelTimes=abs(delta))
-            else:
-                return ToolOutput({"ok": False, "error": f"Unsupported gui_action: {action}"}, is_error=True)
-
-        return ToolOutput({"ok": True, "action": action, "x": x, "y": y, "control": getattr(matched_ctrl, "Name", None)})
+            res = self._execute_single_gui_step(
+                auto,
+                args,
+                default_hwnd=default_hwnd,
+                default_title=default_title,
+            )
+            if return_state:
+                res["post_state"] = self._capture_post_action_state(
+                    auto,
+                    hwnd=default_hwnd,
+                    title_contains=default_title,
+                    settle_ms=settle_ms,
+                )
+            return ToolOutput(res, is_error=not bool(res.get("ok")))
 
     # ---------- Playwright Local Browser (Isolated Persistent Profiles + Interactive DOM) ----------
 
@@ -3270,6 +3649,12 @@ foreach ($__step in $__manifest.steps) {
 
     def close(self) -> None:
         self.kill_all_jobs()
+        if self._shell_pool is not None:
+            with contextlib.suppress(Exception):
+                self._shell_pool.close()
+        if self._py_kernels is not None:
+            with contextlib.suppress(Exception):
+                self._py_kernels.close()
         for pool in (self._io_pool, self._long_pool, self._read_fanout_pool):
             with contextlib.suppress(Exception):
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -3281,6 +3666,12 @@ foreach ($__step in $__manifest.steps) {
                 if job.process.poll() is None:
                     _kill_pid_tree(job.process.pid)
                     killed += 1
+        if self._shell_pool is not None:
+            with contextlib.suppress(Exception):
+                self._shell_pool.reset()
+        if self._py_kernels is not None:
+            with contextlib.suppress(Exception):
+                self._py_kernels.reset_all()
         return killed
 
     def is_browser_idle(self, idle_seconds: float) -> bool:

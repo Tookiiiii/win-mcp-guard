@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gzip
 import json
 import threading
 import time
@@ -28,6 +29,122 @@ SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _SESSION_IDLE_TTL_S = 1800.0
 _MAX_SESSIONS = 1024
 _SSE_KEEPALIVE_INTERVAL_S = 12.0
+
+
+class _NonSseGZipMiddleware:
+    """Compress compressible non-SSE HTTP responses when client advertises Accept-Encoding: gzip.
+
+    Strictly bypasses `text/event-stream`, `HEAD`, binary, and already-encoded responses
+    so SSE keepalive heartbeats and live console streams are NEVER buffered.
+    """
+
+    _COMPRESSIBLE_PREFIXES = (
+        "application/json",
+        "application/manifest+json",
+        "text/html",
+        "text/plain",
+        "text/css",
+        "application/javascript",
+        "text/javascript",
+    )
+
+    def __init__(self, app: Any, *, min_bytes: int = 1024, compresslevel: int = 6):
+        self.app = app
+        self.min_bytes = max(128, int(min_bytes))
+        self.compresslevel = max(1, min(int(compresslevel), 9))
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") == "HEAD":
+            await self.app(scope, receive, send)
+            return
+
+        ae_val = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"accept-encoding":
+                ae_val = v.decode("latin-1", errors="ignore").lower()
+                break
+        if "gzip" not in ae_val or "gzip;q=0" in ae_val.replace(" ", ""):
+            await self.app(scope, receive, send)
+            return
+
+        start_message: dict[str, Any] | None = None
+        passthrough = False
+        body_chunks: list[bytes] = []
+
+        async def _send(message: dict[str, Any]) -> None:
+            nonlocal start_message, passthrough
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status", 200))
+                headers = list(message.get("headers") or [])
+                ctype = ""
+                has_encoding = False
+                for hk, hv in headers:
+                    lk = hk.lower()
+                    if lk == b"content-type":
+                        ctype = hv.decode("latin-1", errors="ignore").split(";", 1)[0].strip().lower()
+                    elif lk == b"content-encoding":
+                        has_encoding = True
+
+                if (
+                    has_encoding
+                    or status < 200
+                    or status in (204, 304)
+                    or ctype == "text/event-stream"
+                    or not ctype.startswith(self._COMPRESSIBLE_PREFIXES)
+                ):
+                    passthrough = True
+                    await send(message)
+                    return
+
+                start_message = {"type": "http.response.start", "status": status, "headers": headers}
+                return
+
+            if mtype == "http.response.body":
+                if passthrough or start_message is None:
+                    await send(message)
+                    return
+                chunk = message.get("body") or b""
+                if chunk:
+                    body_chunks.append(chunk)
+                if message.get("more_body", False):
+                    return
+
+                raw = b"".join(body_chunks)
+                body_chunks.clear()
+                headers = list(start_message["headers"])
+                if len(raw) >= self.min_bytes:
+                    if len(raw) > 100_000:
+                        compressed = await asyncio.to_thread(gzip.compress, raw, self.compresslevel)
+                    else:
+                        compressed = gzip.compress(raw, compresslevel=self.compresslevel)
+                    new_headers: list[tuple[bytes, bytes]] = []
+                    has_vary = False
+                    for hk, hv in headers:
+                        lk = hk.lower()
+                        if lk == b"content-length":
+                            continue
+                        if lk == b"vary":
+                            has_vary = True
+                            hv_str = hv.decode("latin-1", errors="ignore")
+                            if "accept-encoding" not in hv_str.lower():
+                                hv = (hv_str + ", Accept-Encoding").encode("latin-1")
+                        new_headers.append((hk, hv))
+                    new_headers.append((b"content-encoding", b"gzip"))
+                    new_headers.append((b"content-length", str(len(compressed)).encode("ascii")))
+                    if not has_vary:
+                        new_headers.append((b"vary", b"Accept-Encoding"))
+                    start_message["headers"] = new_headers
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                else:
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": raw, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, _send)
 
 
 def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -228,6 +345,7 @@ def create_standalone_app(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> FastAPI:
@@ -287,6 +405,11 @@ def create_standalone_app(
             await tools.close_browsers()
 
     app = FastAPI(title="WinMCP Guard (Standalone)", version=__version__, lifespan=lifespan)
+    if runtime.config.server.gzip_responses:
+        app.add_middleware(
+            _NonSseGZipMiddleware,
+            min_bytes=runtime.config.server.gzip_min_bytes,
+        )
     app.state.runtime = runtime
     app.state.oauth = oauth
     app.state.toolset = tools
@@ -301,6 +424,7 @@ def create_standalone_app(
             get_public_mcp_url=get_public_mcp_url,
             on_kill_switch_toggle=on_kill_switch_toggle,
             on_pick_directory=on_pick_directory,
+            on_reconnect_tunnel=on_reconnect_tunnel,
             on_app_shutdown=on_app_shutdown,
             close_grace_s=close_grace_s,
         )
@@ -731,12 +855,18 @@ def create_guard_app(
     get_public_mcp_url: Callable[[], str] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
+    on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> FastAPI:
     """Factory that builds either the Standalone All-in-One server or optional Proxy server."""
     if runtime.config.server.mode == "proxy":
         app = create_proxy_app(runtime)
+        if runtime.config.server.gzip_responses:
+            app.add_middleware(
+                _NonSseGZipMiddleware,
+                min_bytes=runtime.config.server.gzip_min_bytes,
+            )
         if runtime.config.server.console_enabled:
             passthrough = app.router.routes.pop()
             mount_console_routes(
@@ -746,6 +876,7 @@ def create_guard_app(
                 get_public_mcp_url=get_public_mcp_url,
                 on_kill_switch_toggle=on_kill_switch_toggle,
                 on_pick_directory=on_pick_directory,
+                on_reconnect_tunnel=on_reconnect_tunnel,
                 on_app_shutdown=on_app_shutdown,
                 close_grace_s=close_grace_s,
             )
@@ -756,6 +887,7 @@ def create_guard_app(
         get_public_mcp_url=get_public_mcp_url,
         on_kill_switch_toggle=on_kill_switch_toggle,
         on_pick_directory=on_pick_directory,
+        on_reconnect_tunnel=on_reconnect_tunnel,
         on_app_shutdown=on_app_shutdown,
         close_grace_s=close_grace_s,
     )

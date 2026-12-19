@@ -2550,7 +2550,10 @@ _CONSOLE_HTML = r"""<!doctype html>
                   <div class="kv-label">MCP StreamableHTTP 接入地址</div>
                   <div class="kv-value" id="connectMcpUrl"></div>
                 </div>
-                <button class="btn-secondary" id="connectCopyMcpBtn" type="button">复制地址</button>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <button class="btn-secondary" id="connectReconnectTunnelBtn" type="button" style="display:none;">重连隧道</button>
+                  <button class="btn-secondary" id="connectCopyMcpBtn" type="button">复制地址</button>
+                </div>
               </div>
               <div class="kv-row">
                 <div>
@@ -2931,6 +2934,10 @@ _CONSOLE_HTML = r"""<!doctype html>
         selectSegment($("accessModeSegment"), "mode", g.policy_mode);
 
         $("connectMcpUrl").textContent = g.mcp_url || g.listen;
+        const reconnectTunnelBtn = $("connectReconnectTunnelBtn");
+        if (reconnectTunnelBtn) {
+          reconnectTunnelBtn.style.display = g.can_reconnect_tunnel ? "inline-flex" : "none";
+        }
         $("connectSpillMeta").textContent =
           "单次超过 " + g.inline_spillover_chars + " 字符自动落盘瘦身 · 共 " + g.tool_count + " 项工具";
         const editor = $("geminiPromptEditor");
@@ -3695,6 +3702,25 @@ _CONSOLE_HTML = r"""<!doctype html>
       });
 
       bindCopy(["quickCopyMcpBtn", "connectCopyMcpBtn"], " MCP 地址", () => state.guard?.mcp_url);
+      const reconnectTunnelBtnEl = $("connectReconnectTunnelBtn");
+      if (reconnectTunnelBtnEl) {
+        reconnectTunnelBtnEl.addEventListener("click", async () => {
+          reconnectTunnelBtnEl.disabled = true;
+          const prevLabel = reconnectTunnelBtnEl.textContent;
+          reconnectTunnelBtnEl.textContent = "重连中...";
+          try {
+            const res = await api("/api/local/tunnel/reconnect", { method: "POST", body: "{}" });
+            if (res.guard) state.guard = res.guard;
+            renderGuardChrome();
+            toast(res.ok ? ("隧道已重连：" + (res.mcp_url || state.guard?.mcp_url || "")) : (res.detail || "隧道重连未就绪，请稍候查看日志"));
+          } catch (err) {
+            toast(err.message);
+          } finally {
+            reconnectTunnelBtnEl.disabled = false;
+            reconnectTunnelBtnEl.textContent = prevLabel;
+          }
+        });
+      }
       bindCopy(["connectCopyPinBtn", "sugCopyPinBtn"], " OAuth 管理员 PIN", async () => {
         const res = await api("/api/local/secrets/pin", { method: "POST", body: "{}" });
         return res.pin;

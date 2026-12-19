@@ -79,6 +79,7 @@ class GuardTrayApplication:
             get_public_mcp_url=self._current_mcp_url,
             on_kill_switch_toggle=self._handle_console_kill_toggle,
             on_pick_directory=self._pick_directory_from_console,
+            on_reconnect_tunnel=(self._reconnect_tunnel_from_console if self.supervisor.manages_tunnel else None),
             on_app_shutdown=self.shutdown,
         )
 
@@ -324,6 +325,9 @@ class GuardTrayApplication:
             self.supervisor.emergency_kill(reason)
         else:
             self.supervisor.resume_after_kill()
+
+    def _reconnect_tunnel_from_console(self) -> dict[str, Any]:
+        return self.supervisor.reconnect_tunnel(reason="用户在桌面控制台点击重连隧道")
 
     def _pick_directory_from_console(self) -> str | None:
         if self._root is None:
@@ -827,9 +831,13 @@ class GuardTrayApplication:
                 lambda _i, _it: self._toggle_kill_switch_ui(),
             ),
             pystray.MenuItem(
-                "重启 Cloudflare 隧道",
-                lambda _i, _it: threading.Thread(target=self.supervisor.start_all, daemon=True).start(),
-                visible=self.supervisor.enabled,
+                "重连 Cloudflare 隧道",
+                lambda _i, _it: threading.Thread(
+                    target=self.supervisor.reconnect_tunnel,
+                    kwargs={"reason": "用户在系统托盘点击重连隧道"},
+                    daemon=True,
+                ).start(),
+                visible=self.supervisor.manages_tunnel,
             ),
             pystray.MenuItem(
                 "测试桌面审批弹窗",
