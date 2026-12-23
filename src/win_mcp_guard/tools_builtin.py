@@ -31,7 +31,7 @@ from typing import Any
 
 from .config import GuardConfig
 from .native_tools import NativeToolsRegistry
-from .policy import PolicyEngine
+from .policy import PolicyEngine, parse_patch_header_path
 from .py_kernel import PyKernelManager
 from .shell_pool import ShellPool
 
@@ -1687,10 +1687,7 @@ class BuiltinToolset:
                 current_hunks = []
                 active_hunk = None
             elif line.startswith("+++ "):
-                raw_t = line[4:].strip().split("\t")[0].strip().strip('"')
-                if raw_t.startswith(("b/", "a/")):
-                    raw_t = raw_t[2:]
-                current_target = raw_t
+                current_target = parse_patch_header_path(line)
             elif line.startswith("@@ "):
                 if active_hunk:
                     current_hunks.append(active_hunk)

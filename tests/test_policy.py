@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,19 @@ def test_file_patch_parses_all_diff_targets(tmp_path: Path) -> None:
     dec_escape = engine.evaluate("file_patch", {"patch": escape_patch, "cwd": str(writable)})
     assert dec_escape.action == "approve"
 
+    # Git quotes paths containing spaces.  The policy must resolve them the
+    # same way the patch applier does, otherwise "b/../outside" is checked as
+    # an in-workspace path while being written outside the workspace.
+    quoted_escape_patch = (
+        '--- a/../other_project/secret.py\n'
+        '+++ "b/../other_project/secret.py"\n'
+    )
+    dec_quoted_escape = engine.evaluate(
+        "file_patch", {"patch": quoted_escape_patch, "cwd": str(writable)}
+    )
+    assert dec_quoted_escape.action == "approve"
+    assert dec_quoted_escape.rule_id == "patch_outside_writable_root"
+
     forbidden_patch = "--- a/.env\n+++ b/.env\n"
     dec_forbid = engine.evaluate("file_patch", {"patch": forbidden_patch, "cwd": str(writable)})
     assert dec_forbid.action == "deny"
@@ -115,6 +129,80 @@ def test_strict_readonly_mode_blocks_mutations(tmp_path: Path) -> None:
     assert engine.evaluate("file_write", {"path": str(writable / "a.txt")}).action == "deny"
     assert engine.evaluate("run_python", {"code": "print(1)", "cwd": str(writable)}).action == "deny"
     assert engine.evaluate("gui_action", {"window_id": "1", "state_id": "s", "actions": []}).action == "deny"
+
+
+def test_strict_readonly_rejects_code_exec_and_write_capable_commands(tmp_path: Path) -> None:
+    engine, writable, _ = make_engine(tmp_path, mode="strict_readonly")
+
+    rejected = [
+        "git branch new-feature",
+        "git tag v1",
+        "git log --output=out.txt -1",
+        "git log -p -1",
+        "git diff --output=out.txt",
+        "git show HEAD",
+        "git blame README.md",
+        'rg --pre "cmd /c echo hi" pattern .',
+        "pytest",
+        "tsc --outDir out",
+        "ruff check --fix .",
+        "eslint --fix .",
+        "certutil -urlcache -split -f https://example.test/a file -hashfile",
+        "ipconfig /release",
+        "date",
+        "sort -o out.txt in.txt",
+        "uniq in.txt out.txt",
+    ]
+    for command in rejected:
+        decision = engine.evaluate("run_shell", {"command": command, "cwd": str(writable)})
+        assert decision.action == "deny", f"strict_readonly allowed: {command}"
+
+    # Genuinely read-only forms remain usable.
+    allowed = [
+        "git status",
+        "git log -1",
+        "rg pattern .",
+        "certutil -hashfile file.txt SHA256",
+        "ipconfig /all",
+    ]
+    for command in allowed:
+        decision = engine.evaluate("run_shell", {"command": command, "cwd": str(writable)})
+        assert decision.action == "allow", f"strict_readonly rejected safe command: {command}"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device/extended path semantics")
+def test_windows_device_prefix_cannot_bypass_policy_roots(tmp_path: Path) -> None:
+    engine, writable, _ = make_engine(tmp_path, mode="turbo")
+
+    system_write = engine.evaluate(
+        "file_write",
+        {"path": r"\\?\C:\Windows\System32\evil.dll", "content": "x"},
+    )
+    assert system_write.action == "approve"
+    assert system_write.rule_id == "system_path_write_approval"
+
+    with pytest.raises(PermissionError):
+        engine.add_session_writable_root(r"\\?\C:\Windows\System32")
+
+    private = tmp_path / "private"
+    private.mkdir()
+    guarded = PolicyEngine(PolicyConfig(
+        mode="guarded_workspace",
+        default_workspace=str(writable),
+        writable_roots=[str(writable)],
+        extra_forbidden_paths=[str(private)],
+    ))
+    prefixed_private = "\\\\?\\" + str(private / "x.txt")
+    assert guarded.evaluate("file_read", {"path": prefixed_private}).action == "deny"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device/extended path semantics")
+def test_quoted_absolute_git_patch_target_is_system_protected(tmp_path: Path) -> None:
+    engine, writable, _ = make_engine(tmp_path, mode="turbo")
+    patch = '--- a/x\n+++ "b/C:/Windows/System32/evil.dll"\n'
+    decision = engine.evaluate("file_patch", {"patch": patch, "cwd": str(writable)})
+    assert decision.action == "approve"
+    assert decision.rule_id == "system_patch_approval"
 
 
 def test_high_risk_special_tools_require_approval(tmp_path: Path) -> None:

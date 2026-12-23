@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -83,24 +84,28 @@ DYNAMIC_MCP_CALL_TOOLS = frozenset({"mcp_tool_call"})
 
 # Safe single-command executables allowed without popup in guarded_workspace mode
 # (only when there are no shell chaining/redirection/mutation/forbidden-path signals).
+# Code-executing/write-capable developer tools (pytest, ruff, eslint, tsc,
+# mypy, flake8, date, sort, uniq) are intentionally absent: a command is only
+# "read-only" if its effects are read-only, not if its name looks harmless.
 SAFE_READONLY_EXECUTABLES = frozenset({
-    "pwd", "whoami", "hostname", "uname", "ver", "echo", "date",
+    "pwd", "whoami", "hostname", "uname", "ver", "echo",
     "ls", "dir", "gci", "get-childitem", "get-location", "get-date",
-    "cat", "type", "get-content", "gc", "head", "tail", "wc", "sort", "uniq",
+    "cat", "type", "get-content", "gc", "head", "tail", "wc",
     "rg", "findstr", "select-string", "grep", "where", "where.exe", "which", "get-command",
     "tree", "stat", "file", "certutil", "get-filehash",
     "get-process", "ps", "tasklist", "get-service", "ipconfig", "netstat",
-    "pytest", "ruff", "flake8", "mypy", "tsc", "eslint",
 })
 
+# Git commands that are safe only when their arguments are also read-only.
+# Branch/tag, diff, show and blame are deliberately excluded: they can mutate
+# repository state or invoke user-configured external diff/textconv helpers.
 SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
-    "status", "log", "diff", "show", "branch", "tag", "rev-parse", "ls-files", "blame", "remote",
+    "status", "log", "rev-parse", "ls-files", "remote",
 })
 
 SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
 
 _SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|\||&&|\|\||;|\r|\n|`|\$\()")
-_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
 _PYTHON_SYSTEM_DANGER_RE = re.compile(
     r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|subprocess\.(?:run|popen|call|check_output))"
@@ -145,6 +150,42 @@ def _expand_windows_vars(raw: str) -> str:
         return os.environ.get(name, match.group(0))
 
     return re.sub(r"(?i)\$env:([A-Za-z_][A-Za-z0-9_]*)", _repl, expanded)
+
+
+def _strip_windows_device_prefix(path: str) -> str:
+    """Normalize Windows device/extended-length prefixes for policy comparisons.
+
+    ``Path.resolve()`` preserves prefixes such as ``\\\\?\\C:\\...``.  Without
+    normalizing them, comparisons against ordinary ``C:\\...`` policy roots
+    fail (``os.path.commonpath`` raises ``ValueError``), allowing protected
+    paths to bypass system-write and extra-forbidden checks.
+    """
+    if sys.platform != "win32" or not path:
+        return path
+    lowered = path.casefold()
+    if lowered.startswith("\\\\?\\unc\\"):
+        return "\\\\" + path[8:]
+    if lowered.startswith("//?/unc/"):
+        return "//" + path[8:]
+    if lowered.startswith(("\\\\?\\", "//?/", "\\\\.\\", "//./")):
+        return path[4:]
+    return path
+
+
+def parse_patch_header_path(line: str) -> str | None:
+    """Parse a unified-diff ``---``/``+++`` header exactly like the patch applier.
+
+    The previous policy-side regex stripped the ``a/`` / ``b/`` prefix only
+    when it was unquoted, while the applier first removed surrounding quotes.
+    A quoted ``+++ "b/../outside/file"`` was therefore checked as
+    ``<cwd>/outside/file`` but applied to ``<cwd>/../outside/file``.
+    """
+    if not line.startswith(("--- ", "+++ ")):
+        return None
+    raw = line[4:].strip().split("\t", 1)[0].strip().strip('"')
+    if raw.startswith(("a/", "b/")):
+        raw = raw[2:]
+    return raw
 
 
 _SPILL_HANDLE_RE = re.compile(r"^spill:([0-9a-fA-F]{6,12})$")
@@ -198,7 +239,8 @@ class PolicyEngine:
         self._writable_roots = [self._canonical_path(p) for p in self._config.writable_roots]
         self._extra_forbidden = [self._canonical_path(p) for p in self._config.extra_forbidden_paths]
         self._extra_forbidden_norm = tuple(
-            os.path.normcase(os.path.normpath(str(p))) for p in self._extra_forbidden
+            os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(p))))
+            for p in self._extra_forbidden
         )
         self._system_write_roots = [
             self._canonical_path(p) for p in self._config.system_write_protected_roots
@@ -311,8 +353,8 @@ class PolicyEngine:
 
     def _is_under(self, path: Path, root: Path) -> bool:
         try:
-            p_norm = os.path.normcase(os.path.normpath(str(path)))
-            r_norm = os.path.normcase(os.path.normpath(str(root)))
+            p_norm = os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(path))))
+            r_norm = os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(root))))
             return os.path.commonpath([p_norm, r_norm]) == r_norm
         except ValueError:
             # Different Windows drives (e.g. C:\ vs D:\)
@@ -322,7 +364,7 @@ class PolicyEngine:
         cand_str = str(candidate)
         # 1. Explicit forbidden absolute paths
         if self._extra_forbidden_norm:
-            p_norm = os.path.normcase(os.path.normpath(cand_str))
+            p_norm = os.path.normcase(os.path.normpath(_strip_windows_device_prefix(cand_str)))
             for forbidden_root, r_norm in zip(self._extra_forbidden, self._extra_forbidden_norm):
                 try:
                     if os.path.commonpath([p_norm, r_norm]) == r_norm:
@@ -453,27 +495,54 @@ class PolicyEngine:
             if not args:
                 return True
             sub = args[0].casefold()
-            if sub in SAFE_GIT_READONLY_SUBCOMMANDS:
-                # Guard against `git branch -D` / `git tag -d` / `git remote add`
-                if sub in {"branch", "tag"} and any(
-                    a in {"-d", "-D", "-m", "-M", "--delete", "--move"} for a in args[1:]
-                ):
+            if sub not in SAFE_GIT_READONLY_SUBCOMMANDS:
+                return False
+            if sub == "remote" and any(a not in {"-v", "--verbose"} for a in args[1:]):
+                return False
+            for arg in args[1:]:
+                low = arg.casefold()
+                # --output writes a file; --ext-diff/--textconv run configured
+                # external helpers.  Even diff-adjacent log options can invoke
+                # the same machinery via repository configuration.
+                if low.startswith("--out") or low in {
+                    "--ext-diff",
+                    "--textconv",
+                }:
                     return False
-                if sub == "remote" and any(a not in {"-v", "--verbose"} for a in args[1:]):
+            if sub == "log" and any(
+                a.casefold() in {"-p", "--patch", "--full-diff"} for a in args[1:]
+            ):
+                return False
+            return True
+
+        if exe_stem == "rg":
+            for arg in args:
+                low = arg.casefold()
+                if low in {"--pre", "--pre-glob"} or low.startswith(("--pre=", "--pre-glob=")):
                     return False
-                return True
-            return False
+            return True
 
         if exe_stem == "certutil":
-            return any(a.casefold() == "-hashfile" for a in args)
+            # Only the hashfile verb is read-only.  Checking "any arg" allowed
+            # commands such as `certutil -urlcache -split -f URL FILE -hashfile`.
+            return bool(args) and args[0].casefold() == "-hashfile"
+
+        if exe_stem == "ipconfig":
+            # /release, /renew, /flushdns etc. mutate network state.
+            return all(
+                a.casefold() in {"/all", "-all", "/allcompartments", "/displaydns", "-displaydns"}
+                for a in args
+            )
 
         return exe_stem in SAFE_READONLY_EXECUTABLES or exe in SAFE_READONLY_EXECUTABLES
 
     def _extract_patch_paths(self, patch_text: str, cwd_path: Path) -> list[str]:
         found: list[str] = []
-        for match in _DIFF_HEADER_RE.finditer(patch_text):
-            candidate = match.group(1).strip().strip('"')
-            if candidate in {"/dev/null", "dev/null", ""}:
+        for line in patch_text.splitlines():
+            if not line.startswith(("--- ", "+++ ")):
+                continue
+            candidate = parse_patch_header_path(line)
+            if not candidate or candidate in {"/dev/null", "dev/null"}:
                 continue
             found.append(candidate)
         return list(dict.fromkeys(found))
