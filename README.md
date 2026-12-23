@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.6.0](https://img.shields.io/badge/Version-v0.6.0-06B6D4)](CHANGELOG.md)
+[![Version v0.6.1](https://img.shields.io/badge/Version-v0.6.1-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -226,6 +226,8 @@ python -m venv .venv
 1. 回到本地 **WinMCP Guard 控制台 →「接入与指令」**，点击右下蓝色按钮 **「一键复制指令」**；
 2. 打开 Gemini 的 **⚙️ 设置 → `Personal Intelligence` → `Instructions for Gemini`**（就是第 4.3 步图里 `Connected apps` 正下方那一项），粘贴保存。
 
+> ⚠️ **避坑提示**：请务必贴在 **`Instructions for Gemini`（全局指令）**，**不要**做成单独的 Gemini Skill，否则切换话题时容易触发不到连接器或出现“MCP 工具列表为空”。如果在多轮对话中某一句 Gemini 没主动挂工具，直接在句首带上 `@Win Mcp Guard` 即可唤起！
+
 贴完之后，Gemini 会自动学会：
 - 读大文件前先用 `file_outline` 看结构、再精准读符号，不撑爆上下文；
 - 多条短命令自动合并批量跑，大文件处理自动切常驻 Python 内核提速；
@@ -337,7 +339,9 @@ python -m venv .venv
 <details>
 <summary><b>3. 我电脑开着 Clash / 代理，切换 TUN 模式后隧道断了连不上怎么办？</b></summary>
 
-WinMCP Guard v0.6.0 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链自愈看门狗**：检测到 `198.18.x.x` 假 IP 僵死或边沿断链会自动按指数退避重连；你也可以随时在控制台「接入与指令」页或系统托盘右键点一下 **「重连隧道」** 秒恢复。
+WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
+- **自有固定域名（`named` 模式）**：检测到 `198.18.x.x` 假 IP 僵死或边沿断链会自动按指数退避无缝重连，URL 不变；
+- **免域名临时隧道（`quick` 模式）**：为防止网络抖动时静默换掉 `*.trycloudflare.com` 随机地址导致 Gemini 失联，默认**只做告警不擅自换域名**；确认已断开时在控制台「接入与指令」页或系统托盘右键点 **「重连隧道」**，把新生成的地址更新到 Gemini 即可。
 </details>
 
 <details>
@@ -365,6 +369,7 @@ WinMCP Guard v0.6.0 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链自愈看�
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v0.6.1**：防止 Quick Tunnel 看门狗静默更换随机域名导致对话中断、`win-mcp-guard init` 自动填充用户真实桌面工作区路径、重写 9 步高清图文教程与避坑指南。
 - **v0.6.0**：常驻 PowerShell 会话池（10×–16× 提速）、常驻 Python 内核（50×+ 提速）、16 层无图深层 UIA + 20 步单轮宏批处理、Cloudflare 隧道 Fake-IP/TUN 断链自愈与一键重连、非 SSE GZip 响应压缩、面向官方 Gemini 桌面端 Window Sharing 协同优化。
 - **v0.5.2**：云端免重复审批弹窗（审批权独家收归本地）、Everything 检索默认过滤源码缓存噪点、编辑写回完整保留原编码与纯净 CRLF、修复跨会话催促计数。
 - **v0.5.1**：控制台运行时工具热开关、三档预设一键切换与全站交互微动效（PR #5，感谢 `@pjx1314`）。

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import shutil
 import sys
 from pathlib import Path
 
@@ -24,6 +23,26 @@ from .tools_builtin import BuiltinToolset
 from .tray import GuardTrayApplication
 
 
+_PLACEHOLDER_WORKSPACE = r"C:\\Users\\YOUR_USER\\Desktop\\workspace"
+
+
+def _resolve_init_workspace(explicit: str | None = None) -> Path:
+    if explicit and explicit.strip():
+        return Path(explicit).expanduser().resolve()
+    home = Path.home()
+    desktop = home / "Desktop"
+    if desktop.is_dir():
+        return (desktop / "workspace").resolve()
+    return (home / "workspace").resolve()
+
+
+def _copy_template_with_workspace(src: Path, dst: Path, workspace: Path) -> None:
+    yaml_escaped = str(workspace).replace("\\", "\\\\")
+    raw = src.read_text(encoding="utf-8")
+    rendered = raw.replace(_PLACEHOLDER_WORKSPACE, yaml_escaped)
+    dst.write_text(rendered, encoding="utf-8")
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
     cfg_dst = root / "config.local.yaml"
@@ -33,14 +52,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
     cfg_src = root / "config.example.yaml"
     prof_src = root / "profile.example.yaml"
 
+    ws_dir = _resolve_init_workspace(getattr(args, "workspace", None))
+    try:
+        ws_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
     if not cfg_dst.exists() and cfg_src.exists():
-        shutil.copyfile(cfg_src, cfg_dst)
-        print(f"[init] Created {cfg_dst}")
+        _copy_template_with_workspace(cfg_src, cfg_dst, ws_dir)
+        print(f"[init] Created {cfg_dst} (default workspace: {ws_dir})")
     else:
         print(f"[init] Kept existing {cfg_dst}")
 
     if not prof_dst.exists() and prof_src.exists():
-        shutil.copyfile(prof_src, prof_dst)
+        _copy_template_with_workspace(prof_src, prof_dst, ws_dir)
         print(f"[init] Created {prof_dst}")
     else:
         print(f"[init] Kept existing {prof_dst}")
@@ -191,6 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Generate config.local.yaml, profile.local.yaml, and random OAuth PIN/JWT secrets.")
     p_init.add_argument("--dir", default=".", help="Target project directory.")
+    p_init.add_argument("--workspace", default=None, help="Default writable workspace path (defaults to your Desktop\\workspace).")
     p_init.add_argument("--rotate-secrets", action="store_true", help="Regenerate OAuth PIN and JWT secret.")
     p_init.set_defaults(func=_cmd_init)
 

@@ -199,6 +199,9 @@ class ProcessSupervisor:
             return False, f"Tunnel dead-link detected ({self._last_tunnel_error})"
         return True, ""
 
+    def _effective_tunnel_mode(self) -> str:
+        return self._tun_cfg.mode if self._cfg.server.mode == "standalone" else "named"
+
     def _watchdog_loop(self) -> None:
         interval = max(0.05, float(getattr(self._tun_cfg, "watchdog_interval_s", 5.0)))
         while not self._watchdog_stop.wait(timeout=interval):
@@ -212,6 +215,23 @@ class ProcessSupervisor:
                 continue
             self._next_reconnect_mono = now + self._reconnect_backoff_s
             self._reconnect_backoff_s = min(60.0, self._reconnect_backoff_s * 2.0)
+
+            mode = self._effective_tunnel_mode()
+            allow_quick_auto = bool(getattr(self._tun_cfg, "auto_reconnect_quick", False))
+            if mode == "quick" and not allow_quick_auto:
+                # Never silently restart a Quick Tunnel: restarting rotates the random
+                # *.trycloudflare.com URL and immediately breaks the bound Gemini client!
+                self._dead_score = 0
+                self._runtime.event_bus.emit(
+                    kind="system",
+                    tool="tunnel",
+                    outcome="error",
+                    risk="medium",
+                    summary="临时隧道（Quick Tunnel）出现网络抖动或断链：为防止自动换域名导致 Gemini 失联，已保持当前地址；若持续无法连接请手动点「重连隧道」并更新 Gemini 中的 MCP 地址",
+                    detail=reason[:180],
+                )
+                continue
+
             self._runtime.event_bus.emit(
                 kind="system",
                 tool="tunnel",
@@ -230,7 +250,8 @@ class ProcessSupervisor:
         if self._runtime.is_killed:
             return {"ok": False, "detail": "Kill Switch is active; resume guard before reconnecting tunnel."}
         with self._reconnect_lock:
-            mode = self._tun_cfg.mode if self._cfg.server.mode == "standalone" else "named"
+            mode = self._effective_tunnel_mode()
+            prev_url = self.active_public_url
             if not _from_watchdog:
                 self._runtime.event_bus.emit(
                     kind="system",
@@ -244,6 +265,15 @@ class ProcessSupervisor:
             if ok:
                 self._tunnel_reconnect_count += 1
             pub = self.active_public_url
+            if ok and mode == "quick" and pub and prev_url and pub != prev_url:
+                self._runtime.event_bus.emit(
+                    kind="system",
+                    tool="tunnel",
+                    outcome="info",
+                    risk="medium",
+                    summary="Quick Tunnel 已生成新地址，请在 Gemini 连接器中更新 MCP URL",
+                    detail=f"{pub}/mcp",
+                )
             return {
                 "ok": ok,
                 "mode": mode,

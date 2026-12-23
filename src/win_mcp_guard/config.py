@@ -137,6 +137,7 @@ class TunnelConfig(BaseModel):
     cloudflared_config: str | None = None
     protocol: str = "http2"
     auto_reconnect: bool = True
+    auto_reconnect_quick: bool = False
     watchdog_interval_s: float = 5.0
 
 

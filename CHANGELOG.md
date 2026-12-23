@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.1 (2026-12-23)
+
+### 新手体验与免费临时隧道（Quick Tunnel）稳定性热修
+- **防止 Quick Tunnel 看门狗静默更换随机域名**：
+  - `TunnelConfig` 新增 `auto_reconnect_quick: false`（默认关闭）：`named` 固定域名模式继续保持全自动 Fake-IP/TUN 断链自愈；`quick` 免费临时隧道遇到短时网络抖动或边沿超时时，**不再自动重启 `cloudflared` 悄悄换掉 `*.trycloudflare.com` 地址**（避免用户聊到一半 Gemini 手里旧 URL 突然失效），改为在控制台发出清晰提醒，由用户按需点击「重连隧道」并同步更新 Gemini URL（手动重连生成新地址时同样给出更新提示）；
+- **`win-mcp-guard init` 自动填充真实桌面工作区**：
+  - 首次初始化生成 `config.local.yaml` 与 `profile.local.yaml` 时，自动将模板占位路径 `C:\Users\YOUR_USER\Desktop\workspace` 替换为当前用户真实的 `Desktop\workspace`（支持 `--workspace` 显式指定）并自动创建目录，已存在的本地配置文件保持原样不覆写；
+- **全面重写图文 README**：新增 9 步高清脱敏图文接入与免弹窗配权教程、固定域名 4 步折叠指南与常见问题 FAQ。
+
 ## v0.6.0 (2026-12-19)
 
 ### 极速宿主机外骨骼 & 官方 Gemini Windows 桌面端协同架构升级

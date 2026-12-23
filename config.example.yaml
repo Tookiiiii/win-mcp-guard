@@ -36,8 +36,10 @@ tunnel:
   cloudflared_exe: null
   cloudflared_config: null
   protocol: "http2"
-  # Auto-heal stale Fake-IP (198.18.x.x) / TUN dead-links or unexpected cloudflared exits
+  # Auto-heal stale Fake-IP (198.18.x.x) / TUN dead-links or unexpected cloudflared exits (for fixed "named" tunnels)
   auto_reconnect: true
+  # Keep false for "quick" tunnels so transient network hiccups NEVER silently rotate your *.trycloudflare.com URL
+  auto_reconnect_quick: false
   watchdog_interval_s: 5.0
 
 policy:

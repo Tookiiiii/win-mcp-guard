@@ -39,6 +39,7 @@ def _make_cfg(
     mode: str = "turbo",
     gzip_responses: bool = True,
     tunnel_mode: str = "none",
+    auto_reconnect_quick: bool = False,
     nudge_enabled: bool = True,
     nudge_interval: int = 8,
 ) -> tuple[GuardConfig, Path]:
@@ -53,7 +54,12 @@ def _make_cfg(
             gzip_min_bytes=512,
         ),
         oauth=OAuthConfig(enabled=True, allow_localhost_no_auth=True, state_dir="state"),
-        tunnel=TunnelConfig(mode=tunnel_mode, auto_reconnect=True, watchdog_interval_s=0.05),  # type: ignore[arg-type]
+        tunnel=TunnelConfig(
+            mode=tunnel_mode,  # type: ignore[arg-type]
+            auto_reconnect=True,
+            auto_reconnect_quick=auto_reconnect_quick,
+            watchdog_interval_s=0.05,
+        ),
         policy=PolicyConfig(
             mode=mode,  # type: ignore[arg-type]
             default_workspace=str(ws),
@@ -281,7 +287,7 @@ def test_gui_action_batch_macro_return_state_and_policy(tmp_path: Path, monkeypa
 
 
 def test_supervisor_fake_ip_dead_link_detection_and_watchdog_heal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg, _ = _make_cfg(tmp_path, tunnel_mode="quick")
+    cfg, _ = _make_cfg(tmp_path, tunnel_mode="named")
     runtime = GuardRuntime(cfg)
     sup = ProcessSupervisor(runtime)
     try:
@@ -316,13 +322,13 @@ def test_supervisor_fake_ip_dead_link_detection_and_watchdog_heal(tmp_path: Path
         healthy3, _ = sup.check_tunnel_health_once()
         assert healthy3 is True
 
-        # 4. Watchdog triggers reconnect_tunnel automatically when dead-link persists
+        # 4. In named mode, watchdog triggers reconnect_tunnel automatically when dead-link persists
         reconnect_calls: list[str] = []
 
         def _fake_reconnect(*, reason: str = "", _from_watchdog: bool = False) -> dict[str, Any]:
             reconnect_calls.append(reason)
             sup._dead_score = 0
-            return {"ok": True, "mode": "quick", "public_url": "https://healed.trycloudflare.com"}
+            return {"ok": True, "mode": "named", "public_url": "https://mcp.example.com"}
 
         monkeypatch.setattr(sup, "reconnect_tunnel", _fake_reconnect)
         sup._start_watchdog_if_enabled()
@@ -340,6 +346,77 @@ def test_supervisor_fake_ip_dead_link_detection_and_watchdog_heal(tmp_path: Path
     finally:
         sup.stop_all()
         runtime.tasks.close()
+
+
+def test_supervisor_quick_tunnel_watchdog_alerts_without_rotating_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, _ = _make_cfg(tmp_path, tunnel_mode="quick", auto_reconnect_quick=False)
+    runtime = GuardRuntime(cfg)
+    sup = ProcessSupervisor(runtime)
+    try:
+        logs_dir = cfg.resolve_local_path("logs")
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        err_log = logs_dir / "cloudflared.err.log"
+
+        reconnect_calls: list[str] = []
+
+        def _should_not_reconnect(*, reason: str = "", _from_watchdog: bool = False) -> dict[str, Any]:
+            reconnect_calls.append(reason)
+            return {"ok": True, "mode": "quick"}
+
+        monkeypatch.setattr(sup, "reconnect_tunnel", _should_not_reconnect)
+        sup._start_watchdog_if_enabled()
+        err_log.write_text(
+            "2026-12-23T10:00:00Z ERR there are no free edge addresses left to resolve to\n",
+            encoding="utf-8",
+        )
+
+        # Wait for watchdog to emit alert event
+        deadline = time.monotonic() + 2.0
+        alert_seen = False
+        while time.monotonic() < deadline:
+            events = runtime.event_bus.recent(20)
+            if any(ev.tool == "tunnel" and "防止自动换域名" in ev.summary for ev in events):
+                alert_seen = True
+                break
+            time.sleep(0.05)
+
+        assert alert_seen is True
+        assert reconnect_calls == []
+    finally:
+        sup.stop_all()
+        runtime.tasks.close()
+
+
+def test_cli_init_populates_real_workspace_and_preserves_existing(tmp_path: Path) -> None:
+    import argparse
+    import shutil
+    from win_mcp_guard.cli import _cmd_init
+    from win_mcp_guard.config import load_config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    shutil.copy2(repo_root / "config.example.yaml", tmp_path / "config.example.yaml")
+    shutil.copy2(repo_root / "profile.example.yaml", tmp_path / "profile.example.yaml")
+
+    custom_ws = tmp_path / "my_desktop_ws"
+    rc = _cmd_init(argparse.Namespace(dir=str(tmp_path), workspace=str(custom_ws), rotate_secrets=False))
+    assert rc == 0
+    assert custom_ws.is_dir()
+
+    cfg_text = (tmp_path / "config.local.yaml").read_text(encoding="utf-8")
+    prof_text = (tmp_path / "profile.local.yaml").read_text(encoding="utf-8")
+    assert "YOUR_USER" not in cfg_text
+    assert "YOUR_USER" not in prof_text
+
+    loaded = load_config(tmp_path / "config.local.yaml")
+    assert Path(loaded.policy.default_workspace).resolve() == custom_ws.resolve()
+    assert [Path(p).resolve() for p in loaded.policy.writable_roots] == [custom_ws.resolve()]
+    assert loaded.tunnel.auto_reconnect_quick is False
+
+    # Re-running init must not overwrite existing customized config.local.yaml
+    (tmp_path / "config.local.yaml").write_text(cfg_text + "\n# keep-me\n", encoding="utf-8")
+    rc2 = _cmd_init(argparse.Namespace(dir=str(tmp_path), workspace=str(tmp_path / "other_ws"), rotate_secrets=False))
+    assert rc2 == 0
+    assert "# keep-me" in (tmp_path / "config.local.yaml").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
