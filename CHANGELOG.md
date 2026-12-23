@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.8.0 (2026-12-23)
+
+### 办公文档解析全面升级、真·一键安装体验与核心工具模块解耦
+- **Office / PDF 办公解析全线增强（`src/win_mcp_guard/office_readers.py`）**：
+  - **Word（`.docx`）不再丢失表格**：全新 `_read_docx_text()` 按真实正文顺序交错还原**段落 + 表格**，自动处理**横向/纵向合并单元格去重**（不重复刷屏且保持列对齐），同时提取唯一页眉/页脚与正文文本框（跳过 `<mc:Fallback>` 防双份重复）；未安装 `python-docx` 时自动无缝降级至零依赖 OOXML 解析；
+  - **Excel（`.xlsx`）日期与公式准确还原**：解析 `xl/styles.xml`（含内置日期/时间/日期时间格式与自定义中文格式如 `yyyy"年"m"月"d"日"`）与 `date1904` 历法，将序列号自动还原为 `YYYY-MM-DD` / `HH:MM:SS`；无缓存 `<v>` 的公式单元格自动回显 `=<公式>`；显式标注隐藏工作表与超 Sheet / 行 / 列截断状态（`truncated` / `sheet_count` / `hidden_sheets`）；
+  - **PowerPoint（`.pptx`）表格与演讲者备注**：`<a:tbl>` 多列表格按行列还原为 `| col1 | col2 |`（告别竖排压扁）；自动解析关联的 `notesSlide` 演讲者备注并过滤页码占位符；显式返回页数截断元数据；
+  - **PDF & 旧版 Office 友好提示**：新增 `_read_pdf_text()`，支持加密 PDF 检测（先尝试空密码解密）、单页异常隔离、纯图片**扫描件 PDF 自动标注 `likely_scanned` 与 `warning`**、超 60 页显式标记 `truncated`；旧版二进制 `.doc` / `.xls` / `.ppt` 改为给出明确转换或 `run_python` 提示（不再误报 `image_view`）；
+- **真·一键安装引导器（`安装WinMCPGuard.cmd` + `scripts/Install-WinMCPGuard.ps1`）**：
+  - 支持「下载解压双击 `安装WinMCPGuard.cmd`」与「一行 PowerShell 在线安装 `irm ... | iex`」（无 Git 时自动降级 ZIP 下载，自动继承 Windows 系统代理免开 TUN）；
+  - 自动检测并借助 `winget` 补齐 Python 3.11+（自动跳过微软商店空壳）与 `cloudflared`，可选顺手安装 Everything / ripgrep；
+  - `pyproject.toml` 新增 **`[office]` 极速办公档位**（跳过 ~200MB Playwright 浏览器，约 30 秒装完 Office/PDF + Windows UIA + `orjson`），自动执行 `win-mcp-guard init`、生成桌面快捷方式并可一键拉起控制台；同步加入 `updater.py` 受管热更新清单并置顶写入 `README.md`；
+- **核心工具模块零破坏解耦（`tools_builtin.py` 瘦身 75%：4,306 行 → 1,082 行）**：
+  - 拆分为 6 个无循环依赖的单一职责模块：`tool_types.py`、`office_readers.py`、`tool_schemas.py`、`gui_tools.py`、`browser_tools.py`、`file_tools.py`，保留 `BuiltinToolset` 门面与全量兼容导出，100% 保持既有性能基准与调用语义；
+- **进程关停稳定性收尾**：`supervisor.py` 的 `_kill_process_tree` 统一复用到 `shell_pool._kill_pid_tree` 并传入 `proc` 句柄，关停 `cloudflared` 与上游进程同步获得 3 秒超时、`CREATE_NO_WINDOW` 防闪黑框与 `TerminateProcess` 兜底；
+- 新增 `tests/test_v072_office_and_stability.py`（9 项专项测试），全仓测试扩充至 **133 passed, 1 skipped**。
+
 ## v0.7.1 (2026-12-23)
 
 ### 文档解析准确度、进程超时清理兜底与测试稳定性修复（感谢社区实测反馈）

@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.7.1](https://img.shields.io/badge/Version-v0.7.1-06B6D4)](CHANGELOG.md)
+[![Version v0.8.0](https://img.shields.io/badge/Version-v0.8.0-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -398,6 +398,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v0.8.0**：Office / PDF 办公解析全线增强（Word 表格原序与合并单元格去重 + 零依赖回退、Excel 日期样式与公式回显、PPT 表格行列还原与演讲者备注、PDF 加密与扫描件检测）、新增 `安装WinMCPGuard.cmd` + `irm | iex` 真·一键安装与 `[office]` 极速办公档位、`tools_builtin.py` 无痛拆分为 7 个无循环依赖子模块、统一 `supervisor.py` 关停强杀兜底。
 - **v0.7.1**：修复稀疏 Excel 空白单元格列错位、修复重排 PPT 幻灯片读取顺序错误、加固受限 Windows 下 `ShellPool`/`PyKernel` 超时 `Popen.kill()` 兜底清理、消除防抖测试异步竞态。
 - **v0.7.0**：新增后台自动版本检测（自动穿透系统代理 + API 限流 302 降级）与原地一键热更新重启（支持 `git` 快进与 ZIP 源码双模式、跳过无变更依赖安装、100% 保留本地私有配置、启动失败自动回滚）。
 - **v0.6.1**：防止 Quick Tunnel 看门狗静默更换随机域名导致对话中断、`win-mcp-guard init` 自动填充用户真实桌面工作区路径、重写 9 步高清图文教程与避坑指南。
