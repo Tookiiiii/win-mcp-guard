@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.7.1 (2026-12-23)
+
+### 文档解析准确度、进程超时清理兜底与测试稳定性修复（感谢社区实测反馈）
+- **修复 Excel（`.xlsx`）空白单元格导致列数据左移错位**：
+  - `_read_xlsx_text()` 现按每个 `<c r="...">` 坐标解析精确 0-based 列号（支持跨 `Z → AA` 多字母列、乱序 XML 节点与布尔单元格 `t="b"`），保留前导与中间空列并裁剪尾部无效样式空列，避免稀疏表格数据错列；
+- **修复 PowerPoint（`.pptx`）重排幻灯片后读取顺序错乱**：
+  - `_read_pptx_text()` 现优先解析 `ppt/presentation.xml`（`<p:sldIdLst>`）与 `ppt/_rels/presentation.xml.rels` 还原真实放映顺序（兼容相对/绝对目标路径），缺失时再平滑回退文件名数字排序；
+- **加固 Windows 超时进程清理兜底（`shell_pool.py` / `py_kernel.py` / `tools_builtin.py`）**：
+  - 统一复用 hardened `_kill_pid_tree(pid, proc=None)`：`taskkill` 增加 3 秒超时与异常捕获；若在受限 Windows 环境下 `taskkill` 失败或进程仍存活，立即调用直属 `Popen.kill()`（无句柄时走 `TerminateProcess`）兜底强杀，杜绝超时多等 ~5s 与残留子进程；
+- **修复任务存储防抖测试异步竞态**：
+  - `test_v043_perf_and_spillover.py::test_debounced_record_tool_activity_fast_and_flushes_cleanly` 在防抖压测前先执行 `store.flush()` 排空后台异步写线程，并补齐 `store.close()` 清理；
+- 新增 `tests/test_v071_bugfixes.py`（500 行稀疏 XLSX、50 份随机重排 PPTX、mock `taskkill` 拒绝下的 `ShellPool` & `PyKernel` 秒杀超时测试），全量测试扩充至 **124 passed**。
+
 ## v0.7.0 (2026-12-23)
 
 ### 自动版本检测 & 原地一键热更新重启引擎

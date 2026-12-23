@@ -12,6 +12,7 @@ import io
 import json
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -33,7 +34,7 @@ from .config import GuardConfig
 from .native_tools import NativeToolsRegistry
 from .policy import PolicyEngine
 from .py_kernel import PyKernelManager
-from .shell_pool import ShellPool
+from .shell_pool import ShellPool, _kill_pid_tree
 
 _BLOCKED_ENV_EXACT = frozenset({"CLOUDFLARE_TUNNEL_TOKEN"})
 _BLOCKED_ENV_PREFIXES = ("WIN_MCP_GUARD_", "LOCAL_SHELL_MCP_", "DOCKER_")
@@ -287,13 +288,40 @@ def _paste_text_preserving_clipboard(auto_mod: Any, text: str) -> bool:
 # ---------- Zero-Dependency Excel (.xlsx) & PowerPoint (.pptx) Readers ----------
 
 
+_XLSX_COL_RE = re.compile(r"^([A-Za-z]+)")
+_XLSX_MAX_COLS_PER_ROW = 256
+
+
+def _xlsx_col_index(cell_ref: str) -> int | None:
+    """Convert OOXML cell coordinate (e.g. 'A1', 'D5', 'AA12') to a 0-based column index."""
+    m = _XLSX_COL_RE.match(cell_ref.strip())
+    if not m:
+        return None
+    idx = 0
+    for ch in m.group(1).upper():
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx - 1
+
+
+def _normalize_ooxml_target(base_dir: str, target: str) -> str:
+    raw = str(target or "").replace("\\", "/").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/"):
+        norm = posixpath.normpath(raw.lstrip("/"))
+    else:
+        norm = posixpath.normpath(f"{base_dir.rstrip('/')}/{raw}")
+    return "" if norm.startswith("..") else norm
+
+
 def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 600) -> dict[str, Any]:
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
     with zipfile.ZipFile(path, "r") as zf:
+        archive_names = set(zf.namelist())
         shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
+        if "xl/sharedStrings.xml" in archive_names:
             root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in root.findall(f"{ns}si"):
                 pieces = [t.text or "" for t in si.iter(f"{ns}t")]
@@ -301,28 +329,26 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
 
         # Map relationship IDs -> worksheet paths
         rid_to_target: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in zf.namelist():
+        if "xl/_rels/workbook.xml.rels" in archive_names:
             rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
             for rel in rels_root:
                 rid = rel.attrib.get("Id")
-                target = rel.attrib.get("Target", "").lstrip("/")
+                target = _normalize_ooxml_target("xl", rel.attrib.get("Target", ""))
                 if rid and target:
-                    if not target.startswith("xl/"):
-                        target = f"xl/{target}"
                     rid_to_target[rid] = target
 
         sheet_entries: list[tuple[str, str]] = []
-        if "xl/workbook.xml" in zf.namelist():
+        if "xl/workbook.xml" in archive_names:
             wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
             for sheet in wb_root.iter(f"{ns}sheet"):
                 name = sheet.attrib.get("name", "Sheet")
                 rid = sheet.attrib.get(f"{rel_ns}id", "")
                 target = rid_to_target.get(rid, "")
-                if target and target in zf.namelist():
+                if target and target in archive_names:
                     sheet_entries.append((name, target))
 
         if not sheet_entries:
-            for item in sorted(zf.namelist()):
+            for item in sorted(archive_names):
                 if item.startswith("xl/worksheets/sheet") and item.endswith(".xml"):
                     sheet_entries.append((Path(item).stem, item))
 
@@ -336,8 +362,15 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                 if row_idx >= max_rows_per_sheet:
                     rows_out.append(f"... (truncated after {max_rows_per_sheet} rows)")
                     break
-                cells: list[str] = []
+                col_values: dict[int, str] = {}
+                next_col = 0
                 for c in row.findall(f"{ns}c"):
+                    parsed_col = _xlsx_col_index(c.attrib.get("r", ""))
+                    col_idx = parsed_col if parsed_col is not None else next_col
+                    next_col = col_idx + 1
+                    if col_idx < 0 or col_idx >= _XLSX_MAX_COLS_PER_ROW:
+                        continue
+
                     ctype = c.attrib.get("t", "")
                     val = ""
                     if ctype == "s":
@@ -348,13 +381,22 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                                 val = shared_strings[idx]
                     elif ctype == "inlineStr":
                         val = "".join(t.text or "" for t in c.iter(f"{ns}t"))
+                    elif ctype == "b":
+                        v_el = c.find(f"{ns}v")
+                        if v_el is not None and v_el.text is not None:
+                            val = "TRUE" if v_el.text.strip() == "1" else "FALSE"
                     else:
                         v_el = c.find(f"{ns}v")
                         if v_el is not None and v_el.text is not None:
                             val = v_el.text
-                    cells.append(val.replace("\t", " ").replace("\r", " ").replace("\n", " "))
-                if any(cells):
-                    rows_out.append("\t".join(cells))
+
+                    clean_val = val.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                    if clean_val != "":
+                        col_values[col_idx] = clean_val
+
+                if col_values:
+                    max_col = max(col_values)
+                    rows_out.append("\t".join(col_values.get(i, "") for i in range(max_col + 1)))
             sections.append(f"=== Sheet: {s_name} ===\n" + "\n".join(rows_out))
 
     return {
@@ -367,19 +409,47 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
 
 
 def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
+    p_ns = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
     a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 
     with zipfile.ZipFile(path, "r") as zf:
-        slides: list[tuple[int, str]] = []
-        for name in zf.namelist():
-            m = slide_re.match(name)
-            if m:
-                slides.append((int(m.group(1)), name))
-        slides.sort(key=lambda pair: pair[0])
+        archive_names = set(zf.namelist())
+        ordered_slides: list[str] = []
+
+        # Resolve true presentation playback order from ppt/presentation.xml + _rels/presentation.xml.rels
+        rid_to_target: dict[str, str] = {}
+        if "ppt/_rels/presentation.xml.rels" in archive_names:
+            rels_root = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+            for rel in rels_root:
+                rid = rel.attrib.get("Id")
+                target = _normalize_ooxml_target("ppt", rel.attrib.get("Target", ""))
+                if rid and target:
+                    rid_to_target[rid] = target
+
+        if "ppt/presentation.xml" in archive_names and rid_to_target:
+            pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
+            seen: set[str] = set()
+            for sld in pres_root.iter(f"{p_ns}sldId"):
+                rid = sld.attrib.get(f"{rel_ns}id", "")
+                target = rid_to_target.get(rid, "")
+                if target and target in archive_names and target not in seen:
+                    seen.add(target)
+                    ordered_slides.append(target)
+
+        # Graceful fallback to numeric filename sort if presentation.xml / rels are absent
+        if not ordered_slides:
+            fallback: list[tuple[int, str]] = []
+            for name in archive_names:
+                m = slide_re.match(name)
+                if m:
+                    fallback.append((int(m.group(1)), name))
+            fallback.sort(key=lambda pair: pair[0])
+            ordered_slides = [slide_path for _, slide_path in fallback]
 
         sections: list[str] = []
-        for num, slide_path in slides[:max_slides]:
+        for num, slide_path in enumerate(ordered_slides[:max_slides], start=1):
             root = ET.fromstring(zf.read(slide_path))
             paragraphs: list[str] = []
             for p in root.iter(f"{a_ns}p"):
@@ -393,29 +463,12 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
         "ok": True,
         "path": str(path),
         "format": "pptx",
-        "slide_count": len(slides),
+        "slide_count": len(ordered_slides),
         "content": "\n\n".join(sections),
     }
 
 
 # ---------- Process & File Helpers ----------
-
-
-def _kill_pid_tree(pid: int) -> None:
-    if pid <= 0:
-        return
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            **_hidden_subprocess_kwargs(),
-        )
-    else:
-        with contextlib.suppress(OSError):
-            os.kill(pid, 9)
 
 
 def _run_captured_process(
@@ -460,7 +513,7 @@ def _run_captured_process(
         proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_pid_tree(proc.pid)
+        _kill_pid_tree(proc.pid, proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=3)
 
@@ -1955,7 +2008,7 @@ class BuiltinToolset:
 
             def _kill_on_deadline() -> None:
                 timed_out_flag.set()
-                _kill_pid_tree(proc.pid)
+                _kill_pid_tree(proc.pid, proc)
 
             watchdog = threading.Timer(15.0, _kill_on_deadline)
             watchdog.daemon = True
@@ -1971,7 +2024,7 @@ class BuiltinToolset:
                 for raw_line in proc.stdout:
                     if time.monotonic() > deadline:
                         truncated = True
-                        _kill_pid_tree(proc.pid)
+                        _kill_pid_tree(proc.pid, proc)
                         break
                     if files_only:
                         fpath = raw_line.decode("utf-8", errors="replace").strip()
@@ -1982,7 +2035,7 @@ class BuiltinToolset:
                         matched_files.append(fpath)
                         if len(matched_files) >= max_results:
                             truncated = True
-                            _kill_pid_tree(proc.pid)
+                            _kill_pid_tree(proc.pid, proc)
                             break
                         continue
 
@@ -2009,7 +2062,7 @@ class BuiltinToolset:
                             flat_matches.append({"path": fpath, "line": lno, "text": text})
                         if match_count >= max_results:
                             truncated = True
-                            _kill_pid_tree(proc.pid)
+                            _kill_pid_tree(proc.pid, proc)
                             break
                     elif context_lines > 0:
                         if group_by_file:
@@ -2852,7 +2905,7 @@ foreach ($__step in $__manifest.steps) {
             job = self._jobs.get(job_id)
         if not job:
             return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
-        _kill_pid_tree(job.process.pid)
+        _kill_pid_tree(job.process.pid, job.process)
         return ToolOutput({"ok": True, "job_id": job_id, "stopped": True})
 
     def _job_cleanup(self, args: dict[str, Any]) -> ToolOutput:
@@ -3664,7 +3717,7 @@ foreach ($__step in $__manifest.steps) {
         with self._jobs_lock:
             for job in self._jobs.values():
                 if job.process.poll() is None:
-                    _kill_pid_tree(job.process.pid)
+                    _kill_pid_tree(job.process.pid, job.process)
                     killed += 1
         if self._shell_pool is not None:
             with contextlib.suppress(Exception):

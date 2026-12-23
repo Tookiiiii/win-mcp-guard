@@ -32,21 +32,60 @@ def _hidden_subprocess_kwargs() -> dict[str, Any]:
     return kwargs
 
 
-def _kill_pid_tree(pid: int) -> None:
+def _terminate_pid_fallback(pid: int) -> None:
+    """Best-effort OS-level process kill when taskkill fails and no Popen handle is available."""
     if pid <= 0:
         return
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            **_hidden_subprocess_kwargs(),
-        )
+        try:
+            import ctypes
+
+            PROCESS_TERMINATE = 0x0001
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if handle:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
     else:
         with contextlib.suppress(OSError):
             os.kill(pid, 9)
+
+
+def _kill_pid_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
+    if pid <= 0 and proc is None:
+        return
+    if sys.platform == "win32":
+        taskkill_ok = False
+        if pid > 0:
+            try:
+                res = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                    **_hidden_subprocess_kwargs(),
+                )
+                taskkill_ok = res.returncode == 0
+            except Exception:
+                taskkill_ok = False
+        if proc is not None:
+            if not taskkill_ok or proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+        elif not taskkill_ok and pid > 0:
+            _terminate_pid_fallback(pid)
+    else:
+        if pid > 0:
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
 
 
 def _read_tail_bytes(path: Path, max_bytes: int = _MAX_CAPTURE_BYTES) -> tuple[bytes, bool]:
@@ -403,7 +442,7 @@ class PersistentShell:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._healthy = False
-                _kill_pid_tree(self._proc.pid)
+                _kill_pid_tree(self._proc.pid, self._proc)
                 with contextlib.suppress(Exception):
                     self._proc.wait(timeout=2)
                 return None, True, stray
@@ -672,11 +711,11 @@ class PersistentShell:
                 try:
                     self._proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
-                    _kill_pid_tree(self._proc.pid)
+                    _kill_pid_tree(self._proc.pid, self._proc)
                     with contextlib.suppress(Exception):
                         self._proc.wait(timeout=1.5)
         except Exception:
-            _kill_pid_tree(self._proc.pid)
+            _kill_pid_tree(self._proc.pid, self._proc)
         finally:
             shutil.rmtree(self._work_dir, ignore_errors=True)
 

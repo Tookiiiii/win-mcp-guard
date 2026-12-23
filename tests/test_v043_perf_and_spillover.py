@@ -194,26 +194,37 @@ def test_resume_brief_omits_duplicate_handoff_by_default(tmp_path: Path) -> None
 def test_debounced_record_tool_activity_fast_and_flushes_cleanly(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     store = TaskContinuityStore(state_dir, flush_interval_s=30.0)
-    # Seed non-trivial history (12 tasks x 30 entries)
-    for t_idx in range(12):
-        store.begin_task(title=f"历史任务 {t_idx}", goal="填充基准数据", steps=["步骤一", "步骤二"])
-        for e_idx in range(30):
-            store.report_progress(report=f"进度记录 {t_idx}-{e_idx} " + ("数据" * 20))
+    try:
+        # Seed non-trivial history (12 tasks x 30 entries)
+        for t_idx in range(12):
+            store.begin_task(title=f"历史任务 {t_idx}", goal="填充基准数据", steps=["步骤一", "步骤二"])
+            for e_idx in range(30):
+                store.report_progress(report=f"进度记录 {t_idx}-{e_idx} " + ("数据" * 20))
 
-    # 1. Critical operations already persisted immediately; now burst 50 routine tool calls
-    t0 = time.perf_counter()
-    for _ in range(50):
-        store.record_tool_activity(tool_name="file_read")
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    # Debounced memory update should finish 50 calls in well under 100ms (previously >500ms of full JSON rewrites)
-    assert elapsed_ms < 100.0
-    assert store.get_task()["tool_calls_count"] == 50
+        # Drain background writer completely before starting the debounced burst so no
+        # in-flight urgent write can race with the debounced activity calls.
+        store.flush()
+        assert store.flush() is False
 
-    # 2. Explicit flush writes cleanly to disk so a fresh instance reloads exact count
-    assert store.flush() is True
-    assert store.flush() is False  # Already clean
-    reloaded = TaskContinuityStore(state_dir)
-    assert reloaded.get_task()["tool_calls_count"] == 50
+        # 1. Burst 50 routine tool calls (debounced in memory)
+        t0 = time.perf_counter()
+        for _ in range(50):
+            store.record_tool_activity(tool_name="file_read")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # Debounced memory update should finish 50 calls in well under 100ms (previously >500ms of full JSON rewrites)
+        assert elapsed_ms < 100.0
+        assert store.get_task()["tool_calls_count"] == 50
+
+        # 2. Explicit flush writes cleanly to disk so a fresh instance reloads exact count
+        assert store.flush() is True
+        assert store.flush() is False  # Already clean
+        reloaded = TaskContinuityStore(state_dir)
+        try:
+            assert reloaded.get_task()["tool_calls_count"] == 50
+        finally:
+            reloaded.close()
+    finally:
+        store.close()
 
 
 def test_file_patch_prevalidates_all_targets_atomically(tmp_path: Path) -> None:

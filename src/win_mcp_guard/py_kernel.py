@@ -298,7 +298,7 @@ class PersistentPyKernel:
                 if remaining <= 0:
                     timed_out = True
                     self._healthy = False
-                    _kill_pid_tree(self._proc.pid)
+                    _kill_pid_tree(self._proc.pid, self._proc)
                     with contextlib.suppress(Exception):
                         self._proc.wait(timeout=2)
                     break
@@ -345,11 +345,11 @@ class PersistentPyKernel:
                 try:
                     self._proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
-                    _kill_pid_tree(self._proc.pid)
+                    _kill_pid_tree(self._proc.pid, self._proc)
                     with contextlib.suppress(Exception):
                         self._proc.wait(timeout=1.5)
         except Exception:
-            _kill_pid_tree(self._proc.pid)
+            _kill_pid_tree(self._proc.pid, self._proc)
         finally:
             shutil.rmtree(self._work_dir, ignore_errors=True)
 
