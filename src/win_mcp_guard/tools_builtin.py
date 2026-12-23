@@ -611,6 +611,23 @@ def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
     return raw.decode("utf-8", errors="replace"), "utf-8-replace"
 
 
+def _detect_text_encoding(sample: bytes) -> str:
+    """Detect a text stream's encoding from its leading bytes.
+
+    Incremental decoders tolerate a truncated final code point, which is
+    normal for a fixed-size probe of a larger file.
+    """
+    if sample.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    for enc in ("utf-8", "gb18030"):
+        try:
+            codecs.getincrementaldecoder(enc)(errors="strict").decode(sample, final=False)
+            return enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return "utf-8"
+
+
 def _encode_text_preserving(text: str, detected_enc: str) -> tuple[bytes, str]:
     target_enc = "utf-8" if detected_enc == "utf-8-replace" else detected_enc
     try:
@@ -773,9 +790,102 @@ def _read_job_log_tail(
     return lines[-max_lines:], len(lines) if pos == 0 else -1
 
 
+def _line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    if line.endswith("\r"):
+        return "\r"
+    return ""
+
+
+def _dominant_line_ending(lines: list[str]) -> str:
+    crlf = sum(1 for line in lines if line.endswith("\r\n"))
+    lf = sum(1 for line in lines if line.endswith("\n") and not line.endswith("\r\n"))
+    cr = sum(1 for line in lines if line.endswith("\r") and not line.endswith("\r\n"))
+    if crlf > lf and crlf >= cr:
+        return "\r\n"
+    if lf > crlf and lf >= cr:
+        return "\n"
+    if cr > 0:
+        return "\r"
+    return "\r\n" if crlf else "\n"
+
+
+def _restore_mixed_line_endings(original_text: str, normalized_text: str) -> str:
+    """Restore per-line endings after CRLF->LF normalization for mixed files."""
+    orig_lines = original_text.splitlines(keepends=True)
+    new_lines = normalized_text.splitlines(keepends=True)
+    if not new_lines:
+        return ""
+    fallback = _dominant_line_ending(orig_lines)
+    orig_contents = [line.rstrip("\r\n") for line in orig_lines]
+    new_contents = [line.rstrip("\n") for line in new_lines]
+    new_has_eol = [line.endswith("\n") for line in new_lines]
+    out_lines: list[str] = []
+
+    matcher = difflib.SequenceMatcher(
+        a=orig_contents,
+        b=new_contents,
+        autojunk=False,
+    )
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "delete":
+            continue
+        if tag == "equal":
+            for offset in range(j2 - j1):
+                content = new_contents[j1 + offset]
+                if new_has_eol[j1 + offset]:
+                    eol = _line_ending(orig_lines[i1 + offset]) or fallback
+                    out_lines.append(content + eol)
+                else:
+                    out_lines.append(content)
+            continue
+
+        replacement_eols = (
+            [_line_ending(line) for line in orig_lines[i1:i2]]
+            if tag == "replace"
+            else []
+        )
+        previous_eol = _line_ending(out_lines[-1]) if out_lines else ""
+        next_eol = _line_ending(orig_lines[i1]) if i1 < len(orig_lines) else ""
+        for offset in range(j2 - j1):
+            content = new_contents[j1 + offset]
+            if not new_has_eol[j1 + offset]:
+                out_lines.append(content)
+                previous_eol = ""
+                continue
+            if replacement_eols:
+                if len(replacement_eols) == 1:
+                    eol = replacement_eols[0]
+                else:
+                    eol = replacement_eols.pop(0)
+            else:
+                eol = previous_eol or next_eol
+            eol = eol or fallback
+            out_lines.append(content + eol)
+            previous_eol = eol
+    return "".join(out_lines)
+
+
+def _parse_hunk_entries(hunk: list[str]) -> list[tuple[str, str, bool]]:
+    entries: list[tuple[str, str, bool]] = []
+    for line in hunk[1:]:
+        if line.startswith("\\"):
+            if entries:
+                tag, content, _ = entries[-1]
+                entries[-1] = (tag, content, True)
+            continue
+        if line.startswith((" ", "+", "-")):
+            entries.append((line[0], line[1:].rstrip("\r\n"), False))
+    return entries
+
+
 def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]) -> list[str]:
     result = list(original_lines)
     offset = 0
+    fallback = _dominant_line_ending(original_lines)
     for hunk in hunks:
         if not hunk:
             continue
@@ -785,9 +895,8 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
         old_start = int(m.group(1))
         idx = max(0, old_start - 1 + offset)
 
-        body = hunk[1:]
-        expected_old = [ln[1:] for ln in body if ln.startswith((" ", "-"))]
-        replacement = [ln[1:] for ln in body if ln.startswith((" ", "+"))]
+        entries = _parse_hunk_entries(hunk)
+        expected_old = [content for tag, content, _ in entries if tag in {" ", "-"}]
 
         match_pos = None
         if expected_old:
@@ -795,9 +904,7 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
                 cand = idx + delta
                 if cand < 0 or cand + len(expected_old) > len(result):
                     continue
-                if [x.rstrip("\r\n") for x in result[cand : cand + len(expected_old)]] == [
-                    x.rstrip("\r\n") for x in expected_old
-                ]:
+                if [x.rstrip("\r\n") for x in result[cand : cand + len(expected_old)]] == expected_old:
                     match_pos = cand
                     break
             if match_pos is None:
@@ -805,8 +912,40 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
         else:
             match_pos = min(idx, len(result))
 
-        eol = "\r\n" if any(x.endswith("\r\n") for x in original_lines) else "\n"
-        new_slice = [ln.rstrip("\r\n") + eol for ln in replacement]
+        old_slice = result[match_pos : match_pos + len(expected_old)]
+        new_slice: list[str] = []
+        old_idx = 0
+        removed_eols: list[str] = []
+        last_eol = ""
+        for tag, content, no_newline in entries:
+            if tag == " ":
+                old_line = old_slice[old_idx]
+                old_idx += 1
+                new_slice.append(old_line)
+                last_eol = _line_ending(old_line)
+                removed_eols = []
+            elif tag == "-":
+                old_line = old_slice[old_idx]
+                old_idx += 1
+                removed_eols.append(_line_ending(old_line))
+            else:
+                eol = ""
+                if removed_eols:
+                    if len(removed_eols) == 1:
+                        eol = removed_eols[0]
+                    else:
+                        eol = removed_eols.pop(0)
+                if not eol:
+                    if last_eol:
+                        eol = last_eol
+                    elif old_idx < len(old_slice):
+                        eol = _line_ending(old_slice[old_idx])
+                if no_newline:
+                    new_slice.append(content)
+                    last_eol = ""
+                else:
+                    new_slice.append(content + (eol or fallback))
+                    last_eol = eol or fallback
         result[match_pos : match_pos + len(expected_old)] = new_slice
         offset += len(new_slice) - len(expected_old)
     return result
@@ -1372,6 +1511,8 @@ class BuiltinToolset:
                     "error": "Binary file cannot be read as text (use image_view for images).",
                 }
 
+        text_encoding = _detect_text_encoding(sample)
+
         if char_offset is not None or max_chars is not None:
             offset = max(0, char_offset or 0)
             limit_chars = max(1, min(max_chars or 4000, 60_000))
@@ -1379,7 +1520,7 @@ class BuiltinToolset:
             chunk_parts: list[str] = []
             remaining = limit_chars
             has_more = False
-            with path.open("r", encoding="utf-8", errors="replace") as tf:
+            with path.open("r", encoding=text_encoding, errors="replace") as tf:
                 while skipped < offset:
                     step = min(65_536, offset - skipped)
                     buf = tf.read(step)
@@ -1397,6 +1538,7 @@ class BuiltinToolset:
             return {
                 "ok": True,
                 "path": str(path),
+                "encoding": text_encoding,
                 "size": size,
                 "unit": "chars",
                 "char_offset": offset,
@@ -1411,7 +1553,7 @@ class BuiltinToolset:
             end = max(start, end_line or (start + 400))
             selected: list[str] = []
             bytes_acc = 0
-            with path.open("r", encoding="utf-8", errors="replace") as tf:
+            with path.open("r", encoding=text_encoding, errors="replace") as tf:
                 for idx, line in enumerate(tf, 1):
                     if idx < start:
                         continue
@@ -1425,6 +1567,7 @@ class BuiltinToolset:
             return {
                 "ok": True,
                 "path": str(path),
+                "encoding": text_encoding,
                 "size": size,
                 "range": [start, start + len(selected) - 1] if selected else [start, start - 1],
                 "streamed_large_file": True,
@@ -1619,7 +1762,7 @@ class BuiltinToolset:
         if pure_crlf:
             final_text = working.replace("\r\n", "\n").replace("\n", "\r\n")
         elif has_crlf and used_lf_normalization:
-            final_text = working.replace("\n", "\r\n")
+            final_text = _restore_mixed_line_endings(original, working)
         else:
             final_text = working
         encoded_bytes, written_enc = _encode_text_preserving(final_text, detected_enc)
@@ -1696,8 +1839,7 @@ class BuiltinToolset:
                     current_hunks.append(active_hunk)
                 active_hunk = [line]
             elif active_hunk is not None and line.startswith((" ", "+", "-", "\\")):
-                if not line.startswith("\\"):
-                    active_hunk.append(line)
+                active_hunk.append(line)
 
         if current_target is not None:
             if active_hunk:
@@ -1793,7 +1935,13 @@ class BuiltinToolset:
         return ToolOutput(res_payload)
 
     def _file_delete(self, args: dict[str, Any]) -> ToolOutput:
-        lexical, _ = self._policy.resolve_tool_paths(str(args.get("path") or ""))
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ToolOutput(
+                {"ok": False, "error": "file_delete requires an explicit non-empty path."},
+                is_error=True,
+            )
+        lexical, _ = self._policy.resolve_tool_paths(raw_path)
         recursive = bool(args.get("recursive", False))
         if not os.path.lexists(lexical):
             return ToolOutput({"ok": False, "error": f"Path not found: {lexical}"}, is_error=True)

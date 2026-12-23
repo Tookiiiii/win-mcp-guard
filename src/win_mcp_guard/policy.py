@@ -712,7 +712,16 @@ class PolicyEngine:
 
         # 7. File delete
         if tool_name in DELETE_PATH_TOOLS:
-            raw_path = str(args.get("path", ""))
+            raw_path = args.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return PolicyDecision(
+                    action="deny",
+                    risk="high",
+                    rule_id="file_delete_missing_path",
+                    reason="file_delete requires an explicit non-empty path.",
+                    summary="file_delete(<missing path>)",
+                    targets=(),
+                )
             recursive = bool(args.get("recursive", False))
             reason = self.forbidden_reason(raw_path)
             if reason:

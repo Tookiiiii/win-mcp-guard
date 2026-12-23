@@ -65,6 +65,14 @@ def test_file_delete_always_requires_approval(tmp_path: Path) -> None:
     assert dec.rule_id == "file_delete_approval"
 
 
+def test_file_delete_requires_explicit_nonempty_path(tmp_path: Path) -> None:
+    engine, _, _ = make_engine(tmp_path, mode="turbo")
+    for args in ({}, {"path": ""}, {"path": "   "}, {"path": None}):
+        dec = engine.evaluate("file_delete", args)
+        assert dec.action == "deny"
+        assert dec.rule_id == "file_delete_missing_path"
+
+
 def test_file_patch_parses_all_diff_targets(tmp_path: Path) -> None:
     engine, writable, outside = make_engine(tmp_path)
 
