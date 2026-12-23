@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from .proxy import GuardRuntime
+from .shell_pool import _kill_pid_tree
 
 _QUICK_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _TUNNEL_HEALTHY_RE = re.compile(r"Registered tunnel connection", re.IGNORECASE)
@@ -27,21 +28,8 @@ _TUNNEL_DEAD_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
 _TUNNEL_DEAD_THRESHOLD = 3
 
 
-def _kill_process_tree(pid: int) -> None:
-    if pid <= 0:
-        return
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
+def _kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
+    _kill_pid_tree(pid, proc=proc)
 
 
 def _find_cloudflared(configured: str | None) -> str | None:
@@ -500,13 +488,13 @@ class ProcessSupervisor:
     def stop_upstream(self) -> None:
         with self._lock:
             if self._lsm_proc is not None:
-                _kill_process_tree(self._lsm_proc.pid)
+                _kill_process_tree(self._lsm_proc.pid, proc=self._lsm_proc)
                 self._lsm_proc = None
 
     def stop_cloudflared(self) -> None:
         with self._lock:
             if self._cf_proc is not None:
-                _kill_process_tree(self._cf_proc.pid)
+                _kill_process_tree(self._cf_proc.pid, proc=self._cf_proc)
                 self._cf_proc = None
             self._close_cf_logs()
 

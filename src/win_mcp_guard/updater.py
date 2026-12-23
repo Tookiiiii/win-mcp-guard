@@ -40,6 +40,7 @@ _MANAGED_ARCHIVE_ROOTS = frozenset({
     "pyproject.toml",
     "config.example.yaml",
     "profile.example.yaml",
+    "安装WinMCPGuard.cmd",
     "启动WinMCPGuard.cmd",
     "停止WinMCPGuard.cmd",
 })

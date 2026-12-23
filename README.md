@@ -86,7 +86,26 @@ Cloudflare Tunnel（免费免域名临时地址 OR 你自己的固定域名）
 
 > **全程大约 5 分钟**。Gemini **网页端**与**官方 Windows 桌面端**操作路径完全一致、账号互通，接好一次两边都能直接用！
 
-### 第一步：准备本机依赖
+### 方式 A：真·一键安装（推荐，最快 30 秒搞定！）
+
+不用手动敲一堆命令，支持两种零门槛方式任选其一：
+
+1. **一行 PowerShell 在线安装**（打开任意 PowerShell 粘贴回车即可，自动拉取源码、自动检测并补齐 Python / `cloudflared`、自动继承系统代理无需 TUN）：
+   ```powershell
+   irm https://raw.githubusercontent.com/Tookiiiii/win-mcp-guard/main/scripts/Install-WinMCPGuard.ps1 | iex
+   ```
+2. **或者下载本仓库 ZIP 解压后，直接双击根目录的 `安装WinMCPGuard.cmd`**。
+
+安装向导只问一个核心选择，剩下的全部自动办妥：
+- **`[1] 极速办公版`（默认推荐，~30 秒装完）**：装齐核心服务 + **Office/PDF 原生解析（Word 表格/Excel 日期公式/PPT 表格与备注）** + Windows UIA 桌面操控 + `orjson` 性能加速，跳过 ~200MB 的 Playwright 浏览器；
+- **`[2] 全功能版`**：在办公版基础上额外安装 Playwright 独立浏览器；
+- 自动完成 `win-mcp-guard init`、生成 `Desktop\workspace` 默认工作区、创建桌面快捷方式并自动拉起控制台！
+
+---
+
+### 方式 B：手动命令行安装（适合开发者自定义）
+
+#### 第一步：准备本机依赖
 
 1. **必备环境**：
    - **Windows 10 / 11**
@@ -100,9 +119,7 @@ Cloudflare Tunnel（免费免域名临时地址 OR 你自己的固定域名）
    - **ripgrep**（代码极速搜索）：`winget install BurntSushi.ripgrep.MSVC`
    - **官方 Gemini Windows 桌面端**（开启 Window Sharing 实时看屏与本工具合体）
 
----
-
-### 第二步：克隆安装并一键初始化
+#### 第二步：克隆安装并一键初始化
 
 打开 PowerShell，依次执行：
 
@@ -111,11 +128,14 @@ Cloudflare Tunnel（免费免域名临时地址 OR 你自己的固定域名）
 git clone https://github.com/Tookiiiii/win-mcp-guard.git
 cd win-mcp-guard
 
-# 2. 创建独立虚拟环境并安装完整依赖（核心 + Windows GUI + Playwright + Office/PDF）
+# 2. 创建独立虚拟环境并安装依赖
 python -m venv .venv
 .\.venv\Scripts\pip install -U pip
-.\.venv\Scripts\pip install -e ".[all]"
-.\.venv\Scripts\playwright install chromium
+# 极速办公版（推荐，不含 Playwright 浏览器）：
+.\.venv\Scripts\pip install -e ".[office]"
+# 若需要本地浏览器自动化，改为安装全功能版：
+# .\.venv\Scripts\pip install -e ".[all]"
+# .\.venv\Scripts\playwright install chromium
 
 # 3. 一键初始化本地配置与随机 OAuth PIN（均已 gitignore，绝不上传）
 .\.venv\Scripts\win-mcp-guard init

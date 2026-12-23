@@ -27,6 +27,7 @@ import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -290,6 +291,15 @@ def _paste_text_preserving_clipboard(auto_mod: Any, text: str) -> bool:
 
 _XLSX_COL_RE = re.compile(r"^([A-Za-z]+)")
 _XLSX_MAX_COLS_PER_ROW = 256
+_XLSX_DATE_FMT_IDS = frozenset({14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58})
+_XLSX_TIME_FMT_IDS = frozenset({18, 19, 20, 21, 32, 33, 45, 46, 47})
+_XLSX_DATETIME_FMT_IDS = frozenset({22})
+_XLSX_QUOTED_RE = re.compile(r'"[^"]*"')
+_XLSX_BRACKET_RE = re.compile(r"\[[^\]]*\]")
+_XLSX_ELAPSED_TIME_RE = re.compile(r"\[(?:h+|m+|s+)\]", re.IGNORECASE)
+_XLSX_ESCAPE_PAD_RE = re.compile(r"\\.|\*.|_.")
+_MC_FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 def _xlsx_col_index(cell_ref: str) -> int | None:
@@ -314,6 +324,106 @@ def _normalize_ooxml_target(base_dir: str, target: str) -> str:
     return "" if norm.startswith("..") else norm
 
 
+def _classify_xlsx_numfmt(fmt_id: int, custom_fmts: dict[int, str]) -> str | None:
+    if fmt_id in _XLSX_DATETIME_FMT_IDS:
+        return "datetime"
+    if fmt_id in _XLSX_DATE_FMT_IDS:
+        return "date"
+    if fmt_id in _XLSX_TIME_FMT_IDS:
+        return "time"
+    code = custom_fmts.get(fmt_id)
+    if not code:
+        return None
+    # Excel number formats can have up to 4 semicolon-separated sections; date/time is in the first.
+    first_section = code.split(";", 1)[0]
+    cleaned = _XLSX_QUOTED_RE.sub("", first_section)
+    cleaned = _XLSX_ESCAPE_PAD_RE.sub("", cleaned)
+    has_elapsed = bool(_XLSX_ELAPSED_TIME_RE.search(cleaned))
+    cleaned = _XLSX_BRACKET_RE.sub("", cleaned).lower()
+    has_date = bool(re.search(r"y+|d+", cleaned))
+    has_time = has_elapsed or bool(re.search(r"(?:^|[^a-z])(?:h+|s+|am/pm|a/p)(?:$|[^a-z])", cleaned))
+    if has_date and has_time:
+        return "datetime"
+    if has_date:
+        return "date"
+    if has_time:
+        return "time"
+    return None
+
+
+def _format_xlsx_serial_date(raw_val: str, kind: str, *, date1904: bool = False) -> str:
+    try:
+        serial = float(raw_val)
+    except ValueError:
+        return raw_val
+    if serial != serial or serial in (float("inf"), float("-inf")):
+        return raw_val
+    if kind == "time":
+        if serial < 0:
+            return raw_val
+        frac = serial % 1.0 if serial >= 1000.0 else serial
+        total_sec = int(round(frac * 86400.0))
+        hours, rem = divmod(total_sec, 3600)
+        mins, secs = divmod(rem, 60)
+        if serial < 1.0 and hours == 24 and mins == 0 and secs == 0:
+            hours = 0
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
+    # Valid Excel serial range roughly 1900-01-01 .. 9999-12-31
+    if serial < 0.0 or serial >= 2958466.0:
+        return raw_val
+    if date1904:
+        base = datetime(1904, 1, 1)
+    elif serial >= 60.0:
+        # Excel's 1900 epoch intentionally includes the phantom 1900-02-29 (serial 60)
+        base = datetime(1899, 12, 30)
+    else:
+        base = datetime(1899, 12, 31)
+    dt = base + timedelta(days=serial)
+    if dt.microsecond >= 500_000:
+        dt = dt.replace(microsecond=0) + timedelta(seconds=1)
+    else:
+        dt = dt.replace(microsecond=0)
+    if kind == "date":
+        return dt.strftime("%Y-%m-%d")
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+        return dt.strftime("%Y-%m-%d")
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_xlsx_date_styles(zf: zipfile.ZipFile, archive_names: set[str], ns: str) -> list[str | None]:
+    """Return a list indexed by cell `s` (xf index) mapping to 'date'|'datetime'|'time'|None."""
+    if "xl/styles.xml" not in archive_names:
+        return []
+    try:
+        styles_root = ET.fromstring(zf.read("xl/styles.xml"))
+    except Exception:
+        return []
+    custom_fmts: dict[int, str] = {}
+    num_fmts_el = styles_root.find(f"{ns}numFmts")
+    if num_fmts_el is not None:
+        for nf in num_fmts_el.findall(f"{ns}numFmt"):
+            try:
+                fid = int(nf.attrib.get("numFmtId", ""))
+            except ValueError:
+                continue
+            code = nf.attrib.get("formatCode", "")
+            if code:
+                custom_fmts[fid] = code
+
+    xf_kinds: list[str | None] = []
+    cell_xfs = styles_root.find(f"{ns}cellXfs")
+    if cell_xfs is not None:
+        for xf in cell_xfs.findall(f"{ns}xf"):
+            raw_id = xf.attrib.get("numFmtId", "")
+            try:
+                fid = int(raw_id) if raw_id != "" else 0
+            except ValueError:
+                fid = 0
+            xf_kinds.append(_classify_xlsx_numfmt(fid, custom_fmts))
+    return xf_kinds
+
+
 def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 600) -> dict[str, Any]:
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -327,6 +437,8 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                 pieces = [t.text or "" for t in si.iter(f"{ns}t")]
                 shared_strings.append("".join(pieces))
 
+        xf_date_kinds = _parse_xlsx_date_styles(zf, archive_names, ns)
+
         # Map relationship IDs -> worksheet paths
         rid_to_target: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in archive_names:
@@ -337,29 +449,44 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                 if rid and target:
                     rid_to_target[rid] = target
 
-        sheet_entries: list[tuple[str, str]] = []
+        date1904 = False
+        sheet_entries: list[tuple[str, str, str]] = []
         if "xl/workbook.xml" in archive_names:
             wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_pr = wb_root.find(f"{ns}workbookPr")
+            if wb_pr is not None:
+                date1904 = str(wb_pr.attrib.get("date1904", "")).strip().lower() in ("1", "true")
             for sheet in wb_root.iter(f"{ns}sheet"):
                 name = sheet.attrib.get("name", "Sheet")
                 rid = sheet.attrib.get(f"{rel_ns}id", "")
+                state = sheet.attrib.get("state", "")
                 target = rid_to_target.get(rid, "")
                 if target and target in archive_names:
-                    sheet_entries.append((name, target))
+                    sheet_entries.append((name, target, state))
 
         if not sheet_entries:
             for item in sorted(archive_names):
                 if item.startswith("xl/worksheets/sheet") and item.endswith(".xml"):
-                    sheet_entries.append((Path(item).stem, item))
+                    sheet_entries.append((Path(item).stem, item, ""))
+
+        total_sheets = len(sheet_entries)
+        truncated_sheets = total_sheets > max_sheets
+        truncated_rows_sheets: list[str] = []
+        truncated_cols_detected = False
+        hidden_sheets: list[str] = []
 
         sections: list[str] = []
         sheet_names: list[str] = []
-        for s_name, s_path in sheet_entries[:max_sheets]:
+        for s_name, s_path, s_state in sheet_entries[:max_sheets]:
             sheet_names.append(s_name)
+            is_hidden = s_state in ("hidden", "veryHidden")
+            if is_hidden:
+                hidden_sheets.append(s_name)
             s_root = ET.fromstring(zf.read(s_path))
             rows_out: list[str] = []
             for row_idx, row in enumerate(s_root.iter(f"{ns}row")):
                 if row_idx >= max_rows_per_sheet:
+                    truncated_rows_sheets.append(s_name)
                     rows_out.append(f"... (truncated after {max_rows_per_sheet} rows)")
                     break
                 col_values: dict[int, str] = {}
@@ -369,6 +496,8 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                     col_idx = parsed_col if parsed_col is not None else next_col
                     next_col = col_idx + 1
                     if col_idx < 0 or col_idx >= _XLSX_MAX_COLS_PER_ROW:
+                        if col_idx >= _XLSX_MAX_COLS_PER_ROW:
+                            truncated_cols_detected = True
                         continue
 
                     ctype = c.attrib.get("t", "")
@@ -387,8 +516,18 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                             val = "TRUE" if v_el.text.strip() == "1" else "FALSE"
                     else:
                         v_el = c.find(f"{ns}v")
-                        if v_el is not None and v_el.text is not None:
+                        if v_el is not None and v_el.text is not None and v_el.text != "":
                             val = v_el.text
+                            if ctype in ("", "n") and xf_date_kinds:
+                                s_attr = c.attrib.get("s", "")
+                                if s_attr.isdigit():
+                                    s_idx = int(s_attr)
+                                    if 0 <= s_idx < len(xf_date_kinds) and xf_date_kinds[s_idx]:
+                                        val = _format_xlsx_serial_date(val, xf_date_kinds[s_idx], date1904=date1904)
+                        else:
+                            f_el = c.find(f"{ns}f")
+                            if f_el is not None and (f_el.text or "").strip():
+                                val = "=" + f_el.text.strip()
 
                     clean_val = val.replace("\t", " ").replace("\r", " ").replace("\n", " ")
                     if clean_val != "":
@@ -397,15 +536,90 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                 if col_values:
                     max_col = max(col_values)
                     rows_out.append("\t".join(col_values.get(i, "") for i in range(max_col + 1)))
-            sections.append(f"=== Sheet: {s_name} ===\n" + "\n".join(rows_out))
+            header = f"=== Sheet: {s_name} ({s_state}) ===" if is_hidden else f"=== Sheet: {s_name} ==="
+            sections.append(header + "\n" + "\n".join(rows_out))
 
-    return {
+        if truncated_sheets:
+            sections.append(f"... (truncated after {max_sheets} of {total_sheets} sheets)")
+
+    truncated = bool(truncated_sheets or truncated_rows_sheets or truncated_cols_detected)
+    result: dict[str, Any] = {
         "ok": True,
         "path": str(path),
         "format": "xlsx",
         "sheets": sheet_names,
+        "sheet_count": total_sheets,
+        "returned_sheets": len(sheet_names),
+        "truncated": truncated,
         "content": "\n\n".join(sections),
     }
+    if truncated_rows_sheets:
+        result["truncated_rows_sheets"] = truncated_rows_sheets
+    if truncated_cols_detected:
+        result["truncated_cols_detected"] = True
+    if hidden_sheets:
+        result["hidden_sheets"] = hidden_sheets
+    return result
+
+
+def _extract_a_paragraph_text(p_el: ET.Element, a_ns: str) -> str:
+    parts: list[str] = []
+    t_tag = f"{a_ns}t"
+    br_tag = f"{a_ns}br"
+    tab_tag = f"{a_ns}tab"
+    for node in p_el.iter():
+        if node.tag == t_tag and node.text:
+            parts.append(node.text)
+        elif node.tag == br_tag:
+            parts.append("\n")
+        elif node.tag == tab_tag:
+            parts.append("\t")
+    raw = "".join(parts)
+    if "\n" in raw:
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return "\n".join(lines)
+    return raw.strip()
+
+
+def _extract_pptx_element_lines(elem: ET.Element, a_ns: str, p_ns: str, *, skip_placeholder_types: frozenset[str] = frozenset()) -> list[str]:
+    tbl_tag = f"{a_ns}tbl"
+    tr_tag = f"{a_ns}tr"
+    tc_tag = f"{a_ns}tc"
+    p_tag = f"{a_ns}p"
+    sp_tag = f"{p_ns}sp"
+    ph_tag = f"{p_ns}ph"
+
+    lines: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        if skip_placeholder_types and node.tag == sp_tag:
+            for ph in node.iter(ph_tag):
+                if ph.attrib.get("type", "") in skip_placeholder_types:
+                    return
+        if node.tag == tbl_tag:
+            for tr in node.findall(tr_tag):
+                row_cells: list[str] = []
+                for tc in tr.findall(tc_tag):
+                    cell_parts: list[str] = []
+                    for cp in tc.iter(p_tag):
+                        txt = _extract_a_paragraph_text(cp, a_ns)
+                        if txt:
+                            cell_parts.append(txt.replace("\n", " / "))
+                    cell_text = " / ".join(cell_parts).replace("\t", " ").strip()
+                    row_cells.append(cell_text)
+                if any(row_cells):
+                    lines.append("| " + " | ".join(row_cells) + " |")
+            return
+        if node.tag == p_tag:
+            txt = _extract_a_paragraph_text(node, a_ns)
+            if txt:
+                lines.append(txt)
+            return
+        for child in node:
+            walk(child)
+
+    walk(elem)
+    return lines
 
 
 def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
@@ -448,24 +662,364 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
             fallback.sort(key=lambda pair: pair[0])
             ordered_slides = [slide_path for _, slide_path in fallback]
 
+        total_slides = len(ordered_slides)
+        truncated = total_slides > max_slides
+        notes_slides_count = 0
         sections: list[str] = []
+
         for num, slide_path in enumerate(ordered_slides[:max_slides], start=1):
             root = ET.fromstring(zf.read(slide_path))
-            paragraphs: list[str] = []
-            for p in root.iter(f"{a_ns}p"):
-                runs = [t.text or "" for t in p.iter(f"{a_ns}t")]
-                line = "".join(runs).strip()
-                if line:
-                    paragraphs.append(line)
-            sections.append(f"--- Slide {num} ---\n" + "\n".join(paragraphs))
+            slide_lines = _extract_pptx_element_lines(root, a_ns, p_ns)
+
+            # Extract speaker notes linked from slideN.xml.rels (ignoring slide-number placeholders)
+            notes_lines: list[str] = []
+            slide_dir = posixpath.dirname(slide_path)
+            slide_rels = f"{slide_dir}/_rels/{posixpath.basename(slide_path)}.rels"
+            if slide_rels in archive_names:
+                try:
+                    srels_root = ET.fromstring(zf.read(slide_rels))
+                    for rel in srels_root:
+                        rtype = rel.attrib.get("Type", "")
+                        target_raw = rel.attrib.get("Target", "")
+                        if rtype.lower().endswith("/notesslide") or "notesslides/" in target_raw.lower():
+                            notes_target = _normalize_ooxml_target(slide_dir, target_raw)
+                            if notes_target and notes_target in archive_names:
+                                notes_root = ET.fromstring(zf.read(notes_target))
+                                notes_lines = _extract_pptx_element_lines(
+                                    notes_root,
+                                    a_ns,
+                                    p_ns,
+                                    skip_placeholder_types=frozenset({"sldNum", "hdr", "ftr", "dt"}),
+                                )
+                            break
+                except Exception:
+                    notes_lines = []
+
+            section = f"--- Slide {num} ---\n" + "\n".join(slide_lines)
+            if notes_lines:
+                notes_slides_count += 1
+                section += "\n[Speaker Notes]\n" + "\n".join(notes_lines)
+            sections.append(section)
+
+        if truncated:
+            sections.append(f"... (truncated after {max_slides} of {total_slides} slides)")
 
     return {
         "ok": True,
         "path": str(path),
         "format": "pptx",
-        "slide_count": len(ordered_slides),
+        "slide_count": total_slides,
+        "returned_slides": min(total_slides, max_slides),
+        "truncated": truncated,
+        "notes_slides": notes_slides_count,
         "content": "\n\n".join(sections),
     }
+
+
+def _extract_docx_xml_para_text(p_el: ET.Element) -> str:
+    t_tag = f"{_W_NS}t"
+    br_tag = f"{_W_NS}br"
+    tab_tag = f"{_W_NS}tab"
+    txbx_tag = f"{_W_NS}txbxContent"
+    parts: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        if node.tag in (_MC_FALLBACK_TAG, txbx_tag):
+            return
+        if node.tag == t_tag and node.text:
+            parts.append(node.text)
+        elif node.tag == br_tag:
+            parts.append("\n")
+        elif node.tag == tab_tag:
+            parts.append("\t")
+        for child in node:
+            walk(child)
+
+    walk(p_el)
+    return "".join(parts).strip()
+
+
+def _extract_docx_xml_table_lines(tbl_el: ET.Element) -> list[str]:
+    tr_tag = f"{_W_NS}tr"
+    tc_tag = f"{_W_NS}tc"
+    p_tag = f"{_W_NS}p"
+    tc_pr_tag = f"{_W_NS}tcPr"
+    grid_span_tag = f"{_W_NS}gridSpan"
+    v_merge_tag = f"{_W_NS}vMerge"
+    val_attr = f"{_W_NS}val"
+    rows: list[str] = []
+    for tr in tbl_el.findall(tr_tag):
+        cells: list[str] = []
+        for tc in tr.findall(tc_tag):
+            span = 1
+            is_vmerge_cont = False
+            tc_pr = tc.find(tc_pr_tag)
+            if tc_pr is not None:
+                gs = tc_pr.find(grid_span_tag)
+                if gs is not None:
+                    try:
+                        span = max(1, int(gs.attrib.get(val_attr, "1")))
+                    except ValueError:
+                        span = 1
+                vm = tc_pr.find(v_merge_tag)
+                if vm is not None and vm.attrib.get(val_attr, "") != "restart":
+                    is_vmerge_cont = True
+            if is_vmerge_cont:
+                cell_text = ""
+            else:
+                cell_parts = [t.replace("\n", " / ") for p in tc.findall(p_tag) if (t := _extract_docx_xml_para_text(p))]
+                cell_text = " / ".join(cell_parts).replace("\t", " ").strip()
+            cells.append(cell_text)
+            for _ in range(span - 1):
+                cells.append("")
+        if any(cells):
+            rows.append("| " + " | ".join(cells) + " |")
+    return rows
+
+
+def _extract_docx_textboxes_from_el(elem: ET.Element) -> list[str]:
+    txbx_tag = f"{_W_NS}txbxContent"
+    p_tag = f"{_W_NS}p"
+    tbl_tag = f"{_W_NS}tbl"
+    out: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        if node.tag == _MC_FALLBACK_TAG:
+            return
+        if node.tag == txbx_tag:
+            for child in node:
+                if child.tag == p_tag:
+                    txt = _extract_docx_xml_para_text(child)
+                    if txt:
+                        out.append(txt)
+                elif child.tag == tbl_tag:
+                    out.extend(_extract_docx_xml_table_lines(child))
+            return
+        for child in node:
+            walk(child)
+
+    walk(elem)
+    return out
+
+
+def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
+    """Read .docx preserving true body order of paragraphs, tables (merged-cell deduplicated), textboxes, and headers/footers."""
+    blocks: list[tuple[str, str]] = []  # (kind: 'p'|'tbl'|'meta', text)
+    para_count = 0
+    table_count = 0
+    truncated = False
+
+    def _format_blocks(items: list[tuple[str, str]]) -> str:
+        out: list[str] = []
+        prev_kind: str | None = None
+        for kind, text in items:
+            if not out:
+                out.append(text)
+            elif kind == "p" and prev_kind == "p":
+                out.append("\n" + text)
+            else:
+                out.append("\n\n" + text)
+            prev_kind = kind
+        return "".join(out)
+
+    try:
+        import docx
+        from docx.table import Table as DocxTable
+        from docx.text.paragraph import Paragraph as DocxParagraph
+
+        doc = docx.Document(str(path))
+
+        def _extract_hf_lines(container: Any) -> list[str]:
+            lines: list[str] = []
+            for p in container.paragraphs:
+                txt = (p.text or "").strip()
+                if txt:
+                    lines.append(txt)
+            for tbl in container.tables:
+                lines.extend(_format_docx_table(tbl))
+            return lines
+
+        def _format_docx_table(tbl: DocxTable) -> list[str]:
+            seen_tcs: set[Any] = set()
+            rows_out: list[str] = []
+            for row in tbl.rows:
+                row_cells: list[str] = []
+                for cell in row.cells:
+                    tc = cell._tc
+                    if tc in seen_tcs:
+                        row_cells.append("")
+                        continue
+                    seen_tcs.add(tc)
+                    c_parts = [
+                        (cp.text or "").strip().replace("\r", " ").replace("\n", " / ")
+                        for cp in cell.paragraphs
+                        if (cp.text or "").strip()
+                    ]
+                    row_cells.append(" / ".join(c_parts).replace("\t", " ").strip())
+                if any(row_cells):
+                    rows_out.append("| " + " | ".join(row_cells) + " |")
+            return rows_out
+
+        # Collect unique non-empty headers & footers
+        header_lines: list[str] = []
+        footer_lines: list[str] = []
+        seen_hdr: set[str] = set()
+        seen_ftr: set[str] = set()
+        for sec in doc.sections:
+            for ln in _extract_hf_lines(sec.header):
+                if ln not in seen_hdr:
+                    seen_hdr.add(ln)
+                    header_lines.append(ln)
+            for ln in _extract_hf_lines(sec.footer):
+                if ln not in seen_ftr:
+                    seen_ftr.add(ln)
+                    footer_lines.append(ln)
+
+        if header_lines:
+            blocks.append(("meta", "[Header]\n" + "\n".join(header_lines)))
+
+        # Walk body elements in true document order
+        if hasattr(doc, "iter_inner_content"):
+            body_items = list(doc.iter_inner_content())
+        else:
+            body_items = []
+            for child in doc.element.body:
+                if child.tag == f"{_W_NS}p":
+                    body_items.append(DocxParagraph(child, doc))
+                elif child.tag == f"{_W_NS}tbl":
+                    body_items.append(DocxTable(child, doc))
+
+        for item in body_items:
+            if isinstance(item, DocxParagraph):
+                txt = (item.text or "").strip()
+                if txt:
+                    para_count += 1
+                    blocks.append(("p", txt))
+                tb_lines = _extract_docx_textboxes_from_el(item._p)
+                for tb in tb_lines:
+                    para_count += 1
+                    blocks.append(("p", tb))
+            elif isinstance(item, DocxTable):
+                table_count += 1
+                if table_count > max_tables:
+                    if not truncated:
+                        truncated = True
+                        blocks.append(("meta", f"... (truncated after {max_tables} tables)"))
+                    continue
+                t_lines = _format_docx_table(item)
+                if t_lines:
+                    blocks.append(("tbl", "\n".join(t_lines)))
+
+        if footer_lines:
+            blocks.append(("meta", "[Footer]\n" + "\n".join(footer_lines)))
+
+        return {
+            "ok": True,
+            "path": str(path),
+            "format": "docx",
+            "paragraphs": para_count,
+            "tables": table_count,
+            "truncated": truncated,
+            "content": _format_blocks(blocks),
+        }
+    except ImportError:
+        # Zero-dependency OOXML fallback when python-docx is not installed
+        with zipfile.ZipFile(path, "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                raise ValueError("Missing word/document.xml in .docx archive")
+            root = ET.fromstring(zf.read("word/document.xml"))
+            body = root.find(f"{_W_NS}body")
+            if body is None:
+                raise ValueError("Missing w:body in word/document.xml")
+            p_tag = f"{_W_NS}p"
+            tbl_tag = f"{_W_NS}tbl"
+            for child in body:
+                if child.tag == p_tag:
+                    txt = _extract_docx_xml_para_text(child)
+                    if txt:
+                        para_count += 1
+                        blocks.append(("p", txt))
+                    for tb in _extract_docx_textboxes_from_el(child):
+                        para_count += 1
+                        blocks.append(("p", tb))
+                elif child.tag == tbl_tag:
+                    table_count += 1
+                    if table_count > max_tables:
+                        if not truncated:
+                            truncated = True
+                            blocks.append(("meta", f"... (truncated after {max_tables} tables)"))
+                        continue
+                    t_lines = _extract_docx_xml_table_lines(child)
+                    if t_lines:
+                        blocks.append(("tbl", "\n".join(t_lines)))
+        return {
+            "ok": True,
+            "path": str(path),
+            "format": "docx",
+            "paragraphs": para_count,
+            "tables": table_count,
+            "truncated": truncated,
+            "parser": "ooxml_fallback",
+            "content": _format_blocks(blocks),
+        }
+
+
+def _read_pdf_text(path: Path, max_pages: int = 60) -> dict[str, Any]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(path))
+    if getattr(reader, "is_encrypted", False):
+        try:
+            decrypted = reader.decrypt("")
+        except Exception:
+            decrypted = 0
+        if not decrypted:
+            return {
+                "ok": False,
+                "path": str(path),
+                "format": "pdf",
+                "encrypted": True,
+                "error": "PDF is password-protected and cannot be read without a password.",
+            }
+
+    total_pages = len(reader.pages)
+    returned_pages = min(total_pages, max_pages)
+    truncated = total_pages > max_pages
+    pages_text: list[str] = []
+    non_ws_chars = 0
+    page_errors: list[int] = []
+
+    for idx, page in enumerate(reader.pages[:max_pages], 1):
+        try:
+            extracted = page.extract_text() or ""
+        except Exception as exc:
+            extracted = f"[Page {idx} extraction error: {exc}]"
+            page_errors.append(idx)
+        else:
+            non_ws_chars += sum(1 for ch in extracted if not ch.isspace())
+        pages_text.append(f"--- Page {idx} ---\n{extracted}")
+
+    if truncated:
+        pages_text.append(f"... (truncated after {max_pages} of {total_pages} pages)")
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "path": str(path),
+        "format": "pdf",
+        "pages": total_pages,
+        "returned_pages": returned_pages,
+        "truncated": truncated,
+        "content": "\n\n".join(pages_text),
+    }
+    if page_errors:
+        result["page_errors"] = page_errors
+    if returned_pages > 0 and non_ws_chars == 0 and not page_errors:
+        result["likely_scanned"] = True
+        result["warning"] = (
+            "No extractable text found in this PDF (likely a scanned/image-only PDF). "
+            "Use run_python with OCR or inspect visually."
+        )
+    return result
 
 
 # ---------- Process & File Helpers ----------
@@ -1373,30 +1927,13 @@ class BuiltinToolset:
 
         if suffix == ".pdf":
             try:
-                from pypdf import PdfReader
-
-                reader = PdfReader(str(path))
-                pages_text = [
-                    f"--- Page {idx} ---\n{page.extract_text() or ''}"
-                    for idx, page in enumerate(reader.pages[:60], 1)
-                ]
-                return {
-                    "ok": True,
-                    "path": str(path),
-                    "format": "pdf",
-                    "pages": len(reader.pages),
-                    "content": "\n\n".join(pages_text),
-                }
+                return _read_pdf_text(path)
             except Exception as exc:
                 return {"ok": False, "path": str(path), "error": f"Failed to read PDF: {exc}"}
 
         if suffix == ".docx":
             try:
-                import docx
-
-                doc = docx.Document(str(path))
-                text = "\n".join(p.text for p in doc.paragraphs)
-                return {"ok": True, "path": str(path), "format": "docx", "content": text}
+                return _read_docx_text(path)
             except Exception as exc:
                 return {"ok": False, "path": str(path), "error": f"Failed to read DOCX: {exc}"}
 
@@ -1411,6 +1948,19 @@ class BuiltinToolset:
                 return _read_pptx_text(path)
             except Exception as exc:
                 return {"ok": False, "path": str(path), "error": f"Failed to read PPTX: {exc}"}
+
+        if suffix in {".doc", ".xls", ".ppt"}:
+            return {
+                "ok": False,
+                "path": str(path),
+                "binary": True,
+                "format": suffix.lstrip("."),
+                "size": size,
+                "error": (
+                    f"Legacy binary Office format ({suffix}) is not directly supported by file_read. "
+                    "Convert it to .docx/.xlsx/.pptx or inspect it via run_python."
+                ),
+            }
 
         with path.open("rb") as fh:
             probe = fh.read(_BINARY_SAMPLE_BYTES + 3)
