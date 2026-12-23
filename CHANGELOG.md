@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.0 (2026-12-23)
+
+### 自动版本检测 & 原地一键热更新重启引擎
+- **新增更新引擎（`src/win_mcp_guard/updater.py`）与 `updater` 配置段**：
+  - 启动延迟 4 秒后自动后台巡检 GitHub 最新 Release（默认每 6 小时检查一次，可配置）；自动识别 Windows 系统代理（无需开启 TUN），GitHub REST API 匿名限流时自动无缝降级至 `/releases/latest` 302 跳转解析（零限流）；
+  - 默认策略为「**自动检测 + 控制台/托盘一键确认热更新**」（`updater.auto_apply: false`），也可按需开启 `auto_apply: true` 在固定域名且空闲时静默升级；待审批任务进行中拒绝打断重启；
+  - **双模式安全原地更新**：
+    - `git clone` 用户：自动校验受跟踪源码干净（绝不覆盖未提交修改）、带系统代理 `git fetch --tags` + `merge --ff-only` 快进；比对 `pyproject.toml` 哈希，纯代码更新跳过 `pip install` 1 秒完成；
+    - ZIP 下载解压用户：安全拉取 Release 源码包（防 Zip Slip 路径穿越），仅白名单覆盖受管源码与脚本，100% 保留全部 `*.local.*`、`state/`、`logs/`、`.venv/` 私有文件，并自动备份至 `state/update_backup/`；
+  - **独立无黑框热重启接力 & 启动失败自动回滚**：脱离父进程树的独立接力进程等待旧进程释放端口 → 用原启动参数拉起新版并弹出新版前端控制台 → 校验本地 `/healthz`，若新版启动崩溃自动回滚至更新前版本重新拉起。
+- **控制台 UI、托盘菜单与 CLI 全链路打通**：
+  - 控制台顶栏下方新增青蓝玻璃风「发现新版本 · 一键热更新」动态横幅（「接入与指令」页同步新增「版本与在线热更新」卡片与手动「检查更新」按钮），`quick` 临时隧道用户点击热更新前弹出新地址提醒确认；
+  - 新增严格受本机三重防公网锁保护的接口：`GET /api/local/update`、`POST /api/local/update/check`、`POST /api/local/update/apply`、`POST /api/local/update/dismiss`；
+  - 系统托盘菜单新增动态检查/一键热更新入口，命令行新增 `win-mcp-guard update [--check]`。
+- 新增 `tests/test_v070_updater.py`（5 项专项测试），全量测试扩充至 **121 passed**。
+
 ## v0.6.1 (2026-12-23)
 
 ### 新手体验与免费临时隧道（Quick Tunnel）稳定性热修

@@ -82,6 +82,7 @@ def mount_console_routes(
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
     on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
+    on_restart_for_update: Callable[[dict[str, Any], str], bool] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> None:
@@ -196,8 +197,10 @@ def mount_console_routes(
             "inline_spillover_chars": runtime.config.redactor.inline_spillover_chars,
             "can_pick_directory": on_pick_directory is not None,
             "can_reconnect_tunnel": on_reconnect_tunnel is not None,
+            "tunnel_mode": runtime.config.tunnel.mode,
             "exit_on_console_close": runtime.exit_on_console_close,
             "can_shutdown": on_app_shutdown is not None,
+            "update": runtime.updater.snapshot(),
         }
 
     def _tools_snapshot() -> dict[str, Any]:
@@ -775,6 +778,45 @@ def mount_console_routes(
         payload = result if isinstance(result, dict) else {"ok": bool(result)}
         return JSONResponse(
             {"ok": bool(payload.get("ok", False)), **payload, "guard": _build_guard_snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/local/update")
+    async def api_update_status(request: Request):
+        _require_local_api(request)
+        return JSONResponse(
+            {"ok": True, "update": runtime.updater.snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/local/update/check")
+    async def api_check_update(request: Request):
+        _require_local_api(request)
+        result = await asyncio.to_thread(runtime.updater.check_for_updates, force=True, notify=False)
+        return JSONResponse(
+            {**result, "guard": _build_guard_snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/local/update/apply")
+    async def api_apply_update(request: Request):
+        _require_local_api(request)
+        result = await asyncio.to_thread(
+            runtime.updater.apply_update,
+            on_restart=on_restart_for_update,
+            pending_approvals=runtime.approval.pending_count,
+        )
+        return JSONResponse(
+            {**result, "guard": _build_guard_snapshot()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/local/update/dismiss")
+    async def api_dismiss_update(request: Request):
+        _require_local_api(request)
+        upd = runtime.updater.dismiss_current()
+        return JSONResponse(
+            {"ok": True, "update": upd, "guard": _build_guard_snapshot()},
             headers={"Cache-Control": "no-store"},
         )
 

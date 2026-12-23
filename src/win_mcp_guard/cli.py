@@ -207,6 +207,22 @@ def _cmd_test_toast(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    runtime = GuardRuntime(cfg)
+    try:
+        if args.check:
+            res = runtime.updater.check_for_updates(force=True, notify=False)
+        else:
+            res = runtime.updater.apply_update()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    finally:
+        runtime.updater.stop()
+        runtime.tasks.close()
+        runtime.event_bus.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="win-mcp-guard",
@@ -243,6 +259,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_toast.add_argument("--message", default="独立完全体 MCP 服务端与桌面通知通道工作正常！")
     p_toast.add_argument("--level", default="success", choices=["info", "success", "warning", "urgent"])
     p_toast.set_defaults(func=_cmd_test_toast)
+
+    p_upd = sub.add_parser("update", help="Check for or apply a WinMCP Guard update from GitHub Releases.")
+    p_upd.add_argument("-c", "--config", type=str, default=None, help="Path to YAML config file.")
+    p_upd.add_argument("--check", action="store_true", help="Only check for updates without applying.")
+    p_upd.set_defaults(func=_cmd_update)
 
     return parser
 

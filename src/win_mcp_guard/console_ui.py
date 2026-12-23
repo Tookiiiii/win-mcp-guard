@@ -815,6 +815,63 @@ _CONSOLE_HTML = r"""<!doctype html>
       word-break: break-word;
     }
 
+    /* ---------- Auto-Update Banner ---------- */
+
+    .update-banner {
+      display: none;
+      padding: 0 24px 8px;
+    }
+
+    .update-banner.open {
+      display: block;
+    }
+
+    .update-banner-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding: 12px 18px;
+      border-radius: 18px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent);
+    }
+
+    .update-banner-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .update-banner-title {
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .update-banner-sub {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .update-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    a.btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+    }
+
     /* ---------- Synced Approval Banner ---------- */
 
     .approval-tray {
@@ -1998,14 +2055,14 @@ _CONSOLE_HTML = r"""<!doctype html>
         transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
         transition-timing-function: linear(0, .45 14%, .85 30%, 1.025 52%, .997 78%, 1);
       }
-      .view-panel.active, .pause-banner.open, .approval-tray:not(:empty) {
+      .view-panel.active, .pause-banner.open, .update-banner.open, .approval-tray:not(:empty) {
         transition: opacity 180ms var(--ease-out), translate 180ms var(--ease-out);
       }
-      .pause-banner[data-closing], .approval-tray[data-closing] {
+      .pause-banner[data-closing], .update-banner[data-closing], .approval-tray[data-closing] {
         opacity: 0;
         translate: 0 -5px;
       }
-      :is(.pause-banner, .approval-tray)[data-discrete][data-closing] {
+      :is(.pause-banner, .update-banner, .approval-tray)[data-discrete][data-closing] {
         display: none;
         transition-property: opacity, translate, display;
         transition-behavior: allow-discrete;
@@ -2028,7 +2085,7 @@ _CONSOLE_HTML = r"""<!doctype html>
       .toast-msg[data-closing], .modal-backdrop[data-closing] .modal-dialog { translate: 0 4px; scale: .98; }
       @starting-style {
         .view-panel.active { opacity: 0; translate: 0 6px; }
-        .pause-banner.open, .approval-tray:not(:empty) { opacity: 0; translate: 0 -5px; }
+        .pause-banner.open, .update-banner.open, .approval-tray:not(:empty) { opacity: 0; translate: 0 -5px; }
         .toast-msg { opacity: 0; translate: 0 10px; scale: 0.97; }
         .modal-backdrop.open { opacity: 0; }
         .modal-backdrop.open .modal-dialog { opacity: 0; translate: 0 8px; scale: 0.96; }
@@ -2278,6 +2335,20 @@ _CONSOLE_HTML = r"""<!doctype html>
             <div class="pause-banner-sub" id="pauseBannerReason">Gemini 已被要求停手并通过控制台或网页框直接回复你。</div>
           </div>
           <button class="btn-primary" id="resumeAiBtn" type="button">恢复执行</button>
+        </div>
+      </div>
+
+      <div class="update-banner" id="updateBanner" role="status">
+        <div class="update-banner-inner">
+          <div class="update-banner-copy">
+            <div class="update-banner-title" id="updateBannerTitle">发现新版本</div>
+            <div class="update-banner-sub" id="updateBannerSub">点击「一键热更新」原地拉取新版并无缝重启控制台。</div>
+          </div>
+          <div class="update-banner-actions">
+            <a class="btn-secondary" id="updateReleaseLink" href="#" target="_blank" rel="noopener noreferrer">查看日志</a>
+            <button class="ghost-action" id="dismissUpdateBtn" type="button">暂不更新</button>
+            <button class="btn-primary" id="applyUpdateBtn" type="button">一键热更新</button>
+          </div>
         </div>
       </div>
 
@@ -2566,6 +2637,16 @@ _CONSOLE_HTML = r"""<!doctype html>
                 <div>
                   <div class="kv-label">上下文瘦身阈值与工具数</div>
                   <div class="kv-value tabular" id="connectSpillMeta"></div>
+                </div>
+              </div>
+              <div class="kv-row" id="connectUpdateRow">
+                <div>
+                  <div class="kv-label">版本与在线热更新</div>
+                  <div class="kv-value tabular" id="connectUpdateMeta">正在检查版本状态...</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <button class="btn-secondary" id="connectCheckUpdateBtn" type="button">检查更新</button>
+                  <button class="btn-primary" id="connectApplyUpdateBtn" type="button" style="display:none;">一键热更新</button>
                 </div>
               </div>
             </div>
@@ -2954,8 +3035,80 @@ _CONSOLE_HTML = r"""<!doctype html>
         $("pickDirBtn").style.display = g.can_pick_directory ? "inline-flex" : "none";
         $("idlePickDirBtn").style.display = g.can_pick_directory ? "inline-flex" : "none";
 
+        renderUpdateUi();
         renderDirectories();
         renderApprovals();
+      }
+
+      function renderUpdateUi() {
+        const g = state.guard;
+        const u = g && g.update;
+        const banner = $("updateBanner");
+        const meta = $("connectUpdateMeta");
+        const checkBtn = $("connectCheckUpdateBtn");
+        const connectApplyBtn = $("connectApplyUpdateBtn");
+        const bannerApplyBtn = $("applyUpdateBtn");
+        const dismissBtn = $("dismissUpdateBtn");
+        const relLink = $("updateReleaseLink");
+        if (!u || !banner) return;
+
+        const busy = u.state === "updating" || u.state === "restarting";
+        const showBanner = busy || (!!u.update_available && !u.dismissed);
+        setBannerVisible(banner, showBanner);
+
+        if (showBanner) {
+          if (u.state === "restarting") {
+            $("updateBannerTitle").textContent = "更新完成，正在无缝重启 WinMCP Guard...";
+            $("updateBannerSub").textContent = u.progress_message || "正在重启服务并自动打开新版控制台，请稍候 2-3 秒。";
+          } else if (u.state === "updating") {
+            $("updateBannerTitle").textContent = "正在热更新至 " + (u.latest_tag || "最新版本") + "...";
+            $("updateBannerSub").textContent = u.progress_message || "正在原地拉取新版本代码并校验依赖...";
+          } else {
+            $("updateBannerTitle").textContent =
+              "发现新版本 " + (u.latest_tag || "") + "（当前 v" + (u.current_version || g.version) + "）";
+            const parts = [];
+            if (u.release_notes) parts.push(u.release_notes);
+            else if (u.release_title) parts.push(u.release_title);
+            if (u.tunnel_mode === "quick") {
+              parts.push("提示：Quick Tunnel 重启后会刷新临时地址，需将新地址更新到 Gemini。");
+            }
+            $("updateBannerSub").textContent = parts.join(" · ") || "点击「一键热更新」即可原地升级并重启。";
+          }
+          if (relLink && u.release_url) relLink.href = u.release_url;
+          if (bannerApplyBtn) {
+            bannerApplyBtn.disabled = busy || !u.can_apply;
+            bannerApplyBtn.textContent = busy ? (u.state === "restarting" ? "重启中..." : "更新中...") : "一键热更新";
+          }
+          if (dismissBtn) dismissBtn.style.display = busy ? "none" : "inline-flex";
+        }
+
+        if (meta) {
+          const baseVer = "当前 v" + (u.current_version || g.version);
+          if (!u.enabled) {
+            meta.textContent = baseVer + " · 已在配置中关闭自动更新";
+          } else if (u.state === "checking") {
+            meta.textContent = baseVer + " · 正在检查 GitHub 最新版本...";
+          } else if (busy) {
+            meta.textContent = baseVer + " · " + (u.progress_message || "正在执行热更新...");
+          } else if (u.update_available) {
+            meta.textContent = baseVer + " → 发现新版本 " + (u.latest_tag || "") + "（" + u.install_method + " 模式）";
+          } else if (u.state === "error") {
+            meta.textContent = baseVer + " · 上次检查/更新失败：" + (u.last_error || "网络异常");
+          } else if (u.last_checked_at) {
+            meta.textContent = baseVer + " · 已是最新版本（" + u.install_method + " 模式）";
+          } else {
+            meta.textContent = baseVer + " · 启动后台检测就绪";
+          }
+        }
+        if (checkBtn) {
+          checkBtn.disabled = !u.enabled || busy || u.state === "checking";
+          checkBtn.textContent = u.state === "checking" ? "检查中..." : "检查更新";
+        }
+        if (connectApplyBtn) {
+          connectApplyBtn.style.display = (u.update_available || busy) ? "inline-flex" : "none";
+          connectApplyBtn.disabled = busy || !u.can_apply;
+          connectApplyBtn.textContent = busy ? "更新中..." : ("升级至 " + (u.latest_tag || "新版"));
+        }
       }
 
       function renderApprovals() {
@@ -3534,11 +3687,14 @@ _CONSOLE_HTML = r"""<!doctype html>
         es.addEventListener("server_shutdown", () => {
           state.shuttingDown = true;
           try { es.close(); } catch (_) {}
-          $("topbarStatus").textContent = "WinMCP Guard 已停止运行";
-          $("sidebarModeLabel").textContent = "已停止";
+          const isRestarting = state.guard?.update?.state === "restarting";
+          $("topbarStatus").textContent = isRestarting
+            ? "热更新完成，正在拉起新版 WinMCP Guard..."
+            : "WinMCP Guard 已停止运行";
+          $("sidebarModeLabel").textContent = isRestarting ? "重启升级中" : "已停止";
           setTimeout(() => {
             try { window.close(); } catch (_) {}
-          }, 120);
+          }, isRestarting ? 260 : 120);
         });
 
         es.onerror = () => {
@@ -3721,6 +3877,69 @@ _CONSOLE_HTML = r"""<!doctype html>
           }
         });
       }
+
+      async function handleCheckUpdate() {
+        const btn = $("connectCheckUpdateBtn");
+        if (btn) { btn.disabled = true; btn.textContent = "检查中..."; }
+        try {
+          const res = await api("/api/local/update/check", { method: "POST", body: "{}" });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+          const u = res.update || state.guard?.update;
+          if (!res.ok) {
+            toast("检查更新失败：" + (res.detail || u?.last_error || "请检查网络/代理"));
+          } else if (u?.update_available) {
+            toast("发现新版本 " + u.latest_tag + "，可点击「一键热更新」升级！");
+          } else {
+            toast("当前已是最新版本 v" + (u?.current_version || state.guard?.version || ""));
+          }
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          renderUpdateUi();
+        }
+      }
+
+      async function handleApplyUpdate() {
+        const u = state.guard?.update;
+        if (u && u.tunnel_mode === "quick") {
+          const ok = window.confirm(
+            "你当前使用的是免域名临时隧道（Quick Tunnel），热更新重启后会生成新的 *.trycloudflare.com 地址，重启后需要在 Gemini 连接器里同步更新 URL。\n\n确认立即热更新并重启吗？"
+          );
+          if (!ok) return;
+        }
+        try {
+          toast("开始热更新，请勿关闭电源...");
+          const res = await api("/api/local/update/apply", { method: "POST", body: "{}" });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+          if (!res.ok) {
+            toast("热更新未完成：" + (res.detail || "请查看实时日志"));
+          } else if (res.already_latest) {
+            toast(res.detail || "当前已是最新版本");
+          } else if (res.restarting) {
+            toast("已升级至 " + (res.updated_to || "新版") + "，正在无缝重启并弹出新版控制台...");
+          } else {
+            toast("已升级至 " + (res.updated_to || "新版") + "，请重启 WinMCP Guard 生效");
+          }
+        } catch (err) {
+          toast(err.message);
+          renderUpdateUi();
+        }
+      }
+
+      $("connectCheckUpdateBtn")?.addEventListener("click", handleCheckUpdate);
+      $("connectApplyUpdateBtn")?.addEventListener("click", handleApplyUpdate);
+      $("applyUpdateBtn")?.addEventListener("click", handleApplyUpdate);
+      $("dismissUpdateBtn")?.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/local/update/dismiss", { method: "POST", body: "{}" });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
       bindCopy(["connectCopyPinBtn", "sugCopyPinBtn"], " OAuth 管理员 PIN", async () => {
         const res = await api("/api/local/secrets/pin", { method: "POST", body: "{}" });
         return res.pin;

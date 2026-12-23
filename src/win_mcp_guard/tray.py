@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -26,6 +27,7 @@ from .event_bus import GuardEvent
 from .mcp_server import create_guard_app
 from .proxy import GuardRuntime
 from .supervisor import ProcessSupervisor
+from .updater import spawn_relaunch_helper
 
 
 def _make_shield_icon(color_hex: str, ring_hex: str = "#0f172a") -> Image.Image:
@@ -80,6 +82,7 @@ class GuardTrayApplication:
             on_kill_switch_toggle=self._handle_console_kill_toggle,
             on_pick_directory=self._pick_directory_from_console,
             on_reconnect_tunnel=(self._reconnect_tunnel_from_console if self.supervisor.manages_tunnel else None),
+            on_restart_for_update=self._restart_for_update,
             on_app_shutdown=self.shutdown,
         )
 
@@ -97,6 +100,7 @@ class GuardTrayApplication:
         self._uvicorn_server: uvicorn.Server | None = None
         self._server_thread: threading.Thread | None = None
         self._console_proc: subprocess.Popen[Any] | None = None
+        self._minimized = False
         self._shutting_down = False
 
         self._counts = {"allow": 0, "approved": 0, "denied": 0, "redacted": 0}
@@ -840,6 +844,15 @@ class GuardTrayApplication:
                 visible=self.supervisor.manages_tunnel,
             ),
             pystray.MenuItem(
+                lambda _item: (
+                    f"⬆️ 发现新版本 {self.runtime.updater.snapshot().get('latest_tag')} — 一键热更新"
+                    if self.runtime.updater.snapshot().get("update_available")
+                    else f"检查更新 (当前 v{__version__})"
+                ),
+                lambda _i, _it: self._handle_tray_update_click(),
+                visible=self.runtime.updater.enabled,
+            ),
+            pystray.MenuItem(
                 "测试桌面审批弹窗",
                 lambda _i, _it: self._root and self._root.after(0, self._trigger_test_dialog),
             ),
@@ -884,6 +897,55 @@ class GuardTrayApplication:
         except Exception:
             pass
 
+    def _handle_tray_update_click(self) -> None:
+        snap = self.runtime.updater.snapshot()
+        if snap.get("update_available"):
+            threading.Thread(
+                target=self.runtime.updater.apply_update,
+                kwargs={
+                    "on_restart": self._restart_for_update,
+                    "pending_approvals": self.runtime.approval.pending_count,
+                },
+                name="wmg-tray-update-apply",
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(
+                target=self.runtime.updater.check_for_updates,
+                kwargs={"force": True, "notify": True},
+                name="wmg-tray-update-check",
+                daemon=True,
+            ).start()
+
+    def _restart_for_update(self, rollback_meta: dict[str, Any], _target_tag: str) -> bool:
+        py_exe = sys.executable
+        if sys.platform == "win32" and Path(py_exe).name.lower() == "python.exe":
+            pyw = Path(py_exe).with_name("pythonw.exe")
+            if pyw.is_file():
+                py_exe = str(pyw)
+
+        cmd = [py_exe, "-m", "win_mcp_guard.cli", "tray"]
+        if self.config.config_path is not None:
+            cmd += ["--config", str(self.config.config_path)]
+        if self._minimized:
+            cmd.append("--minimized")
+
+        host = self.config.server.listen_host
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        healthz_url = f"http://{host}:{self.config.server.listen_port}/healthz"
+
+        spawn_relaunch_helper(
+            old_pid=os.getpid(),
+            relaunch_cmd=cmd,
+            cwd=self.runtime.updater.repo_root,
+            healthz_url=healthz_url,
+            rollback_meta=rollback_meta,
+        )
+        # Brief delay so HTTP response for /api/local/update/apply finishes cleanly before shutdown
+        threading.Timer(0.35, self.shutdown).start()
+        return True
+
     def shutdown(self) -> None:
         if self._shutting_down:
             # User clicked Quit a second time — force immediate exit so tray can never hang!
@@ -892,6 +954,7 @@ class GuardTrayApplication:
 
         def _do_shutdown() -> None:
             try:
+                self.runtime.updater.stop()
                 self.runtime.tasks.flush()
                 self.runtime.notify_shutdown()
                 if self._tray_icon is not None:
@@ -959,10 +1022,20 @@ class GuardTrayApplication:
         self._tray_icon.run_detached()
 
         if show_monitor_on_start:
+            self._minimized = False
             self._root.after(250, self._open_web_console)
         else:
             # Explicit --minimized launch keeps running in tray unless user re-enables close-to-exit
+            self._minimized = True
             self.runtime.set_exit_on_console_close(False)
+
+        self.runtime.updater.start_background_checker(
+            initial_delay_s=4.0,
+            on_auto_apply=lambda: self.runtime.updater.apply_update(
+                on_restart=self._restart_for_update,
+                pending_approvals=self.runtime.approval.pending_count,
+            ),
+        )
 
         try:
             self._root.mainloop()

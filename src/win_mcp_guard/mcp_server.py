@@ -346,6 +346,7 @@ def create_standalone_app(
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
     on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
+    on_restart_for_update: Callable[[dict[str, Any], str], bool] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> FastAPI:
@@ -399,6 +400,7 @@ def create_standalone_app(
                 idle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await idle_task
+            runtime.updater.stop()
             runtime.tasks.close()
             runtime.event_bus.close()
             tools.close()
@@ -425,6 +427,7 @@ def create_standalone_app(
             on_kill_switch_toggle=on_kill_switch_toggle,
             on_pick_directory=on_pick_directory,
             on_reconnect_tunnel=on_reconnect_tunnel,
+            on_restart_for_update=on_restart_for_update,
             on_app_shutdown=on_app_shutdown,
             close_grace_s=close_grace_s,
         )
@@ -856,6 +859,7 @@ def create_guard_app(
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
     on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
+    on_restart_for_update: Callable[[dict[str, Any], str], bool] | None = None,
     on_app_shutdown: Callable[[], None] | None = None,
     close_grace_s: float = 2.5,
 ) -> FastAPI:
@@ -877,6 +881,7 @@ def create_guard_app(
                 on_kill_switch_toggle=on_kill_switch_toggle,
                 on_pick_directory=on_pick_directory,
                 on_reconnect_tunnel=on_reconnect_tunnel,
+                on_restart_for_update=on_restart_for_update,
                 on_app_shutdown=on_app_shutdown,
                 close_grace_s=close_grace_s,
             )
@@ -888,6 +893,7 @@ def create_guard_app(
         on_kill_switch_toggle=on_kill_switch_toggle,
         on_pick_directory=on_pick_directory,
         on_reconnect_tunnel=on_reconnect_tunnel,
+        on_restart_for_update=on_restart_for_update,
         on_app_shutdown=on_app_shutdown,
         close_grace_s=close_grace_s,
     )

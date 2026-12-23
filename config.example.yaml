@@ -151,3 +151,14 @@ audit:
   # 审计日志后台异步轮转上限（单文件 20MB，最多保留 3 个历史备份）
   max_bytes: 20000000
   backup_count: 3
+
+updater:
+  # 启动后台自动检测 GitHub 最新版本，并在控制台/托盘提供一键热更新重启
+  enabled: true
+  auto_check: true
+  # 默认 false：仅提示新版本、由你在控制台或托盘点「一键热更新」确认；设 true 可在 named 固定域名且空闲时静默自动更新
+  auto_apply: false
+  check_interval_hours: 6.0
+  repo: "Tookiiiii/win-mcp-guard"
+  timeout_s: 12.0
+  notify_toast: true

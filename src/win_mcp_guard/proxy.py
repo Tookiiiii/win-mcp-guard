@@ -19,6 +19,7 @@ from .policy import PolicyDecision, PolicyEngine
 from .redactor import SecretRedactor
 from .task_store import TaskContinuityStore
 from .tool_controls import NATIVE_NAMES, ToolControls, call_name
+from .updater import UpdateManager
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -84,6 +85,11 @@ class GuardRuntime:
         self._exit_on_console_close = bool(config.server.exit_on_console_close)
         self._status_callbacks: list[Any] = []
         self._shutdown_callbacks: list[Any] = []
+        self.updater = UpdateManager(
+            config,
+            event_bus=self.event_bus,
+            on_status_change=self._notify_status,
+        )
 
     def tool_enabled(self, name: str) -> bool:
         if self.tool_controls.proxy and name not in NATIVE_NAMES:

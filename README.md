@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.6.1](https://img.shields.io/badge/Version-v0.6.1-06B6D4)](CHANGELOG.md)
+[![Version v0.7.0](https://img.shields.io/badge/Version-v0.7.0-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -59,7 +59,7 @@ Cloudflare Tunnel（免费免域名临时地址 OR 你自己的固定域名）
 谷歌给官方 Gemini Windows 桌面端带来了原生 **Window Sharing（窗口共享 / 实时看屏）** 和本地文件夹联动后，很多同类工具直接撞车停更。WinMCP Guard 选择**大大方方放权、与官方更新联动互补**：
 - **官方负责看屏与轻交互**：实时看懂你的桌面画面、网页搜索与日常对话；
 - **WinMCP Guard 负责高速执行与深层操控**：整机常驻 Shell/Python、Everything 全盘检索、16 层深层 UIA 控件定位 + 20 步单轮宏批处理（默认不传截图省流量，把看屏交给官方）、中文输入法免疫粘贴（自动备份还原剪贴板）、原生读 Office/PDF、隔离持久浏览器；
-- **独立桌面控制台补齐长任务与实时互动**：仿 Gemini 桌面端暗/亮双主题、实时双向气泡对讲（`console_say`）、硬刹车急停、长任务步骤板与跨对话无损交接。
+- **独立桌面控制台补齐长任务与实时互动**：仿 Gemini 桌面端暗/亮双主题、实时双向气泡对讲（`console_say`）、硬刹车急停、长任务步骤板、跨对话无损交接，以及**后台自动检测 + 一键原地热更新重启**（自动走系统代理、兼顾 `git` 与 ZIP 解压安装，100% 保留本地私有配置并支持启动失败自动回滚）。
 
 ### 4. 坦诚说明唯一小缺点（有没有域名怎么选）
 | 隧道方式 | 是否需要域名 | 体验特点 | 适合谁 |
@@ -357,7 +357,16 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 </details>
 
 <details>
-<summary><b>6. 支持作为前置防火墙代理其他 MCP 服务吗？</b></summary>
+<summary><b>6. 以后出了新版本怎么升级？需要重新配 config.local.yaml 吗？</b></summary>
+
+**不需要重新配置！** v0.7.0 起内置了 **自动检测 + 一键热更新**：
+- 启动后会自动在后台检测 GitHub 最新版本（自动走 Windows 系统代理，不开 TUN 也能检测）；
+- 发现新版后，桌面控制台顶部会浮现 **「发现新版本 · 一键热更新」** 横幅（也可以在「接入与指令」页或系统托盘随时手动点「检查更新」，或在终端运行 `.\.venv\Scripts\win-mcp-guard update`）；
+- 点击一键更新后会自动拉取新版代码并无缝重启弹出新版控制台，**100% 保留你的 `config.local.yaml`、`secrets.local.json`、`state/` 等全部本地私有文件**（固定域名模式全程免重连；如新版启动异常还会自动回滚）。
+</details>
+
+<details>
+<summary><b>7. 支持作为前置防火墙代理其他 MCP 服务吗？</b></summary>
 
 支持。在 `config.local.yaml` 中将 `server.mode` 改为 `"proxy"` 并填写 `server.upstream_url`，即可把 WinMCP Guard 的策略防火墙、桌面审批弹窗、Everything 搜索与出站脱敏盾挂载到任意其他 StreamableHTTP MCP 服务之前。
 </details>
@@ -369,6 +378,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v0.7.0**：新增后台自动版本检测（自动穿透系统代理 + API 限流 302 降级）与原地一键热更新重启（支持 `git` 快进与 ZIP 源码双模式、跳过无变更依赖安装、100% 保留本地私有配置、启动失败自动回滚）。
 - **v0.6.1**：防止 Quick Tunnel 看门狗静默更换随机域名导致对话中断、`win-mcp-guard init` 自动填充用户真实桌面工作区路径、重写 9 步高清图文教程与避坑指南。
 - **v0.6.0**：常驻 PowerShell 会话池（10×–16× 提速）、常驻 Python 内核（50×+ 提速）、16 层无图深层 UIA + 20 步单轮宏批处理、Cloudflare 隧道 Fake-IP/TUN 断链自愈与一键重连、非 SSE GZip 响应压缩、面向官方 Gemini 桌面端 Window Sharing 协同优化。
 - **v0.5.2**：云端免重复审批弹窗（审批权独家收归本地）、Everything 检索默认过滤源码缓存噪点、编辑写回完整保留原编码与纯净 CRLF、修复跨会话催促计数。

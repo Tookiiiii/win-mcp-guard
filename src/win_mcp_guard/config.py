@@ -278,6 +278,16 @@ class AuditConfig(BaseModel):
     backup_count: int = 3
 
 
+class UpdaterConfig(BaseModel):
+    enabled: bool = True
+    auto_check: bool = True
+    auto_apply: bool = False
+    check_interval_hours: float = 6.0
+    repo: str = "Tookiiiii/win-mcp-guard"
+    timeout_s: float = 12.0
+    notify_toast: bool = True
+
+
 class GuardConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     oauth: OAuthConfig = Field(default_factory=OAuthConfig)
@@ -288,7 +298,9 @@ class GuardConfig(BaseModel):
     native_tools: NativeToolsConfig = Field(default_factory=NativeToolsConfig)
     supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    updater: UpdaterConfig = Field(default_factory=UpdaterConfig)
     base_dir: Path = Field(default_factory=lambda: Path.cwd(), exclude=True)
+    config_path: Path | None = Field(default=None, exclude=True)
 
     def resolve_local_path(self, raw: str | Path) -> Path:
         expanded = Path(os.path.expandvars(os.path.expanduser(str(raw))))
@@ -311,5 +323,6 @@ def load_config(path: str | Path | None = None) -> GuardConfig:
 
     raw_data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
     cfg = GuardConfig.model_validate(raw_data)
-    cfg.base_dir = target.resolve().parent
+    cfg.config_path = target.resolve()
+    cfg.base_dir = cfg.config_path.parent
     return cfg
