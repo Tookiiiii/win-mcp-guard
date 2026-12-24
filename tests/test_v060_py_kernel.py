@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -195,5 +196,103 @@ def test_py_kernel_warm_speedup_and_idle_reaper(tmp_path: Path) -> None:
         while time.monotonic() < deadline and mgr.list_sessions():
             time.sleep(0.1)
         assert mgr.list_sessions() == []
+    finally:
+        mgr.close()
+
+
+def test_py_kernel_max_sessions_is_hard_cap_under_concurrent_spawns(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = PyKernelManager(
+        tmp_path / "cap_state",
+        env_factory=_clean_subprocess_env,
+        max_sessions=2,
+        idle_timeout_s=900,
+    )
+    results: dict[str, dict[str, object] | BaseException] = {}
+    barrier = threading.Barrier(4)
+
+    def worker(name: str) -> None:
+        barrier.wait()
+        try:
+            results[name] = mgr.run(
+                name,
+                "import time; time.sleep(0.25); print('ok')",
+                cwd=ws,
+                python_executable=sys.executable,
+                timeout_s=10,
+            )
+        except BaseException as exc:  # noqa: BLE001 - surface thread failures to the test
+            results[name] = exc
+
+    threads = [threading.Thread(target=worker, args=(f"cap_{i}",)) for i in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+            assert not thread.is_alive(), "concurrent kernel call hung"
+        assert len(results) == 4
+        for name, result in results.items():
+            assert not isinstance(result, BaseException), f"{name} failed: {result!r}"
+            assert result["exit_code"] == 0
+            assert b"ok" in result["stdout_bytes"]
+        assert len(mgr.list_sessions()) <= 2
+    finally:
+        mgr.close()
+
+
+def test_py_kernel_reset_waits_for_active_session(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = PyKernelManager(
+        tmp_path / "reset_state",
+        env_factory=_clean_subprocess_env,
+        max_sessions=4,
+        idle_timeout_s=900,
+    )
+    slow_result: dict[str, object] = {}
+
+    def slow_call() -> None:
+        try:
+            slow_result.update(
+                mgr.run(
+                    "busy",
+                    "import time; time.sleep(1.0); print('slow_done')",
+                    cwd=ws,
+                    python_executable=sys.executable,
+                    timeout_s=10,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            slow_result["error"] = exc
+
+    thread = threading.Thread(target=slow_call)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if any(s["session"] == "busy" and s["in_use"] for s in mgr.list_sessions()):
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("busy session never became active")
+
+        reset_result = mgr.run(
+            "busy",
+            "print('reset_done')",
+            cwd=ws,
+            python_executable=sys.executable,
+            timeout_s=10,
+            reset=True,
+        )
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert "error" not in slow_result, repr(slow_result)
+        assert slow_result["exit_code"] == 0
+        assert b"slow_done" in slow_result["stdout_bytes"]
+        assert reset_result["exit_code"] == 0
+        assert reset_result["kernel_restarted"] is True
+        assert b"reset_done" in reset_result["stdout_bytes"]
     finally:
         mgr.close()

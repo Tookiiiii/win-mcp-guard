@@ -373,6 +373,7 @@ class PyKernelManager:
         self._reap_interval_s = max(0.1, float(reap_interval_s))
 
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._kernels: dict[str, PersistentPyKernel] = {}
         self._closed = False
         self._reaper_stop = threading.Event()
@@ -397,6 +398,8 @@ class PyKernelManager:
             for name, k in list(self._kernels.items()):
                 if (not k.in_use) and ((not k.alive) or (now - k.last_used >= self._idle_timeout_s)):
                     stale.append(self._kernels.pop(name))
+            if stale:
+                self._cond.notify_all()
         for k in stale:
             with contextlib.suppress(Exception):
                 k.close()
@@ -412,59 +415,80 @@ class PyKernelManager:
         to_close: list[PersistentPyKernel] = []
         restarted = False
 
-        with self._lock:
+        with self._cond:
             if self._closed:
                 raise RuntimeError("PyKernelManager is closed")
             self._ensure_reaper_locked()
 
-            existing = self._kernels.get(session_name)
-            if existing is not None:
-                need_new = (
-                    reset
-                    or (not existing.alive)
-                    or (os.path.normcase(existing.python_executable) != os.path.normcase(python_executable))
-                )
-                if not need_new:
-                    return existing, False
-                self._kernels.pop(session_name, None)
-                to_close.append(existing)
-                restarted = True
+            while True:
+                if self._closed:
+                    raise RuntimeError("PyKernelManager is closed")
 
-            # Evict LRU idle kernel if at max_sessions capacity
-            while len(self._kernels) >= self._max_sessions:
-                idle_candidates = [k for k in self._kernels.values() if not k.in_use]
-                if not idle_candidates:
-                    break
-                oldest = min(idle_candidates, key=lambda k: k.last_used)
-                self._kernels.pop(oldest.session_name, None)
-                to_close.append(oldest)
+                existing = self._kernels.get(session_name)
+                if existing is not None:
+                    need_new = (
+                        reset
+                        or (not existing.alive)
+                        or (os.path.normcase(existing.python_executable) != os.path.normcase(python_executable))
+                    )
+                    if not need_new:
+                        if existing.in_use:
+                            self._cond.wait()
+                            continue
+                        existing.in_use = True
+                        return existing, False
+                    if existing.in_use:
+                        # Never tear down a kernel while another call is executing
+                        # in it; wait for that call to release it first.
+                        self._cond.wait()
+                        continue
+                    self._kernels.pop(session_name, None)
+                    to_close.append(existing)
+                    restarted = True
 
-        for old in to_close:
-            with contextlib.suppress(Exception):
-                old.close()
+                # Enforce max_sessions before creating a process.  If every
+                # existing kernel is executing, wait for the next completion.
+                if len(self._kernels) >= self._max_sessions:
+                    idle_candidates = [k for k in self._kernels.values() if not k.in_use]
+                    if not idle_candidates:
+                        self._cond.wait()
+                        continue
+                    oldest = min(idle_candidates, key=lambda k: k.last_used)
+                    self._kernels.pop(oldest.session_name, None)
+                    to_close.append(oldest)
+                    continue
 
-        self._root_dir.mkdir(parents=True, exist_ok=True)
-        k_dir = self._root_dir / f"k_{session_name}_{secrets.token_hex(4)}"
-        new_kernel = PersistentPyKernel(
-            session_name,
-            k_dir,
-            python_executable=python_executable,
-            env=self._env_factory(),
-        )
-        with self._lock:
-            if self._closed:
-                new_kernel.close()
-                raise RuntimeError("PyKernelManager is closed")
-            prev = self._kernels.get(session_name)
-            if prev is not None and prev.alive and not reset:
-                # Another thread raced and spawned first
-                new_kernel.close()
-                return prev, restarted
-            if prev is not None:
+                break
+
+            # Holding the manager lock through spawn makes capacity a hard cap:
+            # no other caller can race past the length check above.
+            for old in to_close:
                 with contextlib.suppress(Exception):
-                    prev.close()
+                    old.close()
+            self._root_dir.mkdir(parents=True, exist_ok=True)
+            k_dir = self._root_dir / f"k_{session_name}_{secrets.token_hex(4)}"
+            new_kernel = PersistentPyKernel(
+                session_name,
+                k_dir,
+                python_executable=python_executable,
+                env=self._env_factory(),
+            )
+            new_kernel.in_use = True
             self._kernels[session_name] = new_kernel
             return new_kernel, restarted
+
+    def _release_kernel(self, kernel: PersistentPyKernel, session_name: str) -> bool:
+        removed = False
+        with self._cond:
+            kernel.in_use = False
+            if (not kernel.alive) and self._kernels.get(session_name) is kernel:
+                self._kernels.pop(session_name, None)
+                removed = True
+            self._cond.notify_all()
+        if removed:
+            with contextlib.suppress(Exception):
+                kernel.close()
+        return removed
 
     def run(
         self,
@@ -494,31 +518,25 @@ class PyKernelManager:
                 reset=(reset if attempt == 0 else True),
             )
             restarted = restarted or did_restart
-            with cand.lock:
-                if not cand.alive:
-                    continue
-                kernel = cand
-                cand.in_use = True
-                try:
+            if not cand.alive:
+                if self._release_kernel(cand, session_name):
+                    restarted = True
+                continue
+            kernel = cand
+            try:
+                with cand.lock:
                     exit_code, out_b, err_b, timed_out, truncated = cand.execute(
                         code,
                         cwd=cwd,
                         timeout_s=timeout_s,
                     )
-                finally:
-                    cand.in_use = False
-                break
+            finally:
+                if self._release_kernel(cand, session_name):
+                    restarted = True
+            break
 
         if kernel is None:
             raise RuntimeError(f"Failed to acquire live Python kernel for session '{session_name}'")
-
-        if timed_out or not kernel.alive:
-            with self._lock:
-                if self._kernels.get(session_name) is kernel:
-                    self._kernels.pop(session_name, None)
-            with contextlib.suppress(Exception):
-                kernel.close()
-            restarted = True
 
         return {
             "exit_code": exit_code,
@@ -548,6 +566,7 @@ class PyKernelManager:
         with self._lock:
             items = list(self._kernels.values())
             self._kernels.clear()
+            self._cond.notify_all()
         for k in items:
             with contextlib.suppress(Exception):
                 k.close()
@@ -559,6 +578,7 @@ class PyKernelManager:
             self._closed = True
             items = list(self._kernels.values())
             self._kernels.clear()
+            self._cond.notify_all()
         for k in items:
             with contextlib.suppress(Exception):
                 k.close()
