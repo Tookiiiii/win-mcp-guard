@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import secrets
 import sys
 from pathlib import Path
@@ -44,8 +46,13 @@ def _copy_template_with_workspace(src: Path, dst: Path, workspace: Path) -> None
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    root = Path(args.dir).resolve()
-    cfg_dst = root / "config.local.yaml"
+    cfg_arg = getattr(args, "config", None)
+    if cfg_arg:
+        cfg_dst = Path(cfg_arg).expanduser().resolve()
+        root = cfg_dst.parent
+    else:
+        root = Path(args.dir).resolve()
+        cfg_dst = root / "config.local.yaml"
     prof_dst = root / "profile.local.yaml"
     sec_dst = root / "secrets.local.json"
 
@@ -77,6 +84,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
             json.dumps({"oauth_admin_pin": pin, "oauth_jwt_secret": jwt_secret}, indent=2) + "\n",
             encoding="utf-8",
         )
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.chmod(sec_dst, 0o600)
         print(f"[init] Generated fresh OAuth secrets at {sec_dst}")
         print(f"[init] OAUTH_ADMIN_PIN = {pin}  (keep private! Used when linking Gemini Web)")
     else:
@@ -143,45 +153,53 @@ def _cmd_tray(args: argparse.Namespace) -> int:
 def _cmd_check(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     runtime = GuardRuntime(cfg)
-    ev = EverythingClient(cfg.native_tools.everything, runtime.policy)
-    ev_res = ev.search(query=args.query, max_results=3)
+    toolset: BuiltinToolset | None = None
+    try:
+        ev = EverythingClient(cfg.native_tools.everything, runtime.policy)
+        ev_res = ev.search(query=args.query, max_results=3)
 
-    report: dict[str, object] = {
-        "version": __version__,
-        "server_mode": cfg.server.mode,
-        "config_base_dir": str(cfg.base_dir),
-        "listen": f"http://{cfg.server.listen_host}:{cfg.server.listen_port}",
-        "public_base_url": cfg.server.public_base_url,
-        "tunnel_mode": cfg.tunnel.mode,
-        "policy_mode": runtime.policy.mode,
-        "default_workspace": str(runtime.policy.default_workspace),
-        "writable_roots": [str(p) for p in runtime.policy.writable_roots],
-        "everything_check": ev_res,
-    }
+        report: dict[str, object] = {
+            "version": __version__,
+            "server_mode": cfg.server.mode,
+            "config_base_dir": str(cfg.base_dir),
+            "listen": f"http://{cfg.server.listen_host}:{cfg.server.listen_port}",
+            "public_base_url": cfg.server.public_base_url,
+            "tunnel_mode": cfg.tunnel.mode,
+            "policy_mode": runtime.policy.mode,
+            "default_workspace": str(runtime.policy.default_workspace),
+            "writable_roots": [str(p) for p in runtime.policy.writable_roots],
+            "everything_check": ev_res,
+        }
 
-    if cfg.server.mode == "standalone":
-        oauth = OAuthServer(cfg, event_bus=runtime.event_bus, redactor=runtime.redactor)
-        toolset = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
-        schemas = toolset.tool_schemas()
-        from .tools_builtin import _resolve_host_python
+        if cfg.server.mode == "standalone":
+            secrets_path = cfg.resolve_local_path(cfg.oauth.secrets_file)
+            toolset = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
+            schemas = toolset.tool_schemas()
+            from .tools_builtin import _resolve_host_python
 
-        report["oauth_enabled"] = cfg.oauth.enabled
-        report["oauth_secrets_file_exists"] = oauth.secrets_path.exists()
-        report["host_python"] = _resolve_host_python(cfg.native_tools.python_executable)
-        report["builtin_tool_count"] = len(schemas)
-        report["builtin_tools"] = [s["name"] for s in schemas]
-    else:
-        upstream_ok = False
-        try:
-            r = httpx.get(cfg.server.upstream_url.rstrip("/") + "/healthz", timeout=2.0, trust_env=False)
-            upstream_ok = r.status_code == 200
-        except httpx.HTTPError:
+            report["oauth_enabled"] = cfg.oauth.enabled
+            report["oauth_secrets_file_exists"] = secrets_path.exists()
+            report["host_python"] = _resolve_host_python(cfg.native_tools.python_executable)
+            report["builtin_tool_count"] = len(schemas)
+            report["builtin_tools"] = [s["name"] for s in schemas]
+        else:
             upstream_ok = False
-        report["upstream"] = cfg.server.upstream_url
-        report["upstream_healthz_ok"] = upstream_ok
+            try:
+                r = httpx.get(cfg.server.upstream_url.rstrip("/") + "/healthz", timeout=2.0, trust_env=False)
+                upstream_ok = r.status_code == 200
+            except httpx.HTTPError:
+                upstream_ok = False
+            report["upstream"] = cfg.server.upstream_url
+            report["upstream_healthz_ok"] = upstream_ok
 
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        if toolset is not None:
+            toolset.close()
+        runtime.updater.stop()
+        runtime.tasks.close()
+        runtime.event_bus.close()
 
 
 def _cmd_test_dialog(_args: argparse.Namespace) -> int:
@@ -232,6 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Generate config.local.yaml, profile.local.yaml, and random OAuth PIN/JWT secrets.")
     p_init.add_argument("--dir", default=".", help="Target project directory.")
+    p_init.add_argument("-c", "--config", type=str, default=None, help="Optional target config file path (defaults to <dir>/config.local.yaml).")
     p_init.add_argument("--workspace", default=None, help="Default writable workspace path (defaults to your Desktop\\workspace).")
     p_init.add_argument("--rotate-secrets", action="store_true", help="Regenerate OAuth PIN and JWT secret.")
     p_init.set_defaults(func=_cmd_init)

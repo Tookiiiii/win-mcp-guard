@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -581,27 +582,42 @@ class UpdateManager:
             **_hidden_popen_kwargs(),
         )
 
+    @staticmethod
+    def _detect_install_spec() -> str:
+        """Infer the user's installed dependency profile so hot updates do not bloat office/minimal installs."""
+        if importlib.util.find_spec("playwright") is not None:
+            return ".[all]"
+        if any(
+            importlib.util.find_spec(mod) is not None
+            for mod in ("pypdf", "docx", "uiautomation", "orjson")
+        ):
+            return ".[office]"
+        return "."
+
     def _reinstall_deps_if_changed(self, old_pyproject_hash: str) -> tuple[bool, str]:
         new_hash = _file_sha256(self._repo_root / "pyproject.toml")
         if new_hash == old_pyproject_hash:
-            return True, "依赖清单无变更，已跳过 pip 安装"
+            return True, "依赖清单无变更，已跳过 pip/uv 安装"
 
-        self._set_progress("检测到依赖变更，正在增量同步 Python 依赖...")
-        r = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", ".[all]"],
-            cwd=str(self._repo_root),
-            env=_proxy_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300.0,
-            **_hidden_popen_kwargs(),
-        )
-        if r.returncode != 0:
-            # Retry without --no-build-isolation if setuptools wasn't preinstalled in active venv
-            r2 = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-e", ".[all]"],
+        install_spec = self._detect_install_spec()
+        self._set_progress(f"检测到依赖变更，正在增量同步 Python 依赖 ({install_spec})...")
+        has_pip = importlib.util.find_spec("pip") is not None
+        uv_bin = shutil.which("uv")
+
+        attempts: list[list[str]] = []
+        if has_pip:
+            attempts.append([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", install_spec])
+            attempts.append([sys.executable, "-m", "pip", "install", "-e", install_spec])
+        if uv_bin:
+            attempts.append([uv_bin, "pip", "install", "--python", sys.executable, "-e", install_spec])
+
+        if not attempts:
+            return False, "依赖安装失败: 当前虚拟环境未找到 pip 或 uv"
+
+        last_err = ""
+        for cmd in attempts:
+            r = subprocess.run(
+                cmd,
                 cwd=str(self._repo_root),
                 env=_proxy_env(),
                 capture_output=True,
@@ -611,10 +627,10 @@ class UpdateManager:
                 timeout=300.0,
                 **_hidden_popen_kwargs(),
             )
-            if r2.returncode != 0:
-                err_tail = (r2.stderr or r2.stdout or "")[-300:].strip()
-                return False, f"依赖安装失败: {err_tail}"
-        return True, "Python 依赖已同步"
+            if r.returncode == 0:
+                return True, f"Python 依赖已同步 ({install_spec})"
+            last_err = (r.stderr or r.stdout or "")[-300:].strip()
+        return False, f"依赖安装失败: {last_err}"
 
     def _set_progress(self, msg: str) -> None:
         with self._lock:

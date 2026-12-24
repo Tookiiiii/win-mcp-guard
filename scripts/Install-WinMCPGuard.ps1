@@ -377,7 +377,7 @@ try {
 # 6. Initialize local config + Desktop shortcut
 Write-Step "5/6 初始化本地安全配置与工作区"
 $CfgPath = Join-Path $RepoRoot "config.local.yaml"
-& $VenvPy -m win_mcp_guard.cli init --config $CfgPath
+& $VenvPy -m win_mcp_guard.cli init --dir $RepoRoot
 if ($LASTEXITCODE -ne 0) {
     Write-Err "win-mcp-guard init 初始化失败。"
     exit 1

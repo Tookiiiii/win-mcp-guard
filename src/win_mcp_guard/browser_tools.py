@@ -115,7 +115,21 @@ class BrowserToolsMixin:
         if page is None or profile is not None:
             if profile is not None:
                 ctx = await self._ensure_persistent_profile_context(profile, headless=headless)
-                new_page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                claimed_pages = {p for k, p in self._pw_pages.items() if k != sid}
+                if page is not None and page.context is ctx and not page.is_closed():
+                    new_page = page
+                else:
+                    reusable = next(
+                        (
+                            p
+                            for p in ctx.pages
+                            if p not in claimed_pages
+                            and not p.is_closed()
+                            and p.url in ("", "about:blank")
+                        ),
+                        None,
+                    )
+                    new_page = reusable if reusable is not None else await ctx.new_page()
             else:
                 browser = await self._ensure_browser(headless=headless)
                 ctx = await browser.new_context(viewport={"width": 1440, "height": 960})
@@ -170,7 +184,7 @@ class BrowserToolsMixin:
         if bool(args.get("include_elements", True)):
             with contextlib.suppress(Exception):
                 elements = await page.evaluate(
-                    """() => {
+                    r"""() => {
                         const nodes = Array.from(document.querySelectorAll(
                             'a[href], button, input, textarea, select, [role="button"], [role="link"]'
                         ));
@@ -181,11 +195,16 @@ class BrowserToolsMixin:
                             if (r.width <= 0 || r.height <= 0) continue;
                             const tag = el.tagName.toLowerCase();
                             const label = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().slice(0, 80);
+                            const escAttr = (v) => String(v)
+                                .replace(/\\/g, '\\\\')
+                                .replace(/"/g, '\\"')
+                                .replace(/\r/g, '\\d ')
+                                .replace(/\n/g, '\\a ');
                             let sel = tag;
                             if (el.id) sel = '#' + CSS.escape(el.id);
-                            else if (el.getAttribute('name')) sel = `${tag}[name="${el.getAttribute('name')}"]`;
-                            else if (el.getAttribute('aria-label')) sel = `${tag}[aria-label="${el.getAttribute('aria-label')}"]`;
-                            else if (label && (tag === 'button' || tag === 'a')) sel = `${tag}:has-text("${label.slice(0, 32).replace(/"/g, '\\"')}")`;
+                            else if (el.getAttribute('name')) sel = `${tag}[name="${escAttr(el.getAttribute('name'))}"]`;
+                            else if (el.getAttribute('aria-label')) sel = `${tag}[aria-label="${escAttr(el.getAttribute('aria-label'))}"]`;
+                            else if (label && (tag === 'button' || tag === 'a')) sel = `${tag}:has-text("${escAttr(label.slice(0, 32))}")`;
                             out.push({ tag, type: el.type || null, text: label, selector: sel });
                         }
                         return out;
@@ -277,12 +296,16 @@ class BrowserToolsMixin:
         if page is not None and not page.is_closed():
             ctx = page.context
             is_persistent = ctx in self._pw_persistent_contexts.values()
+            others_using_ctx = any(p.context is ctx and not p.is_closed() for p in self._pw_pages.values())
             with contextlib.suppress(Exception):
-                if is_persistent:
-                    for k, v in list(self._pw_persistent_contexts.items()):
-                        if v is ctx:
-                            self._pw_persistent_contexts.pop(k, None)
-                await ctx.close()
+                if others_using_ctx:
+                    await page.close()
+                else:
+                    if is_persistent:
+                        for k, v in list(self._pw_persistent_contexts.items()):
+                            if v is ctx:
+                                self._pw_persistent_contexts.pop(k, None)
+                    await ctx.close()
         return ToolOutput({"ok": True, "closed": sid})
 
     def is_browser_idle(self, idle_seconds: float) -> bool:

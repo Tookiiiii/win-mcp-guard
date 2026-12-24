@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import hashlib
 import hmac
 import html as html_lib
@@ -9,6 +10,7 @@ import json
 import math
 import os
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -34,9 +36,11 @@ OAUTH_SCOPES = (
 )
 
 _PIN_FAIL_LIMIT = 5
+_PIN_GLOBAL_FAIL_LIMIT = 15
 _PIN_FAIL_WINDOW_S = 300
 _MAX_CLIENTS = 256
 _MAX_CODES = 512
+_FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
 
 
 @dataclass
@@ -75,9 +79,12 @@ def _validate_redirect_uri(uri: str) -> str | None:
     if not uri or len(uri) > 2048:
         return "redirect_uri is empty or too long"
     parsed = urlsplit(uri)
-    if not parsed.scheme or parsed.fragment:
+    scheme = (parsed.scheme or "").casefold()
+    if not scheme or parsed.fragment:
         return "redirect_uri must be absolute and must not contain a fragment"
-    if parsed.scheme in {"http", "https"} and not parsed.netloc:
+    if scheme in _FORBIDDEN_REDIRECT_SCHEMES:
+        return f"redirect_uri scheme '{scheme}' is not allowed"
+    if scheme in {"http", "https"} and not parsed.netloc:
         return "HTTP redirect_uri must include a host"
     return None
 
@@ -119,6 +126,7 @@ class OAuthServer:
         self._codes: dict[str, AuthCodeRecord] = {}
         self._refresh_tokens: dict[str, RefreshTokenRecord] = {}
         self._pin_failures: OrderedDict[str, deque[float]] = OrderedDict()
+        self._pin_global_failures: deque[float] = deque()
 
         self._dynamic_public_base_url: str | None = (
             config.server.public_base_url.rstrip("/") if config.server.public_base_url else None
@@ -196,6 +204,9 @@ class OAuthServer:
                 + "\n",
                 encoding="utf-8",
             )
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
 
         # Register into outbound redaction vault so these values can NEVER leave the PC!
         self._redactor.add_exact_secret(pin)
@@ -341,20 +352,29 @@ class OAuthServer:
         now = time.monotonic()
         cutoff = now - _PIN_FAIL_WINDOW_S
         with self._lock:
+            ip_retry = 0
             q = self._pin_failures.get(source_ip)
-            if not q:
-                return 0
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) < _PIN_FAIL_LIMIT:
-                return 0
-            return max(1, math.ceil(q[0] + _PIN_FAIL_WINDOW_S - now))
+            if q:
+                while q and q[0] <= cutoff:
+                    q.popleft()
+                if len(q) >= _PIN_FAIL_LIMIT:
+                    ip_retry = max(1, math.ceil(q[0] + _PIN_FAIL_WINDOW_S - now))
+
+            global_retry = 0
+            gq = self._pin_global_failures
+            while gq and gq[0] <= cutoff:
+                gq.popleft()
+            if len(gq) >= _PIN_GLOBAL_FAIL_LIMIT:
+                global_retry = max(1, math.ceil(gq[0] + _PIN_FAIL_WINDOW_S - now))
+
+            return max(ip_retry, global_retry)
 
     def _record_pin_failure(self, source_ip: str) -> int:
         now = time.monotonic()
         with self._lock:
             q = self._pin_failures.setdefault(source_ip, deque())
             q.append(now)
+            self._pin_global_failures.append(now)
             while len(self._pin_failures) > 1024:
                 self._pin_failures.popitem(last=False)
         return self._pin_retry_after(source_ip)
@@ -362,6 +382,7 @@ class OAuthServer:
     def _clear_pin_failures(self, source_ip: str) -> None:
         with self._lock:
             self._pin_failures.pop(source_ip, None)
+            self._pin_global_failures.clear()
 
     def _protected_resource_metadata(self, request: Request, suffix: str = "") -> dict[str, Any]:
         base = self.public_base_url(request)

@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.9.1 (2026-12-24)
+
+### 深度体检缺陷修复与零代价边界加固
+
+- **一键安装脚本 & CLI 修复**：
+  - 修复 `scripts/Install-WinMCPGuard.ps1` 第 5 步调用 `init --config` 不存在参数导致全新安装必报错退出的致命问题（脚本改为 `--dir $RepoRoot`，同时 `cli.py init` 兼容可选 `-c/--config`）；
+  - 修复 `win-mcp-guard check` 体检命令实例化 `OAuthServer` 顺手落盘新建 `secrets.local.json` 的副作用，改为纯只读检查并正确释放后台资源；
+  - Linux/macOS 下写入 `secrets.local.json` 自动收敛文件权限至 `0o600`。
+- **桌面控制台交接单修复（`console_api.py`）**：
+  - 修复创建、查询、切换、删除任务四个本地接口调用 `get_resume_brief()` 漏传 `include_handoff=True` 导致 `handoff_prompt` 恒为空串、点击历史任务会清空「换窗交接单」的 Bug，统一改为直接调用 `get_handoff_markdown()`。
+- **Unified Diff 解析器修复（`policy.py` / `file_tools.py`）**：
+  - 抽取 hunk 行数感知的公共解析器 `parse_unified_diff_files()`，彻底修复补丁中删除 `-- ` 开头行（如 SQL 注释）或新增 `++ ` 开头行被误判为新文件头 `--- ` / `+++ ` 的问题。
+- **隔离浏览器修复（`browser_tools.py`）**：
+  - `browser_snapshot` 自动选择器补齐 `name` / `aria-label` 属性值的引号与反斜杠转义；
+  - 多个 `session_id` 共用同一持久化 `profile` 时自动分配独立标签页（不再互相覆盖 `ctx.pages[0]`），关闭单个会话时若同 profile 仍有其他会话活跃则仅关闭当前标签页。
+- **热更新依赖同步优化（`updater.py`）**：
+  - `_reinstall_deps_if_changed()` 自动探测当前已装可选档位（`.[all]` / `.[office]` / `.`），不再强行给办公/核心版塞入 Playwright，并在缺少 `pip`（如 `uv venv` 环境）时自动回退 `uv pip install`。
+- **零代价边界修补与模式细化（`policy.py` / `oauth.py` / `shell_pool.py` / `mcp_server.py` / `tools_builtin.py`）**：
+  - `oauth.py` 拒绝 `javascript:` / `data:` / `vbscript:` / `file:` 等危险 `redirect_uri` 协议，并为 PIN 限流补齐全局总失败计数桶（保留 `CF-Connecting-IP` 兼容真 Cloudflare 隧道）；
+  - `run_python` 校验 `python_bin` 必须为合法 Python 解释器可执行文件名且不在禁区；
+  - `run_shell(session=...)` 复用常驻会话且未显式传新 `cwd` 时，自动将 `ShellPool` 实时追踪的 `current_cwd` 送入 `PolicyEngine` 评估；
+  - `strict_readonly` 拆出独立 `STRICT_READONLY_EXECUTABLES`（禁用 `pytest`、`sort -o`、`git -c/--output` 写盘），同时 `guarded_workspace` 继续保留 `pytest`/`ruff`/`mypy` 免弹窗流畅体验；
+  - `turbo` 模式补齐 `irm` / `invoke-restmethod ... | iex` 以及 `run_python` 中 `winreg` / 系统级命令调用的审批提示（普通 `subprocess.run` 与 `shutil.rmtree` 仍保持免弹窗丝滑体验）。
+
 ## v0.9.0 (2026-12-24)
 
 ### 极致性能优化 + 持久化 Shell 会话 + MCP 会话级上下文隔离

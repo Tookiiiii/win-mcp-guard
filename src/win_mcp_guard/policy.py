@@ -83,15 +83,20 @@ BROWSER_SCRIPT_TOOLS = frozenset({"browser_run_script"})
 DYNAMIC_MCP_ADMIN_TOOLS = frozenset({"mcp_manage", "remote_manage"})
 DYNAMIC_MCP_CALL_TOOLS = frozenset({"mcp_tool_call"})
 
-# Safe single-command executables allowed without popup in guarded_workspace mode
-# (only when there are no shell chaining/redirection/mutation/forbidden-path signals).
-SAFE_READONLY_EXECUTABLES = frozenset({
+# Strictly non-mutating single-command executables allowed in strict_readonly mode
+# (no arbitrary test runners, code formatters, or file-writing flags).
+STRICT_READONLY_EXECUTABLES = frozenset({
     "pwd", "whoami", "hostname", "uname", "ver", "echo", "date",
     "ls", "dir", "gci", "get-childitem", "get-location", "get-date",
     "cat", "type", "get-content", "gc", "head", "tail", "wc", "sort", "uniq",
     "rg", "findstr", "select-string", "grep", "where", "where.exe", "which", "get-command",
     "tree", "stat", "file", "certutil", "get-filehash",
     "get-process", "ps", "tasklist", "get-service", "ipconfig", "netstat",
+})
+
+# Safe single-command executables allowed without popup in guarded_workspace mode
+# (extends STRICT_READONLY_EXECUTABLES with common dev linters/test runners).
+SAFE_READONLY_EXECUTABLES = STRICT_READONLY_EXECUTABLES | frozenset({
     "pytest", "ruff", "flake8", "mypy", "tsc", "eslint",
 })
 
@@ -103,6 +108,7 @@ SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-
 
 _SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|\||&&|\|\||;|\r|\n|`|\$\()")
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
+_PYTHON_BIN_NAME_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py|pythonw|pypy3?)(?:\.exe)?$", re.IGNORECASE)
 _PYTHON_SYSTEM_DANGER_RE = re.compile(
     r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|subprocess\.(?:run|popen|call|check_output))"
 )
@@ -110,7 +116,15 @@ _TURBO_SYSTEM_APPROVAL_RE = re.compile(
     r"(?i)(?:\breg\s+(?:add|delete|import)\b|\bschtasks\b|\bregister-scheduledtask\b|\bsc\.exe\b|"
     r"\bnet\s+(?:user|localgroup)\b|\bset-executionpolicy\b|\bshutdown\b|\brestart-computer\b|"
     r"(?:^|\s)-(?:e|ec|en|enc|encodedcommand)\b|"
-    r"\b(?:invoke-webrequest|iwr|curl|wget)\b.*(?:\||iex|invoke-expression))"
+    r"\b(?:invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget)\b.*(?:\||iex|invoke-expression))"
+)
+_TURBO_PYTHON_SYSTEM_APPROVAL_RE = re.compile(
+    r"(?i)(?:\bwinreg\b|"
+    r"\breg(?:\.exe)?[\s,'\"]+(?:add|delete|import)\b|"
+    r"\bschtasks(?:\.exe)?\b|\bregister-scheduledtask\b|\bsc\.exe\b|"
+    r"\bnet(?:\.exe)?[\s,'\"]+(?:user|localgroup)\b|"
+    r"\bset-executionpolicy\b|\bshutdown(?:\.exe)?\b|\brestart-computer\b|"
+    r"\b(?:invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget)\b.*(?:\||iex|invoke-expression))"
 )
 
 
@@ -166,6 +180,15 @@ def _norm_policy_path(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(path))))
 
 
+def is_valid_python_binary_path(raw_path: str) -> bool:
+    """Ensure python_bin points to a genuine Python interpreter executable name."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return False
+    name = Path(cleaned).name
+    return bool(_PYTHON_BIN_NAME_RE.fullmatch(name))
+
+
 def parse_patch_header_path(line: str) -> str | None:
     """Parse a unified-diff `---`/`+++` header consistently across policy and file_patch."""
     if not line.startswith(("--- ", "+++ ")):
@@ -174,6 +197,79 @@ def parse_patch_header_path(line: str) -> str | None:
     if raw.startswith(("a/", "b/")):
         raw = raw[2:]
     return raw
+
+
+_UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_unified_diff_files(
+    patch_text: str,
+) -> list[tuple[str | None, str | None, list[list[str]]]]:
+    """Hunk-aware unified diff parser that does not confuse `-- ` / `++ ` body lines with file headers."""
+    files: list[tuple[str | None, str | None, list[list[str]]]] = []
+    current_old: str | None = None
+    current_new: str | None = None
+    current_hunks: list[list[str]] = []
+    active_hunk: list[str] | None = None
+    rem_old = 0
+    rem_new = 0
+
+    for line in patch_text.splitlines(keepends=True):
+        if active_hunk is not None and (rem_old > 0 or rem_new > 0):
+            if line.startswith(" "):
+                active_hunk.append(line)
+                rem_old = max(0, rem_old - 1)
+                rem_new = max(0, rem_new - 1)
+                continue
+            if line.startswith("-"):
+                active_hunk.append(line)
+                rem_old = max(0, rem_old - 1)
+                continue
+            if line.startswith("+"):
+                active_hunk.append(line)
+                rem_new = max(0, rem_new - 1)
+                continue
+            if line.startswith("\\"):
+                active_hunk.append(line)
+                continue
+
+        if active_hunk is not None and line.startswith("\\"):
+            active_hunk.append(line)
+            continue
+
+        if line.startswith("--- "):
+            if current_old is not None or current_new is not None:
+                if active_hunk:
+                    current_hunks.append(active_hunk)
+                files.append((current_old, current_new, current_hunks))
+            current_old = parse_patch_header_path(line)
+            current_new = None
+            current_hunks = []
+            active_hunk = None
+            rem_old = 0
+            rem_new = 0
+        elif line.startswith("+++ "):
+            current_new = parse_patch_header_path(line)
+        elif line.startswith("@@ "):
+            if active_hunk:
+                current_hunks.append(active_hunk)
+            active_hunk = [line]
+            m = _UNIFIED_HUNK_HEADER_RE.match(line)
+            if m:
+                rem_old = int(m.group(2)) if m.group(2) is not None else 1
+                rem_new = int(m.group(4)) if m.group(4) is not None else 1
+            else:
+                rem_old = 0
+                rem_new = 0
+        elif active_hunk is not None and line.startswith((" ", "+", "-", "\\")):
+            active_hunk.append(line)
+
+    if current_old is not None or current_new is not None:
+        if active_hunk:
+            current_hunks.append(active_hunk)
+        files.append((current_old, current_new, current_hunks))
+
+    return files
 
 
 _SPILL_HANDLE_RE = re.compile(r"^spill:([0-9a-fA-F]{6,12})$")
@@ -503,7 +599,7 @@ class PolicyEngine:
                 return reason
         return None
 
-    def _is_safe_readonly_command(self, command: str) -> bool:
+    def _is_safe_readonly_command(self, command: str, *, strict: bool = False) -> bool:
         stripped = command.strip()
         if not stripped:
             return True
@@ -532,6 +628,8 @@ class PolicyEngine:
         if exe_stem == "git":
             if not args:
                 return True
+            if strict and any(a in {"-c", "--config-env"} or a.startswith("--config=") for a in args):
+                return False
             sub = args[0].casefold()
             if sub in SAFE_GIT_READONLY_SUBCOMMANDS:
                 # Guard against `git branch -D` / `git tag -d` / `git remote add`
@@ -541,23 +639,36 @@ class PolicyEngine:
                     return False
                 if sub == "remote" and any(a not in {"-v", "--verbose"} for a in args[1:]):
                     return False
+                if strict and any(
+                    a == "--output" or a.startswith("--output=") or a == "-o"
+                    for a in args[1:]
+                ):
+                    return False
                 return True
             return False
+
+        if exe_stem == "sort":
+            # Block file-writing output flags (`sort -o out.txt`, `sort --output=...`, Windows `sort /o out.txt`)
+            if any(
+                a.casefold() in {"-o", "/o", "--output"}
+                or a.casefold().startswith(("--output=", "-o", "/o"))
+                for a in args
+            ):
+                return False
 
         if exe_stem == "certutil":
             return any(a.casefold() == "-hashfile" for a in args)
 
-        return exe_stem in SAFE_READONLY_EXECUTABLES or exe in SAFE_READONLY_EXECUTABLES
+        allowed = STRICT_READONLY_EXECUTABLES if strict else SAFE_READONLY_EXECUTABLES
+        return exe_stem in allowed or exe in allowed
 
     def _extract_patch_paths(self, patch_text: str, cwd_path: Path) -> list[str]:
         found: list[str] = []
-        for line in patch_text.splitlines():
-            if not line.startswith(("--- ", "+++ ")):
-                continue
-            candidate = parse_patch_header_path(line)
-            if not candidate or candidate in {"/dev/null", "dev/null"}:
-                continue
-            found.append(candidate)
+        for old_p, new_p, _ in parse_unified_diff_files(patch_text):
+            for candidate in (old_p, new_p):
+                if not candidate or candidate in {"/dev/null", "dev/null"}:
+                    continue
+                found.append(candidate)
         return list(dict.fromkeys(found))
 
     def _extract_path_list(self, value: Any) -> list[str]:
@@ -945,6 +1056,30 @@ class PolicyEngine:
         if tool_name in PYTHON_CODE_TOOLS:
             code = str(args.get("code") or "")
             cwd = str(args.get("cwd") or ".")
+            raw_py_bin = str(args.get("python_bin") or "").strip()
+            if raw_py_bin:
+                py_bin_forbidden = self.forbidden_reason(raw_py_bin, base=base)
+                if py_bin_forbidden:
+                    return PolicyDecision(
+                        action="deny",
+                        risk="critical",
+                        rule_id="forbidden_python_bin",
+                        reason=py_bin_forbidden,
+                        summary=f"run_python(python_bin={raw_py_bin})",
+                        targets=(raw_py_bin,),
+                    )
+                if not is_valid_python_binary_path(raw_py_bin):
+                    return PolicyDecision(
+                        action="deny",
+                        risk="high",
+                        rule_id="invalid_python_bin",
+                        reason=(
+                            f"python_bin must point to a Python interpreter executable "
+                            f"(e.g. python.exe / python3), got: {raw_py_bin}"
+                        ),
+                        summary=f"run_python(python_bin={raw_py_bin})",
+                        targets=(raw_py_bin,),
+                    )
             cwd_forbidden = self.forbidden_reason(cwd, base=base)
             if cwd_forbidden:
                 return PolicyDecision(
@@ -974,6 +1109,15 @@ class PolicyEngine:
                     summary=f"run_python(cwd={cwd})",
                 )
             if self._mode == "turbo":
+                if _TURBO_PYTHON_SYSTEM_APPROVAL_RE.search(code):
+                    return PolicyDecision(
+                        action="approve",
+                        risk="high",
+                        rule_id="turbo_python_system_approval",
+                        reason="Python code contains registry, system service, privilege, or download-and-execute operations.",
+                        summary=f"run_python({code.strip().splitlines()[0][:80] if code.strip() else ''})",
+                        targets=(cwd,),
+                    )
                 return PolicyDecision(
                     action="allow",
                     risk="low",
@@ -1258,7 +1402,11 @@ class PolicyEngine:
 
         # 4. Strict read-only mode
         if self._mode == "strict_readonly":
-            if not is_interactive_input and self._config.auto_allow_readonly_commands and self._is_safe_readonly_command(command):
+            if (
+                not is_interactive_input
+                and self._config.auto_allow_readonly_commands
+                and self._is_safe_readonly_command(command, strict=True)
+            ):
                 return PolicyDecision(
                     action="allow",
                     risk="low",

@@ -648,7 +648,11 @@ def mount_console_routes(
             workspace=str(body.get("workspace") or ""),
             focus=str(body.get("focus") or ""),
         )
-        return {"ok": True, "task": task, "handoff_prompt": runtime.tasks.get_resume_brief(task["task_id"]).get("handoff_prompt", "")}
+        return {
+            "ok": True,
+            "task": task,
+            "handoff_prompt": runtime.tasks.get_handoff_markdown(task["task_id"]),
+        }
 
     @app.get("/api/local/tasks/{task_id}")
     async def api_get_task(task_id: str, request: Request):
@@ -656,8 +660,11 @@ def mount_console_routes(
         task = runtime.tasks.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="Task not found.")
-        brief = runtime.tasks.get_resume_brief(task_id)
-        return {"ok": True, "task": task, "handoff_prompt": brief.get("handoff_prompt", "")}
+        return {
+            "ok": True,
+            "task": task,
+            "handoff_prompt": runtime.tasks.get_handoff_markdown(task_id),
+        }
 
     @app.post("/api/local/tasks/{task_id}/select")
     async def api_select_task(task_id: str, request: Request):
@@ -665,7 +672,7 @@ def mount_console_routes(
         task = runtime.tasks.select_active_task(None if task_id == "__none__" else task_id)
         if task_id != "__none__" and task is None:
             raise HTTPException(status_code=404, detail="Task not found.")
-        handoff = runtime.tasks.get_resume_brief(task["task_id"]).get("handoff_prompt", "") if task else ""
+        handoff = runtime.tasks.get_handoff_markdown(task["task_id"]) if task else ""
         return {"ok": True, "active_task": task, "handoff_prompt": handoff}
 
     @app.post("/api/local/tasks/{task_id}/complete")
@@ -685,11 +692,14 @@ def mount_console_routes(
             removed = runtime.tasks.clear_completed_tasks()
         else:
             removed = 0
+        active_task = runtime.tasks.get_task()
+        handoff = runtime.tasks.get_handoff_markdown(active_task["task_id"]) if active_task else ""
         return {
             "ok": True,
             "removed": removed,
-            "active_task": runtime.tasks.get_task(),
+            "active_task": active_task,
             "tasks": runtime.tasks.list_tasks(limit=30),
+            "active_handoff_prompt": handoff,
         }
 
     @app.delete("/api/local/tasks/{task_id}")
@@ -698,7 +708,7 @@ def mount_console_routes(
         if not runtime.tasks.delete_task(task_id):
             raise HTTPException(status_code=404, detail="Task not found.")
         active_task = runtime.tasks.get_task()
-        handoff = runtime.tasks.get_resume_brief(active_task["task_id"]).get("handoff_prompt", "") if active_task else ""
+        handoff = runtime.tasks.get_handoff_markdown(active_task["task_id"]) if active_task else ""
         return {
             "ok": True,
             "active_task": active_task,

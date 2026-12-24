@@ -24,7 +24,7 @@ from typing import Any
 
 from .json_fast import loads as _loads_json
 from .office_readers import _read_docx_text, _read_pdf_text, _read_pptx_text, _read_xlsx_text
-from .policy import parse_patch_header_path
+from .policy import parse_patch_header_path, parse_unified_diff_files
 from .shell_pool import _kill_pid_tree
 from .tool_types import (
     CURRENT_SESSION_WORKSPACE,
@@ -1103,34 +1103,12 @@ class FileToolsMixin:
         if not patch_text.strip():
             return ToolOutput({"ok": False, "error": "patch text is empty"}, is_error=True)
 
-        lines = patch_text.splitlines(keepends=True)
-        files_hunks: list[tuple[str, list[list[str]]]] = []
-        current_target: str | None = None
-        current_hunks: list[list[str]] = []
-        active_hunk: list[str] | None = None
-
-        for line in lines:
-            if line.startswith("--- "):
-                if current_target is not None:
-                    if active_hunk:
-                        current_hunks.append(active_hunk)
-                    files_hunks.append((current_target, current_hunks))
-                current_target = None
-                current_hunks = []
-                active_hunk = None
-            elif line.startswith("+++ "):
-                current_target = parse_patch_header_path(line)
-            elif line.startswith("@@ "):
-                if active_hunk:
-                    current_hunks.append(active_hunk)
-                active_hunk = [line]
-            elif active_hunk is not None and line.startswith((" ", "+", "-", "\\")):
-                active_hunk.append(line)
-
-        if current_target is not None:
-            if active_hunk:
-                current_hunks.append(active_hunk)
-            files_hunks.append((current_target, current_hunks))
+        parsed_files = parse_unified_diff_files(patch_text)
+        files_hunks: list[tuple[str, list[list[str]]]] = [
+            (new_target, hunks)
+            for _old_target, new_target, hunks in parsed_files
+            if new_target is not None
+        ]
 
         if not files_hunks:
             return ToolOutput({"ok": False, "error": "No valid unified diff file headers found"}, is_error=True)

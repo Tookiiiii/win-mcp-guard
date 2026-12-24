@@ -1133,6 +1133,19 @@ class ShellPool:
         oid = (owner_id or "").strip()
         return f"{oid}::{session_name}" if oid else session_name
 
+    def get_session_cwd(self, session_name: str, *, owner_id: str | None = None) -> str | None:
+        """Return the live tracked working directory of an active named persistent shell session."""
+        try:
+            sname = self.validate_session_name(session_name)
+        except ValueError:
+            return None
+        skey = self._scope_session_key(owner_id, sname)
+        with self._sessions_lock:
+            sh = self._named_sessions.get(skey)
+            if sh is None or not sh.healthy:
+                return None
+            return sh.current_cwd or None
+
     def list_sessions(self, *, owner_id: str | None = None) -> list[str]:
         oid = (owner_id or "").strip()
         prefix = f"{oid}::" if oid else ""

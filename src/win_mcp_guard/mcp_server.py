@@ -627,7 +627,17 @@ def create_standalone_app(
                     )
                     return _mcp_tool_text_error(req_id, gate["message"]), session_id
 
-                decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments, base=session_ws)
+                eval_args = arguments
+                if tool_name == "run_shell":
+                    sh_sess = str(arguments.get("session") or "").strip()
+                    if sh_sess and not bool(arguments.get("reset", False)):
+                        raw_cwd = str(arguments.get("cwd") or "").strip()
+                        if not raw_cwd or raw_cwd in {".", "./", ".\\"}:
+                            live_cwd = tools.get_shell_session_cwd(sh_sess, owner_id=session_id)
+                            if live_cwd:
+                                eval_args = {**arguments, "cwd": live_cwd}
+
+                decision: PolicyDecision = runtime.policy.evaluate(tool_name, eval_args, base=session_ws)
 
                 if decision.action == "deny":
                     runtime.event_bus.emit(

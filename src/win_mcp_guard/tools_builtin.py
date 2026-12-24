@@ -53,7 +53,7 @@ from .office_readers import (
     _read_xlsx_text,
     _xlsx_col_index,
 )
-from .policy import PolicyEngine
+from .policy import PolicyEngine, is_valid_python_binary_path
 from .py_kernel import PyKernelManager
 from .shell_pool import ShellPool, _kill_pid_tree
 from .tool_schemas import build_builtin_tool_schemas
@@ -813,6 +813,11 @@ foreach ($__step in $__manifest.steps) {
         timeout_s = max(1, min(int(args.get("timeout_s") or 60), self._tcfg.shell_max_timeout_s))
 
         custom_py = str(args.get("python_bin") or "").strip()
+        if custom_py and not is_valid_python_binary_path(custom_py):
+            return ToolOutput(
+                {"ok": False, "error": f"Invalid python_bin (must be a Python interpreter executable): {custom_py}"},
+                is_error=True,
+            )
         py_exe = custom_py if (custom_py and Path(custom_py).is_file()) else self._host_python
         session_name = str(args.get("session") or "").strip()
         reset_session = bool(args.get("reset", False))
@@ -1183,6 +1188,12 @@ foreach ($__step in $__manifest.steps) {
         if not self._readonly_tools_cache:
             self.tool_schemas()
         return tool_name in self._readonly_tools_cache and self.is_tool_enabled(tool_name)
+
+    def get_shell_session_cwd(self, session_name: str, *, owner_id: str | None = None) -> str | None:
+        """Return live tracked CWD of an existing named persistent shell session for accurate policy checks."""
+        if self._shell_pool is None:
+            return None
+        return self._shell_pool.get_session_cwd(session_name, owner_id=owner_id)
 
     def clear_mcp_session(self, session_id: str | None) -> None:
         """Tear down persistent shell/python workers owned by a closed MCP session."""
