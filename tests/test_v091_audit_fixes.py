@@ -558,3 +558,136 @@ async def test_persistent_shell_session_cd_outside_triggers_policy_approval(tmp_
         runtime.tasks.close()
         runtime.event_bus.close()
         runtime.updater.stop()
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.9.2 follow-up polish: SSE approval pending push, guarded outside pytest/ruff,
+#    GNU sort -uo, batch cd CWD tracking, and blank-line unified diff tolerance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_approval_pending_emits_status_notification_even_with_tray_listener(tmp_path: Path) -> None:
+    cfg, ws, outside = _make_cfg(tmp_path, mode="guarded_workspace")
+    block_ev = asyncio.Event()
+
+    async def slow_handler(_req: ApprovalRequest) -> ApprovalResult:
+        await block_ev.wait()
+        return ApprovalResult(outcome="allow_once", comment="tk allowed", decided_by="tk_dialog")
+
+    runtime = GuardRuntime(cfg, approval_manager=ApprovalManager(handler=slow_handler))
+    tray_counts: list[int] = []
+    # Simulate tray.py calling set_pending_listener — must NOT clobber GuardRuntime._notify_status!
+    runtime.approval.set_pending_listener(lambda n: tray_counts.append(n))
+
+    status_snapshots: list[int] = []
+    runtime.add_status_listener(lambda: status_snapshots.append(runtime.approval.pending_count))
+
+    try:
+        dec = runtime.policy.evaluate("file_write", {"path": str(outside / "x.txt"), "content": "hi"})
+        assert dec.action == "approve"
+
+        req_task = asyncio.create_task(
+            runtime.approval.request_approval(
+                tool_name="file_write",
+                arguments={"path": str(outside / "x.txt")},
+                decision=dec,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert status_snapshots == [1], f"Expected instant pending broadcast [1], got {status_snapshots}"
+        assert tray_counts == [1]
+        assert len(runtime.approval.list_pending()) == 1
+
+        # Resolve from Tk handler (not Web API) -> must also broadcast [1, 0] to clear Web #approvalTray!
+        block_ev.set()
+        res = await req_task
+        assert res.approved is True
+        assert status_snapshots == [1, 0], f"Expected pending enter+leave broadcasts [1, 0], got {status_snapshots}"
+        assert tray_counts == [1, 0]
+    finally:
+        runtime.tasks.close()
+        runtime.event_bus.close()
+        runtime.updater.stop()
+
+
+def test_guarded_outside_pytest_sort_combined_flags_and_batch_cd_tracking(tmp_path: Path) -> None:
+    cfg, ws, outside = _make_cfg(tmp_path, mode="guarded_workspace")
+    sub = ws / "sub"
+    sub.mkdir()
+    policy = PolicyEngine(cfg.policy)
+
+    # Inside writable workspace: pytest & ruff remain frictionless via step 9
+    assert policy.evaluate("run_shell", {"command": "pytest -q", "cwd": str(ws)}).action == "allow"
+    assert policy.evaluate("run_shell", {"command": "ruff check src", "cwd": str(ws)}).action == "allow"
+
+    # Outside writable workspace: pytest & ruff --fix require approval (step 6 is strict!)
+    dec_out_pytest = policy.evaluate("run_shell", {"command": "pytest test_evil.py", "cwd": str(outside)})
+    assert dec_out_pytest.action == "approve"
+    assert dec_out_pytest.rule_id == "shell_outside_writable_root"
+    dec_out_ruff = policy.evaluate("run_shell", {"command": "ruff check --fix .", "cwd": str(outside)})
+    assert dec_out_ruff.action == "approve"
+    # Pure read-only outside workspace still allowed smoothly
+    assert policy.evaluate("run_shell", {"command": "ls", "cwd": str(outside)}).action == "allow"
+    assert policy.evaluate("run_shell", {"command": "git status", "cwd": str(outside)}).action == "allow"
+
+    # GNU sort combined short flags (-uo / -ro) blocked in strict_readonly and outside writable roots
+    policy.set_mode("strict_readonly")
+    assert policy.evaluate("run_shell", {"command": f"sort -uo {outside / 'p.txt'} a.txt"}).action == "deny"
+    assert policy.evaluate("run_shell", {"command": "sort -u a.txt"}).action == "allow"
+
+    # Batch commands CWD tracking in guarded_workspace
+    policy.set_mode("guarded_workspace")
+    dec_batch_escape = policy.evaluate(
+        "run_shell",
+        {"cwd": str(ws), "commands": [f'cd "{outside}"', "echo x > batch_step.txt"]},
+    )
+    assert dec_batch_escape.action == "approve"
+    assert dec_batch_escape.rule_id == "shell_outside_writable_root"
+
+    dec_batch_inside = policy.evaluate(
+        "run_shell",
+        {"cwd": str(ws), "commands": ["cd sub", "pytest -q"]},
+    )
+    assert dec_batch_inside.action == "allow"
+
+
+def test_file_patch_tolerates_unprefixed_blank_lines_in_multifile_diff(tmp_path: Path) -> None:
+    cfg, ws, _ = _make_cfg(tmp_path)
+    f1 = ws / "first.py"
+    f2 = ws / "second.py"
+    f1.write_text("a = 1\n\nb = 2\n", encoding="utf-8")
+    f2.write_text("x = 10\ny = 20\n", encoding="utf-8")
+
+    # Blank line between `a = 1` and `-b = 2` omits the leading space (`\n` instead of ` \n`)
+    patch_text = (
+        "--- a/first.py\n"
+        "+++ b/first.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " a = 1\n"
+        "\n"
+        "-b = 2\n"
+        "+b = 3\n"
+        "--- a/second.py\n"
+        "+++ b/second.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " x = 10\n"
+        "-y = 20\n"
+        "+y = 21\n"
+    )
+
+    parsed = parse_unified_diff_files(patch_text)
+    assert [(o, n) for o, n, _ in parsed] == [("first.py", "first.py"), ("second.py", "second.py")]
+
+    runtime = GuardRuntime(cfg)
+    toolset = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
+    try:
+        out = toolset._file_patch({"patch": patch_text, "cwd": str(ws)})
+        assert not out.is_error, out.data
+        assert f1.read_text(encoding="utf-8") == "a = 1\n\nb = 3\n"
+        assert f2.read_text(encoding="utf-8") == "x = 10\ny = 21\n"
+    finally:
+        toolset.close()
+        runtime.tasks.close()
+        runtime.event_bus.close()
+        runtime.updater.stop()

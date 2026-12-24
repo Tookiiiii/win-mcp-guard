@@ -347,6 +347,7 @@ class ApprovalManager:
         self._timeout_s = max(5, timeout_s)
         self._handler = handler
         self._on_pending_change = on_pending_change
+        self._pending_listeners: list[Callable[[int], None]] = []
         self._session_grants: set[tuple[str, str]] = set()
         self._lock = threading.RLock()
         self._pending_count = 0
@@ -361,6 +362,16 @@ class ApprovalManager:
     def set_pending_listener(self, listener: Callable[[int], None] | None) -> None:
         with self._lock:
             self._on_pending_change = listener
+
+    def add_pending_listener(self, listener: Callable[[int], None]) -> None:
+        with self._lock:
+            if listener not in self._pending_listeners:
+                self._pending_listeners.append(listener)
+
+    def remove_pending_listener(self, listener: Callable[[int], None]) -> None:
+        with self._lock:
+            if listener in self._pending_listeners:
+                self._pending_listeners.remove(listener)
 
     def clear_session_grants(self) -> None:
         with self._lock:
@@ -432,9 +443,15 @@ class ApprovalManager:
             self._pending_count = max(0, self._pending_count + delta)
             count = self._pending_count
             cb = self._on_pending_change
+            listeners = list(self._pending_listeners)
         if cb is not None:
             try:
                 cb(count)
+            except Exception:
+                pass
+        for listener in listeners:
+            try:
+                listener(count)
             except Exception:
                 pass
 

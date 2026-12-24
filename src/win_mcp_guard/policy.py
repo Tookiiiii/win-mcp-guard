@@ -185,7 +185,7 @@ def is_valid_python_binary_path(raw_path: str) -> bool:
     cleaned = str(raw_path or "").strip()
     if not cleaned:
         return False
-    name = Path(cleaned).name
+    name = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
     return bool(_PYTHON_BIN_NAME_RE.fullmatch(name))
 
 
@@ -216,6 +216,11 @@ def parse_unified_diff_files(
 
     for line in patch_text.splitlines(keepends=True):
         if active_hunk is not None and (rem_old > 0 or rem_new > 0):
+            if line in ("\n", "\r\n") and rem_old > 0 and rem_new > 0:
+                active_hunk.append(" " + line)
+                rem_old -= 1
+                rem_new -= 1
+                continue
             if line.startswith(" "):
                 active_hunk.append(line)
                 rem_old = max(0, rem_old - 1)
@@ -648,19 +653,50 @@ class PolicyEngine:
             return False
 
         if exe_stem == "sort":
-            # Block file-writing output flags (`sort -o out.txt`, `sort --output=...`, Windows `sort /o out.txt`)
-            if any(
-                a.casefold() in {"-o", "/o", "--output"}
-                or a.casefold().startswith(("--output=", "-o", "/o"))
-                for a in args
-            ):
-                return False
+            # Block file-writing output flags (`sort -o out`, `sort -uo out`, `sort --output=...`, Windows `sort /o out`)
+            for a in args:
+                al = a.casefold()
+                if al in {"-o", "/o", "--output"} or al.startswith(("--output=", "-o", "/o")):
+                    return False
+                if len(al) >= 2 and al[0] == "-" and al[1] != "-" and "o" in al[1:]:
+                    return False
 
         if exe_stem == "certutil":
             return any(a.casefold() == "-hashfile" for a in args)
 
         allowed = STRICT_READONLY_EXECUTABLES if strict else SAFE_READONLY_EXECUTABLES
         return exe_stem in allowed or exe in allowed
+
+    @staticmethod
+    def _extract_cd_target(command: str) -> str | None:
+        """Extract directory target from a single `cd` / `Set-Location` / `pushd` step for batch CWD tracking."""
+        stripped = command.strip()
+        if not stripped or _SHELL_CHAIN_OR_REDIR_RE.search(stripped):
+            return None
+        try:
+            tokens = shlex.split(stripped, posix=False)
+        except ValueError:
+            return None
+        if not tokens:
+            return None
+        verb = tokens[0].strip("\"'").casefold()
+        if verb not in {"cd", "chdir", "set-location", "sl", "pushd"}:
+            return None
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx].strip("\"'")
+            low = tok.casefold()
+            if low in {"/d", "-path", "-literalpath", "--"}:
+                idx += 1
+                continue
+            if low.startswith(("-path:", "-literalpath:")):
+                val = tok.split(":", 1)[1].strip("\"'")
+                return val or None
+            if tok.startswith("-") and tok != "-":
+                idx += 1
+                continue
+            return tok or None
+        return None
 
     def _extract_patch_paths(self, patch_text: str, cwd_path: Path) -> list[str]:
         found: list[str] = []
@@ -998,10 +1034,17 @@ class PolicyEngine:
             single_cmd = str(args.get("command") or "")
             if batch_cmds:
                 all_cmds = ([single_cmd] if single_cmd.strip() else []) + batch_cmds
-                decisions = [
-                    self._evaluate_shell(tool_name=tool_name, command=cmd, cwd=cwd, base=base)
-                    for cmd in all_cmds
-                ]
+                sim_cwd = cwd
+                decisions: list[PolicyDecision] = []
+                for cmd in all_cmds:
+                    decisions.append(
+                        self._evaluate_shell(tool_name=tool_name, command=cmd, cwd=sim_cwd, base=base)
+                    )
+                    cd_target = self._extract_cd_target(cmd)
+                    if cd_target:
+                        cur_base, _ = self.resolve_tool_paths(sim_cwd, base=base)
+                        next_lex, _ = self.resolve_tool_paths(cd_target, base=cur_base)
+                        sim_cwd = str(next_lex)
                 action_rank = {"allow": 0, "approve": 1, "deny": 2}
                 risk_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
                 strictest = max(
@@ -1456,12 +1499,13 @@ class PolicyEngine:
                     targets=(cwd,),
                 )
 
-        # 6. Safe whitelisted read-only command -> smooth UX
+        # 6. Safe whitelisted read-only command -> smooth UX (strict outside writable roots;
+        # dev test/lint tools inside writable_roots continue to pass cleanly at step 9).
         if (
             not is_interactive_input
             and self._mode == "guarded_workspace"
             and self._config.auto_allow_readonly_commands
-            and self._is_safe_readonly_command(command)
+            and self._is_safe_readonly_command(command, strict=True)
         ):
             return PolicyDecision(
                 action="allow",

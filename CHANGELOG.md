@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.2 (2026-12-24)
+
+### 双端实时审批推流与 3 项解析/边界收口
+
+- **Web 控制台实时审批条（`approval.py` / `proxy.py`）**：
+  - `ApprovalManager` 新增多播 `add_pending_listener()`，`GuardRuntime` 自动将其绑定至 `_notify_status()`；审批进入 pending 及离开 pending（无论通过 Web 控制台、桌面 Tk 弹窗还是超时）均即时通过 SSE 广播 `guard_status`，无需刷新即可自动弹出/消除 `#approvalTray`。
+- **跨平台 `python_bin` 路径校验（`policy.py`）**：
+  - `is_valid_python_binary_path()` 改为先统一归一化 `\\` 再取末段文件名，修复 Linux/macOS 环境下无法拆分 Windows 反斜杠路径的问题。
+- **Shell 策略细节收口（`policy.py`）**：
+  - `guarded_workspace` 模式下第 6 步只读直通改用 `strict=True`（工作区内 `pytest`/`ruff`/`mypy` 仍由第 9 步免弹窗放行，工作区外不再跳过目录审批）；
+  - 拦截 GNU `sort` 合并短选项写文件（如 `sort -uo out.txt`）；
+  - `run_shell(commands=[...])` 批量命令评估新增单次批次内 `cd` / `Set-Location` / `pushd` 目录追踪，阻止单批内 `cd` 出白名单后免审批写入（白名单内切换子目录仍保持免弹窗）。
+- **Unified Diff 空行容错（`policy.py`）**：
+  - `parse_unified_diff_files()` 在 hunk 内自动补齐模型手写 diff 漏掉前导空格的纯空行（`\n` / `\r\n`）并扣减行数计数，防止多文件补丁误吞后续 `--- a/...` 文件头。
+
 ## v0.9.1 (2026-12-24)
 
 ### 深度体检缺陷修复与零代价边界加固

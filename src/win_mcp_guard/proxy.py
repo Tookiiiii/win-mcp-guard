@@ -86,6 +86,7 @@ class GuardRuntime:
         self._exit_on_console_close = bool(config.server.exit_on_console_close)
         self._status_callbacks: list[Any] = []
         self._shutdown_callbacks: list[Any] = []
+        self.approval.add_pending_listener(lambda _n: self._notify_status())
         self.updater = UpdateManager(
             config,
             event_bus=self.event_bus,
