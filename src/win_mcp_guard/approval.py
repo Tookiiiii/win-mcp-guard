@@ -294,31 +294,67 @@ def show_tk_approval_dialog(
     )
 
 
-def _run_subprocess_dialog(req: ApprovalRequest) -> ApprovalResult:
-    """Spawn a clean single-purpose tkinter process so Tk thread rules are never violated."""
-    payload = json.dumps(asdict(req), ensure_ascii=False)
+def _run_subprocess_dialog(
+    req: ApprovalRequest,
+    cancel_event: threading.Event | None = None,
+) -> ApprovalResult:
+    """Spawn a clean single-purpose tkinter process so Tk thread rules are never violated.
+
+    Monitors `cancel_event` so resolving via Web Console or engaging Kill Switch immediately
+    terminates the standalone Tk dialog instead of leaving an orphan window open.
+    """
+    payload = json.dumps(asdict(req), ensure_ascii=False).encode("utf-8")
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, "-m", "win_mcp_guard.approval"],
-            input=payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=req.timeout_s + 10,
-            check=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-    except subprocess.TimeoutExpired:
-        return ApprovalResult(outcome="timeout", comment="Dialog process timed out (fail-closed)")
     except OSError as exc:
         return ApprovalResult(outcome="deny", comment=f"Failed to launch approval dialog: {exc}")
 
-    if proc.returncode != 0 or not proc.stdout.strip():
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            proc.stdin.close()
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + req.timeout_s + 10
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return ApprovalResult(outcome="deny", comment="Dialog cancelled externally", decided_by="cancelled")
+        if time.monotonic() >= deadline:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return ApprovalResult(outcome="timeout", comment="Dialog process timed out (fail-closed)")
+        time.sleep(0.1)
+
+    stdout_bytes = proc.stdout.read() if proc.stdout is not None else b""
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    if proc.returncode != 0 or not stdout_text.strip():
         return ApprovalResult(
             outcome="deny",
             comment=f"Approval dialog exited abnormally (code={proc.returncode})",
         )
     try:
-        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        parsed = json.loads(stdout_text.strip().splitlines()[-1])
         outcome = parsed.get("outcome", "deny")
         if outcome not in {"allow_once", "allow_session", "allow_dir_session", "deny", "timeout"}:
             outcome = "deny"
@@ -407,6 +443,30 @@ class ApprovalManager:
     def get_cancel_event(self, request_id: str) -> threading.Event | None:
         with self._lock:
             return self._pending_cancel_events.get(request_id)
+
+    def cancel_all_pending(self, reason: str = "Cancelled by Kill Switch") -> int:
+        """Immediately deny and cancel every in-flight approval request (used by Kill Switch)."""
+        with self._lock:
+            items = list(self._pending_entries.items())
+            cancel_evs = list(self._pending_cancel_events.values())
+        for ev in cancel_evs:
+            ev.set()
+        cancelled = 0
+        for _req_id, entry in items:
+            loop: asyncio.AbstractEventLoop = entry["loop"]
+            fut: asyncio.Future[ApprovalResult] = entry["external_future"]
+            res = ApprovalResult(outcome="deny", comment=reason, decided_by="kill_switch")
+
+            def _finish(f: asyncio.Future[ApprovalResult] = fut, r: ApprovalResult = res) -> None:
+                if not f.done():
+                    f.set_result(r)
+
+            try:
+                loop.call_soon_threadsafe(_finish)
+                cancelled += 1
+            except RuntimeError:
+                pass
+        return cancelled
 
     def resolve_pending(
         self,
@@ -508,7 +568,7 @@ class ApprovalManager:
             if custom_handler is not None:
                 handler_task = asyncio.create_task(custom_handler(req))
             else:
-                handler_task = asyncio.create_task(asyncio.to_thread(_run_subprocess_dialog, req))
+                handler_task = asyncio.create_task(asyncio.to_thread(_run_subprocess_dialog, req, cancel_ev))
 
             done, pending = await asyncio.wait(
                 {handler_task, external_fut},

@@ -692,7 +692,9 @@ class PersistentShell:
             ])
             if stop_on_error:
                 if persist_state:
-                    lines.append('if [ "$__wmg_rc" -ne 0 ]; then return "$__wmg_rc"; fi')
+                    lines.append(
+                        f'if [ "$__wmg_rc" -ne 0 ]; then pwd > {_shq(str(self._work_dir / "slot_cwd.txt"))}; return "$__wmg_rc"; fi'
+                    )
                 else:
                     lines.append('if [ "$__wmg_rc" -ne 0 ]; then exit "$__wmg_rc"; fi')
         if persist_state:

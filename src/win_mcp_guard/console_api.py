@@ -39,31 +39,36 @@ def _is_loopback_request(request: Request) -> bool:
         if request.headers.get(hdr):
             return False
 
-    # 2. Enforce localhost Host header (prevents DNS rebinding / tunnel domain access)
+    # 2. Enforce localhost Host header (fail-closed; prevents DNS rebinding / tunnel domain access)
     host_hdr = (request.headers.get("host") or "").strip().lower()
-    if host_hdr:
-        host_only = host_hdr
-        if host_only.startswith("["):
-            host_only = host_only.split("]", 1)[0] + "]"
-        elif ":" in host_only:
-            host_only = host_only.split(":", 1)[0]
-        if host_only not in _ALLOWED_HOSTS:
-            return False
+    if not host_hdr:
+        return False
+    host_only = host_hdr
+    if host_only.startswith("["):
+        host_only = host_only.split("]", 1)[0] + "]"
+    elif ":" in host_only:
+        host_only = host_only.split(":", 1)[0]
+    if host_only not in _ALLOWED_HOSTS:
+        return False
 
-    # 3. Verify direct loopback peer
+    # 3. Verify direct loopback peer (fail-closed)
     client_host = (request.client.host if request.client else "").strip().lower()
-    if client_host and client_host not in _ALLOWED_CLIENT_IPS:
+    if not client_host or client_host not in _ALLOWED_CLIENT_IPS:
         return False
 
     return True
 
 
+def _has_valid_local_header_token(request: Request, expected_token: str) -> bool:
+    hdr_val = (request.headers.get("x-guard-local-token") or "").strip()
+    return bool(hdr_val and secrets.compare_digest(hdr_val, expected_token))
+
+
 def _has_valid_local_token(request: Request, expected_token: str) -> bool:
+    if _has_valid_local_header_token(request, expected_token):
+        return True
     cookie_val = (request.cookies.get(_LOCAL_COOKIE_NAME) or "").strip()
     if cookie_val and secrets.compare_digest(cookie_val, expected_token):
-        return True
-    hdr_val = (request.headers.get("x-guard-local-token") or "").strip()
-    if hdr_val and secrets.compare_digest(hdr_val, expected_token):
         return True
     return False
 
@@ -157,6 +162,16 @@ def mount_console_routes(
             raise HTTPException(status_code=403, detail="Local console is restricted to localhost only.")
         if not _has_valid_local_token(request, runtime.local_ui_token):
             raise HTTPException(status_code=401, detail="Invalid or missing local console session.")
+        # Block cross-port simple CSRF (e.g. text/plain POST with SameSite=Strict cookie from another localhost port)
+        if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"} and not _has_valid_local_header_token(
+            request, runtime.local_ui_token
+        ):
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                raise HTTPException(
+                    status_code=415,
+                    detail="Cookie-authenticated state-changing requests require Content-Type: application/json.",
+                )
 
     def _resolve_mcp_url() -> str:
         if get_public_mcp_url is not None:

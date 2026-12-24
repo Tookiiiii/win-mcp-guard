@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.9.0](https://img.shields.io/badge/Version-v0.9.0-06B6D4)](CHANGELOG.md)
+[![Version v0.9.3](https://img.shields.io/badge/Version-v0.9.3-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)

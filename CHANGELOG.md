@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.9.3 (2026-12-24)
+
+### 深度安全闭环、办公解析增强、浏览器直通修复与工程收口
+
+- **P0 安全闭环（`policy.py` / `approval.py` / `proxy.py` / `mcp_server.py`）**：
+  - `strict_readonly` 补齐单 `&` 与 `<`/`<(` 拦截、禁止 `rg --pre`/`--pre-glob` 预处理器执行、拦截 `git` 连写 `-c...`、要求 `certutil` 首参数必须为 `-hashfile` 且不含下载/编解码子标志；
+  - `guarded_workspace` 批量 `commands=[...]` 中如遇带连接符或动态参数的 `cd`/`Set-Location`/`pushd`（如 `cd /outside && echo ok`），自动将后续步骤标记为不可信目录触发审批，堵住批内逃逸；
+  - **Kill Switch 与挂起审批竞态闭环**：`engage_kill_switch()` 立即调用 `ApprovalManager.cancel_all_pending()` 拒绝并关闭所有等待中的审批请求（含 headless `serve` 模式的 Tk 子进程即时终止），且 `mcp_server.py` 与 `proxy.py` 在 `request_approval()` 返回后二次校验 `runtime.is_killed`；
+  - `file_write` / `file_edit` 缺失非空 `path` 与 `file_delete` 保持一致，直接拒绝（`missing_write_path`）。
+- **办公解析 & 检索增强（`office_readers.py` / `everything.py`）**：
+  - Word `.docx` 解析（`python-docx` 与零依赖 OOXML 回退双路径）新增递归展开 `<w:sdt>` → `<w:sdtContent>` 内容控件，不再遗漏表单/模板/封面/目录文本与表格；
+  - `everything_search` 对相对 `path_prefix`（如 `"."` / `"src"`）先按当前会话/默认工作区解析为绝对路径，修复 Everything IPC 搜 0 条及回退扫描基准错位。
+- **浏览器直通与跨会话隔离（`browser_tools.py` / `mcp_server.py`）**：
+  - 浏览器默认视口改为自适应 `image.max_side`（默认 `1280×800`），彻底激活 JPEG 零重编码直通；
+  - 浏览器页按 `CURRENT_SESSION_ID` 隔离，避免多 MCP 会话共用默认 `"default"` Tab 互相覆写，并在 `DELETE /mcp` 时自动清理该会话打开的浏览器标签页。
+- **控制台、OAuth、脱敏与运维脚本收口**：
+  - `console_ui.py` 为审批卡片补充每秒前端实时倒计时定时器，并修复「清空已完成记录」按钮未刷新 `active_handoff_prompt`；
+  - `console_api.py` `_is_loopback_request` 对空 `Host`/`client.host` 改为 fail-closed，并为仅凭 Cookie 鉴权的写接口强制校验 `Content-Type: application/json`，封死同机跨端口 `text/plain` 简单 POST CSRF；
+  - `oauth.py` 的 `_write_atomic_bytes` 返回真实落盘结果（失败不再推进 `_persist_saved_gen`），POSIX 下为 `oauth_refresh.json` / `oauth_clients.json` 收敛 `0o600` 权限；
+  - `shell_pool.py` POSIX Bash 路径在 `stop_on_error` 提前 `return` 前先写回 `slot_cwd.txt`；`tools_builtin.py` 统一将 `"."` / `"./"` / `".\\"` 均视为保持当前 Shell 会话目录；
+  - `cli.py init` 在非源码空目录缺 `config.example.yaml` 时自动回退内置模板或默认配置生成（不再谎报 `Kept existing`）；
+  - `redactor.py` 扩充 `AWS_SECRET_ACCESS_KEY` / `DB_PASSWORD` / `password` / `passwd` 与非 JWT `Authorization: Bearer` 脱敏；
+  - `task_store.py` 将 `last_tool_call_mono` 初始值改为 `None`（消除刚开机 `< 400s` 容器偶发单调时钟重置问题）；
+  - `scripts/Start-WinMCPGuard.ps1` 与 `Stop-WinMCPGuard.ps1` 改为动态读取 `config.local.yaml` 中的 `listen_port`；`Install-WinMCPGuard.ps1` 去掉 `--depth 1` 浅克隆且 `updater.py` 对已有浅克隆自动 `--unshallow` 兜底；`proxy.py` 同步 `__version__` 并在 `lifespan` 关闭后台资源。
+
 ## v0.9.2 (2026-12-24)
 
 ### 双端实时审批推流与 3 项解析/边界收口

@@ -638,35 +638,45 @@ def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
         if header_lines:
             blocks.append(("meta", "[Header]\n" + "\n".join(header_lines)))
 
-        # Walk body elements in true document order
-        if hasattr(doc, "iter_inner_content"):
-            body_items = list(doc.iter_inner_content())
-        else:
-            body_items = []
-            for child in doc.element.body:
-                if child.tag == f"{_W_NS}p":
-                    body_items.append(DocxParagraph(child, doc))
-                elif child.tag == f"{_W_NS}tbl":
-                    body_items.append(DocxTable(child, doc))
+        # Walk body elements in true document order, recursively expanding <w:sdt> content controls
+        p_tag = f"{_W_NS}p"
+        tbl_tag = f"{_W_NS}tbl"
+        sdt_tag = f"{_W_NS}sdt"
+        sdt_content_tag = f"{_W_NS}sdtContent"
 
-        for item in body_items:
-            if isinstance(item, DocxParagraph):
+        def _iter_body_xml_nodes(container: Any) -> Any:
+            for child in container:
+                tag = getattr(child, "tag", "")
+                if tag == p_tag:
+                    yield ("p", child)
+                elif tag == tbl_tag:
+                    yield ("tbl", child)
+                elif tag == sdt_tag:
+                    sdt_content = child.find(sdt_content_tag)
+                    if sdt_content is not None:
+                        yield from _iter_body_xml_nodes(sdt_content)
+                elif tag == sdt_content_tag:
+                    yield from _iter_body_xml_nodes(child)
+
+        for kind, node in _iter_body_xml_nodes(doc.element.body):
+            if kind == "p":
+                item = DocxParagraph(node, doc)
                 txt = (item.text or "").strip()
                 if txt:
                     para_count += 1
                     blocks.append(("p", txt))
-                tb_lines = _extract_docx_textboxes_from_el(item._p)
+                tb_lines = _extract_docx_textboxes_from_el(node)
                 for tb in tb_lines:
                     para_count += 1
                     blocks.append(("p", tb))
-            elif isinstance(item, DocxTable):
+            elif kind == "tbl":
                 table_count += 1
                 if table_count > max_tables:
                     if not truncated:
                         truncated = True
                         blocks.append(("meta", f"... (truncated after {max_tables} tables)"))
                     continue
-                t_lines = _format_docx_table(item)
+                t_lines = _format_docx_table(DocxTable(node, doc))
                 if t_lines:
                     blocks.append(("tbl", "\n".join(t_lines)))
 
@@ -693,8 +703,24 @@ def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
                 raise ValueError("Missing w:body in word/document.xml")
             p_tag = f"{_W_NS}p"
             tbl_tag = f"{_W_NS}tbl"
-            for child in body:
-                if child.tag == p_tag:
+            sdt_tag = f"{_W_NS}sdt"
+            sdt_content_tag = f"{_W_NS}sdtContent"
+
+            def _iter_et_nodes(container: ET.Element) -> Any:
+                for child in container:
+                    if child.tag == p_tag:
+                        yield ("p", child)
+                    elif child.tag == tbl_tag:
+                        yield ("tbl", child)
+                    elif child.tag == sdt_tag:
+                        sc = child.find(sdt_content_tag)
+                        if sc is not None:
+                            yield from _iter_et_nodes(sc)
+                    elif child.tag == sdt_content_tag:
+                        yield from _iter_et_nodes(child)
+
+            for kind, child in _iter_et_nodes(body):
+                if kind == "p":
                     txt = _extract_docx_xml_para_text(child)
                     if txt:
                         para_count += 1
@@ -702,7 +728,7 @@ def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
                     for tb in _extract_docx_textboxes_from_el(child):
                         para_count += 1
                         blocks.append(("p", tb))
-                elif child.tag == tbl_tag:
+                elif kind == "tbl":
                     table_count += 1
                     if table_count > max_tables:
                         if not truncated:

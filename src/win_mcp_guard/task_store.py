@@ -188,7 +188,7 @@ class SessionContext:
     workspace: str = ""
     active_task_id: str | None = None
     unreported_tool_streak: int = 0
-    last_tool_call_mono: float = 0.0
+    last_tool_call_mono: float | None = None
     last_console_report_mono: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.time)
 
@@ -407,7 +407,7 @@ class TaskContinuityStore:
         self._pause_reason: str = ""
         self._paused_at: float | None = None
         self._unreported_tool_streak: int = 0
-        self._last_tool_call_mono: float = 0.0
+        self._last_tool_call_mono: float | None = None
         self._last_console_report_mono: float = time.monotonic()
         self._nudge_enabled: bool = bool(nudge_enabled)
         self._nudge_interval: int = max(1, int(nudge_interval))
@@ -1702,7 +1702,7 @@ class TaskContinuityStore:
                         sess.last_console_report_mono = now
                     sess.last_tool_call_mono = now
                     return None
-                if sess.last_tool_call_mono > 0 and (now - sess.last_tool_call_mono) >= self._nudge_idle_reset_s:
+                if sess.last_tool_call_mono is not None and (now - sess.last_tool_call_mono) >= self._nudge_idle_reset_s:
                     sess.unreported_tool_streak = 0
                     sess.last_console_report_mono = now
                 sess.last_tool_call_mono = now
@@ -1727,7 +1727,7 @@ class TaskContinuityStore:
                     self._last_console_report_mono = now
                 self._last_tool_call_mono = now
                 return None
-            if self._last_tool_call_mono > 0 and (now - self._last_tool_call_mono) >= self._nudge_idle_reset_s:
+            if self._last_tool_call_mono is not None and (now - self._last_tool_call_mono) >= self._nudge_idle_reset_s:
                 self._unreported_tool_streak = 0
                 self._last_console_report_mono = now
             self._last_tool_call_mono = now

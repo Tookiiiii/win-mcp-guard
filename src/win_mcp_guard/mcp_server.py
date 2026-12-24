@@ -673,6 +673,23 @@ def create_standalone_app(
                         decision=decision,
                         grant_dir_candidate=grant_dir,
                     )
+                    if runtime.is_killed:
+                        runtime.event_bus.emit(
+                            kind="kill_switch",
+                            tool=tool_name,
+                            outcome="denied",
+                            risk="critical",
+                            summary=f"Blocked post-approval execution of {tool_name} (Kill Switch active)",
+                            detail=runtime.kill_reason,
+                        )
+                        return (
+                            _mcp_tool_text_error(
+                                req_id,
+                                f"[WinMCP Guard KILLED] Kill Switch is active ({runtime.kill_reason}); "
+                                f"tool '{tool_name}' aborted.",
+                            ),
+                            session_id,
+                        )
                     if not approval_res.approved:
                         runtime.event_bus.emit(
                             kind="approval",
@@ -721,6 +738,14 @@ def create_standalone_app(
                         detail=decision.rule_id,
                     )
 
+                if runtime.is_killed:
+                    return (
+                        _mcp_tool_text_error(
+                            req_id,
+                            f"[WinMCP Guard KILLED] Kill Switch is active ({runtime.kill_reason}).",
+                        ),
+                        session_id,
+                    )
                 if not runtime.tool_enabled(tool_name):
                     return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
                 output = await tools.call(tool_name, arguments)
@@ -958,6 +983,7 @@ def create_standalone_app(
                 sessions.pop(sid, None)
             runtime.tasks.clear_session(sid)
             tools.clear_mcp_session(sid)
+            await tools.clear_mcp_browser_session(sid)
         return FastJSONResponse({"ok": True, "closed_session": sid})
 
     return app

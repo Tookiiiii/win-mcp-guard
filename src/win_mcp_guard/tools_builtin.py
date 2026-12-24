@@ -673,8 +673,8 @@ foreach ($__step in $__manifest.steps) {
         reset_session = bool(args.get("reset", False))
         mcp_sid = CURRENT_SESSION_ID.get()
 
-        # When continuing a persistent shell session, omit/bare "." means "keep the session's current directory"
-        if explicit_cwd_raw and not (session_name and explicit_cwd_raw == "."):
+        # When continuing a persistent shell session, omit/bare "." / "./" / ".\" means keep session cwd
+        if explicit_cwd_raw and not (session_name and explicit_cwd_raw in {".", "./", ".\\"}):
             cwd = self._resolve(explicit_cwd_raw)
             if not cwd.exists():
                 return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)

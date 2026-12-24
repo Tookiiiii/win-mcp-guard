@@ -248,19 +248,23 @@ class OAuthServer:
                     pass
 
     @staticmethod
-    def _write_atomic_bytes(target: Path, data: bytes) -> None:
+    def _write_atomic_bytes(target: Path, data: bytes) -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_bytes(data)
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp, 0o600)
             for attempt in range(5):
                 try:
                     os.replace(tmp, target)
-                    return
+                    return True
                 except PermissionError:
                     time.sleep(0.015 * (attempt + 1))
+            return False
         except OSError:
-            pass
+            return False
         finally:
             if tmp.exists():
                 try:
@@ -280,9 +284,9 @@ class OAuthServer:
                 for target, (gen, data) in batch:
                     if gen <= self._persist_saved_gen.get(target, 0):
                         continue
-                    self._write_atomic_bytes(target, data)
-                    self._persist_saved_gen[target] = gen
-                    written += 1
+                    if self._write_atomic_bytes(target, data):
+                        self._persist_saved_gen[target] = gen
+                        written += 1
         return written
 
     def _persist_worker_loop(self) -> None:

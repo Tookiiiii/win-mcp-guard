@@ -18,6 +18,7 @@ from typing import Any
 
 from .config import EverythingToolConfig
 from .policy import PolicyEngine
+from .tool_types import CURRENT_SESSION_WORKSPACE
 
 # Voidtools Everything IPC v2 constants (everything_ipc.h)
 EVERYTHING_IPC_WNDCLASS = "EVERYTHING_TASKBAR_NOTIFICATION"
@@ -548,17 +549,24 @@ class EverythingClient:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
 
+        # Resolve relative path_prefix (e.g. "." or "src") against session/default workspace
+        resolved_prefix: str | None = None
+        if path_prefix and path_prefix.strip():
+            session_ws = CURRENT_SESSION_WORKSPACE.get()
+            lex_p, _ = self._policy.resolve_tool_paths(path_prefix.strip(), base=session_ws)
+            resolved_prefix = str(lex_p)
+
         # Refuse scoped search directly inside a forbidden path
-        if path_prefix and self._policy.is_forbidden_path(path_prefix):
+        if resolved_prefix and self._policy.is_forbidden_path(resolved_prefix):
             return {
                 "ok": False,
                 "error": f"path_prefix is inside a WinMCP Guard forbidden zone: {path_prefix}",
             }
 
-        active_noise = _active_noise_dirs(query, path_prefix) if exclude_noise else ()
+        active_noise = _active_noise_dirs(query, resolved_prefix) if exclude_noise else ()
         query_str = _build_everything_query_string(
             query,
-            path_prefix=path_prefix,
+            path_prefix=resolved_prefix,
             extensions=extensions,
             files_only=files_only,
             folders_only=folders_only,
@@ -595,7 +603,7 @@ class EverythingClient:
             raw_items = self._scandir_fallback(
                 query,
                 max_results=max_results,
-                path_prefix=path_prefix,
+                path_prefix=resolved_prefix,
                 extensions=extensions,
                 regex=regex,
                 case_sensitive=case_sensitive,

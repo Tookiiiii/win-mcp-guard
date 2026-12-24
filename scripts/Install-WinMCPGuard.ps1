@@ -202,7 +202,7 @@ function Resolve-RepoRoot {
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if ($gitCmd) {
         Write-Host "    正在使用 Git 克隆 WinMCP Guard 到 $defaultDir ..." -ForegroundColor DarkCyan
-        & git clone --depth 1 "https://github.com/Tookiiiii/win-mcp-guard.git" $defaultDir
+        & git clone "https://github.com/Tookiiiii/win-mcp-guard.git" $defaultDir
         if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $defaultDir "pyproject.toml"))) {
             Write-Ok "源码克隆完成"
             return (Resolve-Path $defaultDir).Path

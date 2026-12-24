@@ -7,9 +7,14 @@ import re
 import time
 from typing import Any
 
-from .tool_types import ToolOutput, _encode_image_for_llm
+from .tool_types import CURRENT_SESSION_ID, ToolOutput, _encode_image_for_llm
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+
+
+def _scope_browser_key(owner_id: str | None, sid: str) -> str:
+    oid = (owner_id or "").strip()
+    return f"{oid}::{sid}" if oid else sid
 
 
 def _can_passthrough_jpeg(raw_shot: bytes, *, max_side: int) -> bool:
@@ -59,6 +64,17 @@ class BrowserToolsMixin:
             self._pw_browsers[headless] = browser
             return browser
 
+    def _default_viewport(self) -> dict[str, int]:
+        """Size browser viewport within image.max_side so default JPEG screenshots hit zero-reencode passthrough."""
+        icfg = getattr(self._tcfg, "image", None)
+        max_side = int(getattr(icfg, "max_side", 1280) or 1280)
+        width = min(1280, max_side) if max_side > 0 else 1280
+        width = max(800, width)
+        height = max(600, int(round(width * 0.625)))
+        if max_side > 0 and height > max_side:
+            height = max_side
+        return {"width": width, "height": height}
+
     async def _ensure_persistent_profile_context(self, profile_name: str, *, headless: bool = True) -> Any:
         if not _PROFILE_NAME_RE.fullmatch(profile_name):
             raise ValueError("profile must match ^[A-Za-z0-9._-]{1,48}$")
@@ -87,7 +103,7 @@ class BrowserToolsMixin:
             ctx = await mgr.chromium.launch_persistent_context(
                 user_data_dir=str(prof_root),
                 headless=headless,
-                viewport={"width": 1440, "height": 960},
+                viewport=self._default_viewport(),
             )
             self._pw_persistent_contexts[key] = ctx
             return ctx
@@ -97,11 +113,12 @@ class BrowserToolsMixin:
         if not url:
             return ToolOutput({"ok": False, "error": "url is required"}, is_error=True)
         sid = str(args.get("session_id") or "default")
+        page_key = _scope_browser_key(CURRENT_SESSION_ID.get(), sid)
         headless = bool(args.get("headless", True))
         wait_until = str(args.get("wait_until") or "domcontentloaded")
         profile = str(args.get("profile") or "").strip() or None
 
-        prev_page = self._pw_pages.get(sid)
+        prev_page = self._pw_pages.get(page_key)
         page = prev_page
         if page is not None:
             try:
@@ -115,7 +132,7 @@ class BrowserToolsMixin:
         if page is None or profile is not None:
             if profile is not None:
                 ctx = await self._ensure_persistent_profile_context(profile, headless=headless)
-                claimed_pages = {p for k, p in self._pw_pages.items() if k != sid}
+                claimed_pages = {p for k, p in self._pw_pages.items() if k != page_key}
                 if page is not None and page.context is ctx and not page.is_closed():
                     new_page = page
                 else:
@@ -132,9 +149,9 @@ class BrowserToolsMixin:
                     new_page = reusable if reusable is not None else await ctx.new_page()
             else:
                 browser = await self._ensure_browser(headless=headless)
-                ctx = await browser.new_context(viewport={"width": 1440, "height": 960})
+                ctx = await browser.new_context(viewport=self._default_viewport())
                 new_page = await ctx.new_page()
-            self._pw_pages[sid] = new_page
+            self._pw_pages[page_key] = new_page
             # Clean up any displaced ephemeral (non-persistent) context to prevent Chromium memory leaks
             if prev_page is not None and prev_page is not new_page:
                 with contextlib.suppress(Exception):
@@ -160,7 +177,7 @@ class BrowserToolsMixin:
     async def _browser_snapshot(self, args: dict[str, Any]) -> ToolOutput:
         self._pw_last_used = time.monotonic()
         sid = str(args.get("session_id") or "default")
-        page = self._pw_pages.get(sid)
+        page = self._pw_pages.get(_scope_browser_key(CURRENT_SESSION_ID.get(), sid))
         if page is None or page.is_closed():
             return ToolOutput(
                 {"ok": False, "error": f"No active browser session '{sid}' (call browser_open first)"},
@@ -261,7 +278,7 @@ class BrowserToolsMixin:
 
     async def _browser_act(self, args: dict[str, Any]) -> ToolOutput:
         sid = str(args.get("session_id") or "default")
-        page = self._pw_pages.get(sid)
+        page = self._pw_pages.get(_scope_browser_key(CURRENT_SESSION_ID.get(), sid))
         if page is None or page.is_closed():
             return ToolOutput({"ok": False, "error": f"No active browser session '{sid}'"}, is_error=True)
 
@@ -287,12 +304,8 @@ class BrowserToolsMixin:
 
         return ToolOutput({"ok": True, "session_id": sid, "action": action, "url": page.url, "title": await page.title()})
 
-    async def _browser_close(self, args: dict[str, Any]) -> ToolOutput:
-        sid = str(args.get("session_id") or "default")
-        if sid == "*":
-            await self.close_browsers()
-            return ToolOutput({"ok": True, "closed": "all"})
-        page = self._pw_pages.pop(sid, None)
+    async def _close_page_key(self, page_key: str) -> None:
+        page = self._pw_pages.pop(page_key, None)
         if page is not None and not page.is_closed():
             ctx = page.context
             is_persistent = ctx in self._pw_persistent_contexts.values()
@@ -306,6 +319,28 @@ class BrowserToolsMixin:
                             if v is ctx:
                                 self._pw_persistent_contexts.pop(k, None)
                     await ctx.close()
+
+    async def clear_mcp_browser_session(self, session_id: str | None) -> int:
+        """Close all browser tabs owned by a closed MCP session."""
+        oid = (session_id or "").strip()
+        if not oid:
+            return 0
+        prefix = f"{oid}::"
+        keys = [k for k in list(self._pw_pages) if k.startswith(prefix)]
+        for k in keys:
+            await self._close_page_key(k)
+        return len(keys)
+
+    async def _browser_close(self, args: dict[str, Any]) -> ToolOutput:
+        sid = str(args.get("session_id") or "default")
+        owner_id = CURRENT_SESSION_ID.get()
+        if sid == "*":
+            if owner_id:
+                await self.clear_mcp_browser_session(owner_id)
+            else:
+                await self.close_browsers()
+            return ToolOutput({"ok": True, "closed": "all"})
+        await self._close_page_key(_scope_browser_key(owner_id, sid))
         return ToolOutput({"ok": True, "closed": sid})
 
     def is_browser_idle(self, idle_seconds: float) -> bool:

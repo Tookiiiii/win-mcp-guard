@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import __version__
 from .approval import ApprovalManager
 from .config import GuardConfig, PolicyMode
 from .event_bus import EventBus
@@ -191,6 +192,7 @@ class GuardRuntime:
         with self._lock:
             self._kill_switch = True
             self._kill_reason = reason
+        self.approval.cancel_all_pending(f"Kill Switch engaged: {reason}")
         self.approval.clear_session_grants()
         self.policy.clear_session_writable_roots()
         self.tasks.flush()
@@ -386,8 +388,11 @@ def create_app(
         finally:
             if owns_client and app.state.client is not None:
                 await app.state.client.aclose()
+            runtime.updater.stop()
+            runtime.tasks.close()
+            runtime.event_bus.close()
 
-    app = FastAPI(title="WinMCP Guard", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="WinMCP Guard", version=__version__, lifespan=lifespan)
     app.state.runtime = runtime
     if http_client is not None:
         app.state.client = http_client
@@ -580,6 +585,19 @@ def create_app(
                 arguments=arguments,
                 decision=decision,
             )
+            if runtime.is_killed:
+                runtime.event_bus.emit(
+                    kind="kill_switch",
+                    tool=tool_name,
+                    outcome="denied",
+                    risk="critical",
+                    summary=f"Blocked post-approval execution of {tool_name} (Kill Switch active)",
+                    detail=runtime.kill_reason,
+                )
+                return None, _mcp_tool_error_rpc(
+                    req_id,
+                    f"[WinMCP Guard KILLED] Kill Switch is active ({runtime.kill_reason}); tool '{tool_name}' aborted.",
+                )
             if not approval_res.approved:
                 runtime.event_bus.emit(
                     kind="approval",

@@ -106,7 +106,8 @@ SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
 
 SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
 
-_SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|\||&&|\|\||;|\r|\n|`|\$\()")
+_SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|<<?|[&|;]|\r|\n|`|\$\()")
+_CD_COMMAND_MENTION_RE = re.compile(r"(?i)(?:^|[;&|]\s*)(?:cd|chdir|set-location|sl|pushd)\b")
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
 _PYTHON_BIN_NAME_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py|pythonw|pypy3?)(?:\.exe)?$", re.IGNORECASE)
 _PYTHON_SYSTEM_DANGER_RE = re.compile(
@@ -517,12 +518,11 @@ class PolicyEngine:
         if name_low in self._forbidden_filenames:
             return f"Filename is in forbidden list: {candidate.name}"
 
-        # 3. Single-segment forbidden names (compute parts once!)
+        # 3. Single-segment forbidden names (slash-normalized so Windows backslash paths match on POSIX too)
         if self._forbidden_segments_plain:
-            for part in candidate.parts:
-                p_low = part.casefold()
-                if p_low in self._forbidden_segments_plain:
-                    return f"Path matches forbidden segment: {p_low}"
+            for part in _norm_slash(cand_str).split("/"):
+                if part and part in self._forbidden_segments_plain:
+                    return f"Path matches forbidden segment: {part}"
 
         # 4. Multi-segment forbidden subpaths
         if self._forbidden_subpaths:
@@ -633,7 +633,13 @@ class PolicyEngine:
         if exe_stem == "git":
             if not args:
                 return True
-            if strict and any(a in {"-c", "--config-env"} or a.startswith("--config=") for a in args):
+            if strict and any(
+                a == "-c"
+                or (a.startswith("-c") and not a.startswith("--"))
+                or a == "--config-env"
+                or a.startswith("--config=")
+                for a in args
+            ):
                 return False
             sub = args[0].casefold()
             if sub in SAFE_GIT_READONLY_SUBCOMMANDS:
@@ -652,6 +658,15 @@ class PolicyEngine:
                 return True
             return False
 
+        if exe_stem == "rg":
+            # Block ripgrep preprocessor execution flags (`--pre <cmd>`, `--pre-glob`)
+            if any(
+                a.casefold() in {"--pre", "--pre-glob"}
+                or a.casefold().startswith(("--pre=", "--pre-glob="))
+                for a in args
+            ):
+                return False
+
         if exe_stem == "sort":
             # Block file-writing output flags (`sort -o out`, `sort -uo out`, `sort --output=...`, Windows `sort /o out`)
             for a in args:
@@ -662,7 +677,10 @@ class PolicyEngine:
                     return False
 
         if exe_stem == "certutil":
-            return any(a.casefold() == "-hashfile" for a in args)
+            if not args or args[0].casefold() != "-hashfile":
+                return False
+            dangerous_certutil = {"-urlcache", "-decode", "-decodehex", "-encode", "-split", "-f", "-config"}
+            return not any(a.casefold() in dangerous_certutil for a in args[1:])
 
         allowed = STRICT_READONLY_EXECUTABLES if strict else SAFE_READONLY_EXECUTABLES
         return exe_stem in allowed or exe in allowed
@@ -817,6 +835,15 @@ class PolicyEngine:
             for key in WRITE_PATH_TOOLS[tool_name]:
                 if key in args:
                     paths.extend(self._extract_path_list(args.get(key)))
+            paths = [p for p in paths if str(p).strip()]
+            if not paths:
+                return PolicyDecision(
+                    action="deny",
+                    risk="high",
+                    rule_id="missing_write_path",
+                    reason=f"{tool_name} requires an explicit non-empty target path.",
+                    summary=f"{tool_name}(<missing path>)",
+                )
             for raw in paths:
                 reason = self.forbidden_reason(raw, base=base)
                 if reason:
@@ -1035,16 +1062,27 @@ class PolicyEngine:
             if batch_cmds:
                 all_cmds = ([single_cmd] if single_cmd.strip() else []) + batch_cmds
                 sim_cwd = cwd
+                cwd_untrusted = False
                 decisions: list[PolicyDecision] = []
                 for cmd in all_cmds:
                     decisions.append(
-                        self._evaluate_shell(tool_name=tool_name, command=cmd, cwd=sim_cwd, base=base)
+                        self._evaluate_shell(
+                            tool_name=tool_name,
+                            command=cmd,
+                            cwd=sim_cwd,
+                            base=base,
+                            cwd_untrusted=cwd_untrusted,
+                        )
                     )
                     cd_target = self._extract_cd_target(cmd)
-                    if cd_target:
+                    if cd_target and not cwd_untrusted:
                         cur_base, _ = self.resolve_tool_paths(sim_cwd, base=base)
                         next_lex, _ = self.resolve_tool_paths(cd_target, base=cur_base)
                         sim_cwd = str(next_lex)
+                    elif _CD_COMMAND_MENTION_RE.search(cmd):
+                        # Chained or dynamic `cd` (e.g. `cd /outside && echo ok`): subsequent
+                        # batch steps cannot be assumed to stay inside writable_roots.
+                        cwd_untrusted = True
                 action_rank = {"allow": 0, "approve": 1, "deny": 2}
                 risk_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
                 strictest = max(
@@ -1404,6 +1442,7 @@ class PolicyEngine:
         cwd: str,
         is_interactive_input: bool = False,
         base: Path | None = None,
+        cwd_untrusted: bool = False,
     ) -> PolicyDecision:
         short_cmd = (command.strip().splitlines()[0][:100] if command.strip() else "<empty>")
 
@@ -1516,13 +1555,20 @@ class PolicyEngine:
                 targets=(cwd,),
             )
 
-        # 7. Outside writable roots -> require approval
-        if self._config.shell_outside_writable_requires_approval and not self.is_writable_path(cwd, base=base):
+        # 7. Outside writable roots (or untrusted chained cd in batch) -> require approval
+        if self._config.shell_outside_writable_requires_approval and (
+            cwd_untrusted or not self.is_writable_path(cwd, base=base)
+        ):
+            reason_msg = (
+                "Previous batch step changed directory via chained/dynamic cd; confirmation required."
+                if cwd_untrusted
+                else f"Shell execution outside writable_roots requires approval (cwd={cwd})."
+            )
             return PolicyDecision(
                 action="approve",
                 risk="high",
                 rule_id="shell_outside_writable_root",
-                reason=f"Shell execution outside writable_roots requires approval (cwd={cwd}).",
+                reason=reason_msg,
                 summary=f"{tool_name}: {short_cmd}",
                 targets=(cwd,),
             )

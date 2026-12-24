@@ -64,19 +64,24 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
     ),
     (
         "BEARER_OR_CF_TOKEN",
-        re.compile(r"(?i)(CLOUDFLARE_TUNNEL_TOKEN\s*[:=]\s*['\"]?)([A-Za-z0-9._=-]{20,})"),
-        ("cloudflare_tunnel_token",),
+        re.compile(
+            r"(?i)((?:CLOUDFLARE_TUNNEL_TOKEN\s*[:=]\s*['\"]?|Authorization\s*[:=]\s*['\"]?Bearer\s+))([A-Za-z0-9._~+/=-]{20,})"
+        ),
+        ("cloudflare_tunnel_token", "bearer "),
         True,
     ),
     (
         "KV_SECRET",
         re.compile(
-            r"(?i)((?:oauth_jwt_secret|oauth_admin_pin|client_secret|api_key|access_token|refresh_token|private_key)\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{6,})"
+            r"(?i)((?:oauth_jwt_secret|oauth_admin_pin|client_secret|aws_secret_access_key|secret_access_key|db_password|password|passwd|api_key|access_token|refresh_token|private_key)\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{6,})"
         ),
         (
             "oauth_jwt_secret",
             "oauth_admin_pin",
             "client_secret",
+            "secret_access_key",
+            "password",
+            "passwd",
             "api_key",
             "access_token",
             "refresh_token",
@@ -90,6 +95,11 @@ _SENSITIVE_KV_KEYS = frozenset({
     "oauth_jwt_secret",
     "oauth_admin_pin",
     "client_secret",
+    "aws_secret_access_key",
+    "secret_access_key",
+    "db_password",
+    "password",
+    "passwd",
     "api_key",
     "access_token",
     "refresh_token",

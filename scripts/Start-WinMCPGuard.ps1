@@ -16,7 +16,16 @@ if (-not (Test-Path $CfgPath)) {
     throw "Config file not found: $CfgPath (run win-mcp-guard init first)."
 }
 
-& (Join-Path $PSScriptRoot "Stop-WinMCPGuard.ps1") | Out-Null
+& (Join-Path $PSScriptRoot "Stop-WinMCPGuard.ps1") -Config $CfgPath | Out-Null
+
+# Read configured server.listen_port from YAML (fallback 8765)
+$ListenPort = 8765
+try {
+    $cfgRaw = Get-Content -Raw -Encoding UTF8 $CfgPath
+    if ($cfgRaw -match '(?m)^\s*listen_port\s*:\s*(\d+)') {
+        $ListenPort = [int]$Matches[1]
+    }
+} catch {}
 
 $LogsDir = Join-Path $RepoRoot "logs"
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
@@ -29,7 +38,7 @@ if ($Minimized) {
 }
 
 $Launcher = if (Test-Path $PyW) { $PyW } else { $Py }
-Write-Host "[WinMCP Guard] Launching Standalone MCP Bridge + System Tray Guardian..." -ForegroundColor Cyan
+Write-Host "[WinMCP Guard] Launching Standalone MCP Bridge + System Tray Guardian (port $ListenPort)..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $Launcher `
     -ArgumentList $ArgsList `
     -WorkingDirectory $RepoRoot `
@@ -43,7 +52,7 @@ $deadline = (Get-Date).AddSeconds(12)
 while ((Get-Date) -lt $deadline) {
     if ($proc.HasExited) { break }
     try {
-        $req = [System.Net.WebRequest]::Create("http://127.0.0.1:8765/healthz")
+        $req = [System.Net.WebRequest]::Create("http://127.0.0.1:$ListenPort/healthz")
         $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
         $req.Timeout = 1500
         $resp = $req.GetResponse()

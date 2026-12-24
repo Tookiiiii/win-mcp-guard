@@ -3111,11 +3111,40 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
       }
 
+      let approvalCountdownTimer = null;
+      let approvalSnapshotAtMs = 0;
+
+      function updateApprovalCountdowns() {
+        const tray = $("approvalTray");
+        if (!tray) return;
+        const nodes = tray.querySelectorAll(".approval-timer[data-base-remaining]");
+        if (!nodes.length) {
+          if (approvalCountdownTimer) {
+            clearInterval(approvalCountdownTimer);
+            approvalCountdownTimer = null;
+          }
+          return;
+        }
+        const elapsed = Math.floor((Date.now() - approvalSnapshotAtMs) / 1000);
+        nodes.forEach((node) => {
+          const base = Number(node.dataset.baseRemaining || 0);
+          const rem = Math.max(0, base - elapsed);
+          node.textContent = "倒计时 " + rem + "s";
+        });
+      }
+
       function renderApprovals() {
         const tray = $("approvalTray");
         const list = (state.guard && state.guard.pending_approvals) || [];
         setBannerVisible(tray, list.length > 0);
-        if (!list.length) return;
+        if (!list.length) {
+          if (approvalCountdownTimer) {
+            clearInterval(approvalCountdownTimer);
+            approvalCountdownTimer = null;
+          }
+          return;
+        }
+        approvalSnapshotAtMs = Date.now();
         tray.innerHTML = list.map((req) => {
           const dirBtn = req.grant_dir_candidate && req.risk !== "critical"
             ? '<button class="btn-secondary" data-apr-id="' + esc(req.request_id) + '" data-outcome="allow_dir_session" type="button">本会话放行目录</button>'
@@ -3126,7 +3155,7 @@ _CONSOLE_HTML = r"""<!doctype html>
             '<div class="approval-card">' +
               '<div class="approval-head">' +
                 '<div class="approval-title">待审批操作：' + esc(req.tool_name) + '</div>' +
-                '<div class="approval-timer">倒计时 ' + esc(req.remaining_s) + 's</div>' +
+                '<div class="approval-timer" data-base-remaining="' + esc(req.remaining_s) + '">倒计时 ' + esc(req.remaining_s) + 's</div>' +
               '</div>' +
               '<p class="approval-reason">' + esc(req.reason) + '</p>' +
               '<pre class="approval-code">' + esc(req.arguments_preview) + '</pre>' +
@@ -3138,6 +3167,9 @@ _CONSOLE_HTML = r"""<!doctype html>
             '</div>'
           );
         }).join("");
+        if (!approvalCountdownTimer) {
+          approvalCountdownTimer = setInterval(updateApprovalCountdowns, 1000);
+        }
       }
 
       function renderTaskSidebar() {
@@ -4093,6 +4125,7 @@ _CONSOLE_HTML = r"""<!doctype html>
           const res = await api("/api/local/tasks?status=completed", { method: "DELETE" });
           state.activeTask = res.active_task || null;
           state.tasks = res.tasks || [];
+          state.prompts.active_handoff_prompt = res.active_handoff_prompt || "";
           if (!state.activeTask) state.forceIdle = true;
           renderAll();
           toast(res.removed ? ("已清理 " + res.removed + " 条已完成任务") : "没有可清理的已完成任务");

@@ -654,7 +654,15 @@ class UpdateManager:
         old_py_hash = _file_sha256(self._repo_root / "pyproject.toml")
 
         self._set_progress(f"正在通过 Git 拉取 {target_tag}...")
-        fetch = self._run_git(["fetch", "origin", "--tags", "--prune"], timeout_s=60.0)
+        shallow_r = self._run_git(["rev-parse", "--is-shallow-repository"])
+        is_shallow = shallow_r.returncode == 0 and shallow_r.stdout.strip().lower() == "true"
+        fetch_args = ["fetch", "origin", "--tags", "--prune"]
+        if is_shallow:
+            fetch_args = ["fetch", "origin", "--unshallow", "--tags", "--prune"]
+        fetch = self._run_git(fetch_args, timeout_s=60.0)
+        if fetch.returncode != 0 and is_shallow:
+            # Fallback to normal fetch if remote/git rejects --unshallow
+            fetch = self._run_git(["fetch", "origin", "--tags", "--prune"], timeout_s=60.0)
         if fetch.returncode != 0:
             raise RuntimeError(f"git fetch 失败（请检查网络/系统代理）: {(fetch.stderr or fetch.stdout).strip()[:220]}")
 
