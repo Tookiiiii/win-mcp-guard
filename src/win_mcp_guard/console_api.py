@@ -17,6 +17,7 @@ from .approval import ApprovalOutcome
 from .brand_icon import get_brand_ico_bytes, get_brand_png_bytes
 from .config import PolicyMode
 from .event_bus import GuardEvent
+from .json_fast import FastJSONResponse, dumps_str as _dumps_json_str
 from .proxy import GuardRuntime
 
 _PROXY_FORBIDDEN_HEADERS = (
@@ -229,8 +230,9 @@ def mount_console_routes(
 
     @app.get("/favicon.ico")
     async def brand_favicon_ico():
+        ico_bytes = await asyncio.to_thread(get_brand_ico_bytes)
         return Response(
-            content=get_brand_ico_bytes(),
+            content=ico_bytes,
             media_type="image/x-icon",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -239,8 +241,9 @@ def mount_console_routes(
     async def brand_icon_png(request: Request):
         if not _is_loopback_request(request):
             raise HTTPException(status_code=403, detail="Local console asset only.")
+        png_bytes = await asyncio.to_thread(get_brand_png_bytes)
         return Response(
-            content=get_brand_png_bytes(),
+            content=png_bytes,
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -249,7 +252,7 @@ def mount_console_routes(
     async def console_web_manifest(request: Request):
         if not _is_loopback_request(request):
             raise HTTPException(status_code=403, detail="Local console asset only.")
-        return JSONResponse(
+        return FastJSONResponse(
             {
                 "name": "WinMCP Guard",
                 "short_name": "WinMCP Guard",
@@ -303,12 +306,13 @@ def mount_console_routes(
     @app.get("/api/local/state")
     async def api_local_state(request: Request):
         _require_local_api(request)
-        return JSONResponse(_build_full_state(), headers={"Cache-Control": "no-store"})
+        state = await asyncio.to_thread(_build_full_state)
+        return FastJSONResponse(state, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/local/tools")
     async def api_local_tools(request: Request):
         _require_local_api(request)
-        return JSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
+        return FastJSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/local/tools")
     async def api_update_tools(request: Request):
@@ -331,18 +335,56 @@ def mount_console_routes(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         runtime.event_bus.emit(kind="system", tool="tool_controls", outcome="info", risk="low",
                                summary=f"工具预设已切换为 {payload['profile']}，已清除单项覆写" if "profile" in payload else "工具开关已更新",
-                               detail=json.dumps(payload, ensure_ascii=False))
+                               detail=_dumps_json_str(payload))
         runtime._notify_status()
-        return JSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
+        return FastJSONResponse(_tools_snapshot(), headers={"Cache-Control": "no-store"})
+
+    # Shared SSE broadcast hub: serialize audit/status payloads ONCE and fan out to all console tabs
+    sse_subscribers_lock = threading.Lock()
+    sse_subscribers: list[Callable[[str, Any], None]] = []
+
+    def _broadcast_sse(event_name: str, payload: Any) -> None:
+        with sse_subscribers_lock:
+            subs = list(sse_subscribers)
+        if not subs:
+            return
+        for push_fn in subs:
+            push_fn(event_name, payload)
+
+    def _hub_on_guard_event(ev: GuardEvent) -> None:
+        with sse_subscribers_lock:
+            if not sse_subscribers:
+                return
+        frame = f"event: audit_event\ndata: {_dumps_json_str({'event': _serialize_event(ev), 'counts': _compute_counts()})}\n\n"
+        _broadcast_sse("_raw_frame", frame)
+
+    def _hub_on_task_change(msg: dict[str, Any]) -> None:
+        _broadcast_sse("task_dirty", {"change": msg.get("type")})
+
+    def _hub_on_status_change() -> None:
+        with sse_subscribers_lock:
+            if not sse_subscribers:
+                return
+        frame = f"event: guard_status\ndata: {_dumps_json_str({'guard': _build_guard_snapshot()})}\n\n"
+        _broadcast_sse("_raw_frame", frame)
+
+    def _hub_on_server_shutdown() -> None:
+        frame = f"event: server_shutdown\ndata: {_dumps_json_str({'reason': 'WinMCP Guard 正在停止服务'})}\n\n"
+        _broadcast_sse("_raw_shutdown", frame)
+
+    runtime.event_bus.subscribe(_hub_on_guard_event)
+    runtime.tasks.subscribe(_hub_on_task_change)
+    runtime.add_status_listener(_hub_on_status_change)
+    runtime.add_shutdown_listener(_hub_on_server_shutdown)
 
     @app.get("/api/local/events")
     async def api_local_events(request: Request):
         _require_local_api(request)
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=200)
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=200)
         closed = threading.Event()
 
-        def _push(event_name: str, payload: dict[str, Any]) -> None:
+        def _push(event_name: str, payload: Any) -> None:
             if closed.is_set():
                 return
 
@@ -364,9 +406,6 @@ def mount_console_routes(
             except RuntimeError:
                 pass
 
-        def _on_guard_event(ev: GuardEvent) -> None:
-            _push("audit_event", {"event": _serialize_event(ev), "counts": _compute_counts()})
-
         def _build_task_state_payload(change_type: str | None) -> dict[str, Any]:
             active_task = runtime.tasks.get_task()
             handoff = runtime.tasks.get_handoff_markdown() if active_task else ""
@@ -382,23 +421,11 @@ def mount_console_routes(
                 "is_custom_prompt": is_custom_prompt,
             }
 
-        def _on_task_change(msg: dict[str, Any]) -> None:
-            # Lightweight dirty notification; snapshot is coalesced (80ms) and built off the event loop
-            _push("task_dirty", {"change": msg.get("type")})
-
-        def _on_status_change() -> None:
-            _push("guard_status", {"guard": _build_guard_snapshot()})
-
-        def _on_server_shutdown() -> None:
-            _push("server_shutdown", {"reason": "WinMCP Guard 正在停止服务"})
-
         def _wake_disconnect_check() -> None:
             _push("_check_disconnect", {})
 
-        runtime.event_bus.subscribe(_on_guard_event)
-        runtime.tasks.subscribe(_on_task_change)
-        runtime.add_status_listener(_on_status_change)
-        runtime.add_shutdown_listener(_on_server_shutdown)
+        with sse_subscribers_lock:
+            sse_subscribers.append(_push)
 
         nonlocal active_sse_clients, connect_seq, ever_connected
         with lifecycle_lock:
@@ -413,7 +440,7 @@ def mount_console_routes(
             last_keepalive = time.monotonic()
             try:
                 hello_guard = await asyncio.to_thread(_build_guard_snapshot)
-                yield f"event: hello\ndata: {json.dumps({'guard': hello_guard}, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                yield f"event: hello\ndata: {_dumps_json_str({'guard': hello_guard})}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
@@ -421,9 +448,16 @@ def mount_console_routes(
                         ev_name, payload = await asyncio.wait_for(queue.get(), timeout=2.0)
                         if ev_name == "_check_disconnect":
                             continue
+                        if ev_name == "_raw_frame":
+                            yield payload
+                            last_keepalive = time.monotonic()
+                            continue
+                        if ev_name == "_raw_shutdown":
+                            yield payload
+                            break
                         if ev_name == "task_dirty":
                             last_change = payload.get("change")
-                            deferred: list[tuple[str, dict[str, Any]]] = []
+                            deferred: list[tuple[str, Any]] = []
                             deadline = time.monotonic() + 0.08
                             while True:
                                 remaining = deadline - time.monotonic()
@@ -439,22 +473,32 @@ def mount_console_routes(
                                     last_change = nxt_payload.get("change") or last_change
                                 else:
                                     deferred.append((nxt_name, nxt_payload))
-                                    if nxt_name == "server_shutdown":
+                                    if nxt_name in {"server_shutdown", "_raw_shutdown"}:
                                         break
-                            snap = await asyncio.to_thread(_build_task_state_payload, last_change)
-                            yield f"event: task_state\ndata: {json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                            snap_json = await asyncio.to_thread(
+                                lambda ch: _dumps_json_str(_build_task_state_payload(ch)),
+                                last_change,
+                            )
+                            yield f"event: task_state\ndata: {snap_json}\n\n"
                             last_keepalive = time.monotonic()
                             should_break = False
                             for def_name, def_payload in deferred:
-                                yield f"event: {def_name}\ndata: {json.dumps(def_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-                                last_keepalive = time.monotonic()
-                                if def_name == "server_shutdown":
+                                if def_name == "_raw_frame":
+                                    yield def_payload
+                                elif def_name == "_raw_shutdown":
+                                    yield def_payload
                                     should_break = True
                                     break
+                                else:
+                                    yield f"event: {def_name}\ndata: {_dumps_json_str(def_payload)}\n\n"
+                                    if def_name == "server_shutdown":
+                                        should_break = True
+                                        break
+                                last_keepalive = time.monotonic()
                             if should_break:
                                 break
                             continue
-                        yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                        yield f"event: {ev_name}\ndata: {_dumps_json_str(payload)}\n\n"
                         last_keepalive = time.monotonic()
                         if ev_name == "server_shutdown":
                             break
@@ -465,10 +509,9 @@ def mount_console_routes(
                             yield ": keepalive\n\n"
             finally:
                 closed.set()
-                runtime.event_bus.unsubscribe(_on_guard_event)
-                runtime.tasks.unsubscribe(_on_task_change)
-                runtime.remove_status_listener(_on_status_change)
-                runtime.remove_shutdown_listener(_on_server_shutdown)
+                with sse_subscribers_lock:
+                    if _push in sse_subscribers:
+                        sse_subscribers.remove(_push)
                 with lifecycle_lock:
                     if _wake_disconnect_check in active_stream_wakers:
                         active_stream_wakers.remove(_wake_disconnect_check)

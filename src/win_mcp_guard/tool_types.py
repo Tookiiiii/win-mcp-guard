@@ -1,15 +1,25 @@
 from __future__ import annotations
 
+import contextvars
 import io
 import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 _BLOCKED_ENV_EXACT = frozenset({"CLOUDFLARE_TUNNEL_TOKEN"})
 _BLOCKED_ENV_PREFIXES = ("WIN_MCP_GUARD_", "LOCAL_SHELL_MCP_", "DOCKER_")
 _CLEAN_ENV_CACHE: dict[str, str] | None = None
+
+# Request-scoped MCP session isolation (set by mcp_server, read by toolset/native_tools)
+CURRENT_SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "wmg_session_id", default=None
+)
+CURRENT_SESSION_WORKSPACE: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "wmg_session_workspace", default=None
+)
 
 
 @dataclass
@@ -21,7 +31,7 @@ class ToolOutput:
 
 def _hidden_subprocess_kwargs() -> dict[str, Any]:
     if sys.platform != "win32":
-        return {}
+        return {"start_new_session": True}
     kwargs: dict[str, Any] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     si_cls = getattr(subprocess, "STARTUPINFO", None)
     if si_cls is not None:

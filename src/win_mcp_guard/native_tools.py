@@ -19,6 +19,7 @@ from .everything import EverythingClient
 from .policy import PolicyEngine
 from .task_store import TaskContinuityStore
 from .tool_controls import ToolControls
+from .tool_types import CURRENT_SESSION_ID
 
 NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "everything_search": {
@@ -109,12 +110,17 @@ NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "task_context": {
         "name": "task_context",
-        "description": "Manage cross-chat task continuity: resume, checkpoint, complete, or list tasks.",
+        "description": "Manage cross-chat continuity and session isolation: resume, checkpoint, complete, list, or bind_workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["resume", "checkpoint", "complete", "list"], "default": "resume"},
+                "action": {
+                    "type": "string",
+                    "enum": ["resume", "checkpoint", "complete", "list", "bind_workspace"],
+                    "default": "resume",
+                },
                 "task_id": {"type": "string"},
+                "workspace": {"type": "string"},
                 "summary": {"type": "string"},
                 "next_action": {"type": "string"},
                 "limit": {"type": "integer", "default": 15},
@@ -369,17 +375,27 @@ class NativeToolsRegistry:
                 }
             return {"ok": True, "data": full_payload}
 
+        sid = CURRENT_SESSION_ID.get()
+
         if tool_name == "task_begin" and self._tasks is not None:
             title = str(args.get("title") or "").strip()
             if not title:
                 return {"ok": False, "error": "title is required"}
+            raw_ws = str(args.get("workspace") or "").strip()
+            resolved_ws = ""
+            if raw_ws:
+                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws)
+                if self._policy.is_forbidden_path(str(res_ws_path)):
+                    return {"ok": False, "error": f"Workspace path is forbidden: {res_ws_path}"}
+                resolved_ws = str(res_ws_path)
             task = self._tasks.begin_task(
                 title=title,
                 goal=str(args.get("goal") or ""),
                 steps=args.get("steps") if isinstance(args.get("steps"), list) else None,
-                workspace=str(args.get("workspace") or ""),
+                workspace=resolved_ws,
                 focus=str(args.get("focus") or ""),
                 task_id=str(args.get("task_id") or "") or None,
+                session_id=sid,
             )
             if self._event_bus is not None:
                 self._event_bus.emit(
@@ -394,6 +410,7 @@ class NativeToolsRegistry:
                 "ok": True,
                 "task_id": task["task_id"],
                 "title": task["title"],
+                "workspace": task["workspace"],
                 "focus": task["focus"],
                 "progress": task["progress"],
                 "steps": task["steps"],
@@ -418,6 +435,7 @@ class NativeToolsRegistry:
                 next_action=str(args["next_action"]) if "next_action" in args and args["next_action"] is not None else None,
                 kind=str(args.get("kind") or "progress"),
                 task_id=str(args.get("task_id") or "") or None,
+                session_id=sid,
             )
             report_text = str(args.get("report") or task.get("focus") or "")
             if self._event_bus is not None:
@@ -461,12 +479,30 @@ class NativeToolsRegistry:
             tid = str(args.get("task_id") or "") or None
             if action == "list":
                 limit = max(1, min(int(args.get("limit") or 15), 40))
-                return {"ok": True, "tasks": self._tasks.list_tasks(limit=limit)}
+                return {"ok": True, "tasks": self._tasks.list_tasks(limit=limit), "sessions": self._tasks.list_sessions()}
+            if action == "bind_workspace":
+                raw_ws = str(args.get("workspace") or "").strip()
+                target_sid = sid or "default"
+                if not raw_ws:
+                    self._tasks.bind_session_workspace(target_sid, "")
+                    return {
+                        "ok": True,
+                        "session_id": target_sid,
+                        "workspace": str(self._policy.default_workspace),
+                        "reset_to_default": True,
+                    }
+                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws)
+                if self._policy.is_forbidden_path(str(res_ws_path)):
+                    return {"ok": False, "error": f"Workspace path is forbidden: {res_ws_path}"}
+                if not res_ws_path.exists() or not res_ws_path.is_dir():
+                    return {"ok": False, "error": f"Workspace directory not found: {res_ws_path}"}
+                return self._tasks.bind_session_workspace(target_sid, res_ws_path)
             if action == "checkpoint":
                 res = self._tasks.checkpoint_task(
                     task_id=tid,
                     summary=str(args.get("summary") or ""),
                     next_action=str(args["next_action"]) if "next_action" in args and args["next_action"] is not None else None,
+                    session_id=sid,
                 )
                 if res.get("ok") and self._event_bus is not None:
                     t = res["task"]
@@ -480,7 +516,7 @@ class NativeToolsRegistry:
                     )
                 return res
             if action == "complete":
-                res = self._tasks.complete_task(task_id=tid, summary=str(args.get("summary") or ""))
+                res = self._tasks.complete_task(task_id=tid, summary=str(args.get("summary") or ""), session_id=sid)
                 if res.get("ok") and self._event_bus is not None:
                     t = res["task"]
                     self._event_bus.emit(
@@ -495,6 +531,7 @@ class NativeToolsRegistry:
             return self._tasks.get_resume_brief(
                 task_id=tid,
                 include_handoff=bool(args.get("include_handoff", False)),
+                session_id=sid,
             )
 
         if tool_name == "console_say" and self._tasks is not None:
@@ -502,7 +539,7 @@ class NativeToolsRegistry:
             if not message:
                 return {"ok": False, "error": "message is required"}
             tid = str(args.get("task_id") or "") or None
-            res = self._tasks.record_ai_reply(message, task_id=tid)
+            res = self._tasks.record_ai_reply(message, task_id=tid, session_id=sid)
             if self._event_bus is not None:
                 self._event_bus.emit(
                     kind="task",

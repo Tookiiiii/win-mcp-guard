@@ -6,6 +6,7 @@ import hmac
 import html as html_lib
 import json
 import math
+import os
 import secrets
 import threading
 import time
@@ -224,17 +225,48 @@ class OAuthServer:
                 except Exception:
                     pass
 
+    def _atomic_write_json_bg(self, target: Path, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+
+        def _write() -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_bytes(data)
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, target)
+                        return
+                    except PermissionError:
+                        time.sleep(0.015 * (attempt + 1))
+            except OSError:
+                pass
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        # Perform disk write off the event loop (with dedicated per-file serialization lock)
+        io_lock = getattr(self, "_io_lock", None)
+        if io_lock is None:
+            io_lock = threading.Lock()
+            self._io_lock = io_lock
+
+        def _serialized() -> None:
+            with io_lock:
+                _write()
+
+        threading.Thread(target=_serialized, name="wmg-oauth-persist", daemon=True).start()
+
     def _save_clients_locked(self) -> None:
         payload = {"clients": {cid: asdict(c) for cid, c in self._clients.items()}}
-        tmp = self._clients_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._clients_file)
+        self._atomic_write_json_bg(self._clients_file, payload)
 
     def _save_refresh_locked(self) -> None:
         payload = {"tokens": {t: asdict(r) for t, r in self._refresh_tokens.items()}}
-        tmp = self._refresh_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._refresh_file)
+        self._atomic_write_json_bg(self._refresh_file, payload)
 
     def _prune_locked(self) -> None:
         now = int(time.time())

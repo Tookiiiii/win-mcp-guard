@@ -5,8 +5,10 @@ import contextlib
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -15,13 +17,16 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from .json_fast import dumps_bytes as _dumps_json_bytes, loads as _loads_json
+
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024  # 2 MB cap per stream
 _SENTINEL_PREFIX = "__WMG_DONE__"
+_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 
 
 def _hidden_subprocess_kwargs() -> dict[str, Any]:
     if sys.platform != "win32":
-        return {}
+        return {"start_new_session": True}
     kwargs: dict[str, Any] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     si_cls = getattr(subprocess, "STARTUPINFO", None)
     if si_cls is not None:
@@ -51,7 +56,9 @@ def _terminate_pid_fallback(pid: int) -> None:
             pass
     else:
         with contextlib.suppress(OSError):
-            os.kill(pid, 9)
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _kill_pid_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
@@ -81,8 +88,11 @@ def _kill_pid_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
             _terminate_pid_fallback(pid)
     else:
         if pid > 0:
+            # Kill entire POSIX process group (prevents orphaned grandchild processes)
             with contextlib.suppress(OSError):
-                os.kill(pid, 9)
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
         if proc is not None and proc.poll() is None:
             with contextlib.suppress(Exception):
                 proc.kill()
@@ -130,6 +140,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Continue'
 $__utf8 = [System.Text.UTF8Encoding]::new($false)
 $__origDir = (Get-Location).Path
+$__maxCaptureBytes = 2097152
 
 while ($true) {
     $__rawLine = [Console]::In.ReadLine()
@@ -154,12 +165,17 @@ while ($true) {
     $__reqId = [string]$__req.id
     $__cwd = [string]$__req.cwd
     $__isolateEnv = [bool]$__req.isolate_env
+    $__persistState = [bool]$__req.persist_state
     $__stopOnErr = [bool]$__req.stop_on_error
     $__metaPath = [string]$__req.meta
     $__steps = @($__req.steps)
 
+    if ($__metaPath) {
+        [System.IO.File]::WriteAllText($__metaPath, "", $__utf8)
+    }
+
     $__envSnap = $null
-    if ($__isolateEnv) {
+    if ($__isolateEnv -and (-not $__persistState)) {
         $__envSnap = @{}
         foreach ($__e in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
             $__envSnap[[string]$__e.Key] = [string]$__e.Value
@@ -172,48 +188,75 @@ while ($true) {
             Set-Location -LiteralPath $__cwd
         }
 
-        # Run entire request (single command or multi-step batch) inside one isolated child scriptblock:
-        # - Single command uses `& $file` so `exit N` exits only the script file and still writes out/err/meta;
-        # - Multi-step batch uses `. $file` inside one child scriptblock so batch steps share variables & cwd,
-        #   while all local variables are automatically discarded when the batch completes.
         $__isSingle = ($__steps.Count -eq 1)
         $global:LASTEXITCODE = 0
-        $__overallCode = & {
-            param($__innerSteps, $__innerStopOnErr, $__innerMetaPath, $__innerUtf8, $__innerIsSingle)
+
+        if ($__persistState) {
+            # Named persistent shell session: dot-source steps directly in the session scope so
+            # variables, env vars, virtualenvs, and `Set-Location` survive across tool calls.
             $__lastCode = 0
-            foreach ($__step in $__innerSteps) {
+            foreach ($__step in $__steps) {
                 $__sw = [Diagnostics.Stopwatch]::StartNew()
                 $global:LASTEXITCODE = 0
                 $Error.Clear()
                 $__outLines = New-Object System.Collections.Generic.List[string]
                 $__errLines = New-Object System.Collections.Generic.List[string]
+                $__outBytes = 0
+                $__errBytes = 0
+                $__outTrunc = $false
+                $__errTrunc = $false
                 $__cmdOk = $true
                 $__threw = $false
                 $__hasPsErr = $false
                 try {
-                    if ($__innerIsSingle) {
-                        $__items = & ([string]$__step.file) *>&1
-                    } else {
-                        $__items = . ([string]$__step.file) *>&1
-                    }
+                    $__items = . ([string]$__step.file) *>&1
                     $__cmdOk = $?
                     if ($null -ne $__items) {
                         foreach ($__it in @($__items)) {
                             if ($__it -is [System.Management.Automation.ErrorRecord]) {
-                                $__errLines.Add($__it.ToString())
+                                $__s = $__it.ToString()
+                                if ($__errBytes -lt $__maxCaptureBytes) {
+                                    $__errLines.Add($__s)
+                                    $__errBytes += $__s.Length + 1
+                                } else {
+                                    $__errTrunc = $true
+                                }
                                 if ($__it.FullyQualifiedErrorId -notlike 'NativeCommandError*') {
                                     $__hasPsErr = $true
                                 }
                             } elseif ($__it -is [System.Management.Automation.WarningRecord]) {
-                                $__errLines.Add("WARNING: " + $__it.Message)
+                                $__s = "WARNING: " + $__it.Message
+                                if ($__errBytes -lt $__maxCaptureBytes) {
+                                    $__errLines.Add($__s)
+                                    $__errBytes += $__s.Length + 1
+                                } else {
+                                    $__errTrunc = $true
+                                }
                             } elseif ($__it -is [System.Management.Automation.InformationRecord]) {
                                 if ($null -ne $__it.MessageData) {
-                                    $__outLines.Add($__it.MessageData.ToString())
+                                    $__s = $__it.MessageData.ToString()
+                                    if ($__outBytes -lt $__maxCaptureBytes) {
+                                        $__outLines.Add($__s)
+                                        $__outBytes += $__s.Length + 1
+                                    } else {
+                                        $__outTrunc = $true
+                                    }
                                 }
                             } elseif ($__it -is [string]) {
-                                $__outLines.Add($__it)
+                                if ($__outBytes -lt $__maxCaptureBytes) {
+                                    $__outLines.Add($__it)
+                                    $__outBytes += $__it.Length + 1
+                                } else {
+                                    $__outTrunc = $true
+                                }
                             } elseif ($null -ne $__it) {
-                                $__outLines.Add((($__it | Out-String).TrimEnd("`r", "`n")))
+                                $__s = (($__it | Out-String).TrimEnd("`r", "`n"))
+                                if ($__outBytes -lt $__maxCaptureBytes) {
+                                    $__outLines.Add($__s)
+                                    $__outBytes += $__s.Length + 1
+                                } else {
+                                    $__outTrunc = $true
+                                }
                             }
                         }
                     }
@@ -223,7 +266,6 @@ while ($true) {
                     $__errLines.Add($_.ToString())
                 }
                 $__sw.Stop()
-
                 $__code = 0
                 if ($global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {
                     $__code = [int]$global:LASTEXITCODE
@@ -232,37 +274,157 @@ while ($true) {
                 }
                 $__ok = ($__code -eq 0)
                 $__lastCode = $__code
-
                 $__outPath = [string]$__step.out
                 $__errPath = [string]$__step.err
                 if ($__outLines.Count -gt 0) {
-                    [System.IO.File]::WriteAllText($__outPath, ($__outLines -join "`n") + "`n", $__innerUtf8)
+                    [System.IO.File]::WriteAllText($__outPath, ($__outLines -join "`n") + "`n", $__utf8)
                 } else {
-                    [System.IO.File]::WriteAllText($__outPath, "", $__innerUtf8)
+                    [System.IO.File]::WriteAllText($__outPath, "", $__utf8)
                 }
                 if ($__errLines.Count -gt 0) {
-                    [System.IO.File]::WriteAllText($__errPath, ($__errLines -join "`n") + "`n", $__innerUtf8)
+                    [System.IO.File]::WriteAllText($__errPath, ($__errLines -join "`n") + "`n", $__utf8)
                 } else {
-                    [System.IO.File]::WriteAllText($__errPath, "", $__innerUtf8)
+                    [System.IO.File]::WriteAllText($__errPath, "", $__utf8)
                 }
-
-                if ($__innerMetaPath) {
+                if ($__metaPath) {
                     $__entry = [ordered]@{
                         index = [int]$__step.index
                         ok = $__ok
                         exit_code = $__code
                         elapsed_ms = [Math]::Round($__sw.Elapsed.TotalMilliseconds, 2)
+                        truncated = ($__outTrunc -or $__errTrunc)
+                        cwd = (Get-Location).Path
                     }
                     $__jsonLine = ($__entry | ConvertTo-Json -Compress -Depth 3) + "`n"
-                    [System.IO.File]::AppendAllText($__innerMetaPath, $__jsonLine, $__innerUtf8)
+                    [System.IO.File]::AppendAllText($__metaPath, $__jsonLine, $__utf8)
                 }
-
-                if ((-not $__ok) -and $__innerStopOnErr) {
+                if ((-not $__ok) -and $__stopOnErr) {
                     break
                 }
             }
-            return $__lastCode
-        } $__steps $__stopOnErr $__metaPath $__utf8 $__isSingle
+            $__overallCode = $__lastCode
+        } else {
+            # Isolated pool request: run inside one child scriptblock so local vars are discarded afterward.
+            $__overallCode = & {
+                param($__innerSteps, $__innerStopOnErr, $__innerMetaPath, $__innerUtf8, $__innerIsSingle, $__capBytes)
+                $__lastCode = 0
+                foreach ($__step in $__innerSteps) {
+                    $__sw = [Diagnostics.Stopwatch]::StartNew()
+                    $global:LASTEXITCODE = 0
+                    $Error.Clear()
+                    $__outLines = New-Object System.Collections.Generic.List[string]
+                    $__errLines = New-Object System.Collections.Generic.List[string]
+                    $__outBytes = 0
+                    $__errBytes = 0
+                    $__outTrunc = $false
+                    $__errTrunc = $false
+                    $__cmdOk = $true
+                    $__threw = $false
+                    $__hasPsErr = $false
+                    try {
+                        if ($__innerIsSingle) {
+                            $__items = & ([string]$__step.file) *>&1
+                        } else {
+                            $__items = . ([string]$__step.file) *>&1
+                        }
+                        $__cmdOk = $?
+                        if ($null -ne $__items) {
+                            foreach ($__it in @($__items)) {
+                                if ($__it -is [System.Management.Automation.ErrorRecord]) {
+                                    $__s = $__it.ToString()
+                                    if ($__errBytes -lt $__capBytes) {
+                                        $__errLines.Add($__s)
+                                        $__errBytes += $__s.Length + 1
+                                    } else {
+                                        $__errTrunc = $true
+                                    }
+                                    if ($__it.FullyQualifiedErrorId -notlike 'NativeCommandError*') {
+                                        $__hasPsErr = $true
+                                    }
+                                } elseif ($__it -is [System.Management.Automation.WarningRecord]) {
+                                    $__s = "WARNING: " + $__it.Message
+                                    if ($__errBytes -lt $__capBytes) {
+                                        $__errLines.Add($__s)
+                                        $__errBytes += $__s.Length + 1
+                                    } else {
+                                        $__errTrunc = $true
+                                    }
+                                } elseif ($__it -is [System.Management.Automation.InformationRecord]) {
+                                    if ($null -ne $__it.MessageData) {
+                                        $__s = $__it.MessageData.ToString()
+                                        if ($__outBytes -lt $__capBytes) {
+                                            $__outLines.Add($__s)
+                                            $__outBytes += $__s.Length + 1
+                                        } else {
+                                            $__outTrunc = $true
+                                        }
+                                    }
+                                } elseif ($__it -is [string]) {
+                                    if ($__outBytes -lt $__capBytes) {
+                                        $__outLines.Add($__it)
+                                        $__outBytes += $__it.Length + 1
+                                    } else {
+                                        $__outTrunc = $true
+                                    }
+                                } elseif ($null -ne $__it) {
+                                    $__s = (($__it | Out-String).TrimEnd("`r", "`n"))
+                                    if ($__outBytes -lt $__capBytes) {
+                                        $__outLines.Add($__s)
+                                        $__outBytes += $__s.Length + 1
+                                    } else {
+                                        $__outTrunc = $true
+                                    }
+                                }
+                            }
+                        }
+                    } catch {
+                        $__threw = $true
+                        $__cmdOk = $false
+                        $__errLines.Add($_.ToString())
+                    }
+                    $__sw.Stop()
+
+                    $__code = 0
+                    if ($global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {
+                        $__code = [int]$global:LASTEXITCODE
+                    } elseif ($__threw -or (-not $__cmdOk) -or $__hasPsErr) {
+                        $__code = 1
+                    }
+                    $__ok = ($__code -eq 0)
+                    $__lastCode = $__code
+
+                    $__outPath = [string]$__step.out
+                    $__errPath = [string]$__step.err
+                    if ($__outLines.Count -gt 0) {
+                        [System.IO.File]::WriteAllText($__outPath, ($__outLines -join "`n") + "`n", $__innerUtf8)
+                    } else {
+                        [System.IO.File]::WriteAllText($__outPath, "", $__innerUtf8)
+                    }
+                    if ($__errLines.Count -gt 0) {
+                        [System.IO.File]::WriteAllText($__errPath, ($__errLines -join "`n") + "`n", $__innerUtf8)
+                    } else {
+                        [System.IO.File]::WriteAllText($__errPath, "", $__innerUtf8)
+                    }
+
+                    if ($__innerMetaPath) {
+                        $__entry = [ordered]@{
+                            index = [int]$__step.index
+                            ok = $__ok
+                            exit_code = $__code
+                            elapsed_ms = [Math]::Round($__sw.Elapsed.TotalMilliseconds, 2)
+                            truncated = ($__outTrunc -or $__errTrunc)
+                        }
+                        $__jsonLine = ($__entry | ConvertTo-Json -Compress -Depth 3) + "`n"
+                        [System.IO.File]::AppendAllText($__innerMetaPath, $__jsonLine, $__innerUtf8)
+                    }
+
+                    if ((-not $__ok) -and $__innerStopOnErr) {
+                        break
+                    }
+                }
+                return $__lastCode
+            } $__steps $__stopOnErr $__metaPath $__utf8 $__isSingle $__maxCaptureBytes
+        }
         if ($global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0 -and ($null -eq $__overallCode -or [int]$__overallCode -eq 0)) {
             $__overallCode = [int]$global:LASTEXITCODE
         }
@@ -274,20 +436,22 @@ while ($true) {
             } catch {}
         }
     } finally {
-        try {
-            Set-Location -LiteralPath $__origDir
-        } catch {}
-        if ($null -ne $__envSnap) {
-            $__curEnv = [System.Environment]::GetEnvironmentVariables()
-            foreach ($__k in @($__curEnv.Keys)) {
-                $__ks = [string]$__k
-                if (-not $__envSnap.ContainsKey($__ks)) {
-                    [System.Environment]::SetEnvironmentVariable($__ks, $null)
+        if (-not $__persistState) {
+            try {
+                Set-Location -LiteralPath $__origDir
+            } catch {}
+            if ($null -ne $__envSnap) {
+                $__curEnv = [System.Environment]::GetEnvironmentVariables()
+                foreach ($__k in @($__curEnv.Keys)) {
+                    $__ks = [string]$__k
+                    if (-not $__envSnap.ContainsKey($__ks)) {
+                        [System.Environment]::SetEnvironmentVariable($__ks, $null)
+                    }
                 }
-            }
-            foreach ($__kv in $__envSnap.GetEnumerator()) {
-                if ([System.Environment]::GetEnvironmentVariable($__kv.Key) -ne $__kv.Value) {
-                    [System.Environment]::SetEnvironmentVariable($__kv.Key, $__kv.Value)
+                foreach ($__kv in $__envSnap.GetEnumerator()) {
+                    if ([System.Environment]::GetEnvironmentVariable($__kv.Key) -ne $__kv.Value) {
+                        [System.Environment]::SetEnvironmentVariable($__kv.Key, $__kv.Value)
+                    }
                 }
             }
         }
@@ -308,23 +472,27 @@ while ($true) {
 
 _BASH_RUNNER_SCRIPT = r"""#!/usr/bin/env bash
 set +e
-while IFS= read -r req_file; do
-    if [ -z "$req_file" ]; then
+while IFS= read -r line; do
+    if [ -z "$line" ]; then
         continue
     fi
-    if [ "$req_file" = "__WMG_EXIT__" ]; then
+    if [ "$line" = "__WMG_EXIT__" ]; then
         break
     fi
+    # Protocol: "<mode> <req_id> <req_file>" where mode is "I" (isolated subshell) or "P" (persistent session)
+    read -r mode req_id req_file <<< "$line"
     if [ ! -f "$req_file" ]; then
         continue
     fi
-    # Execute request script inside a subshell so variables/cwd/env/exit are isolated across requests
-    # while staying shared across steps within the same batch request.
-    (
+    if [ "$mode" = "P" ]; then
         source "$req_file"
-    )
-    overall_rc=$?
-    req_id=$(head -n 1 "$req_file" | sed 's/^# WMG_ID=//')
+        overall_rc=$?
+    else
+        (
+            source "$req_file"
+        )
+        overall_rc=$?
+    fi
     printf "\n__WMG_DONE__ %s %d\n" "$req_id" "$overall_rc"
 done
 """
@@ -340,16 +508,22 @@ class PersistentShell:
         env: dict[str, str],
         prefer_pwsh: bool = True,
         max_commands: int = 200,
+        persistent_state: bool = False,
     ):
         self._work_dir = work_dir
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._max_commands = max(1, int(max_commands))
+        self._persistent_state = bool(persistent_state)
         self._commands_run = 0
         self._healthy = True
         self._closed = False
         self._lock = threading.Lock()
         self._line_q: queue.Queue[str | None] = queue.Queue()
         self._stray_stderr: list[bytes] = []
+        self.created_at = time.monotonic()
+        self.last_used = self.created_at
+        self.in_use = False
+        self.current_cwd: str = ""
 
         self._is_win = sys.platform == "win32"
         cmd_prefix = resolve_shell_executable(prefer_pwsh=prefer_pwsh)
@@ -361,6 +535,10 @@ class PersistentShell:
             self._runner_path = self._work_dir / "runner.sh"
             self._runner_path.write_bytes(_BASH_RUNNER_SCRIPT.encode("utf-8"))
             full_cmd = [*cmd_prefix, str(self._runner_path)]
+
+        # Reusable slot scratch paths (avoids per-command file creation/unlink + Defender new-.ps1 scans)
+        self._meta_slot = self._work_dir / "slot_meta.jsonl"
+        self._req_slot = self._work_dir / "slot_req.sh"
 
         self._proc = subprocess.Popen(
             full_cmd,
@@ -381,7 +559,7 @@ class PersistentShell:
     def healthy(self) -> bool:
         if not self._healthy or self._closed:
             return False
-        if self._commands_run >= self._max_commands:
+        if not self._persistent_state and self._commands_run >= self._max_commands:
             return False
         return self._proc.poll() is None
 
@@ -477,22 +655,24 @@ class PersistentShell:
     def _write_bash_request_script(
         self,
         *,
-        req_id: str,
-        cwd: Path,
+        cwd: Path | None,
         steps: list[dict[str, Any]],
         meta_path: Path,
         stop_on_error: bool,
+        persist_state: bool,
     ) -> Path:
-        req_script = self._work_dir / f"req_{req_id}.sh"
-
         def _shq(val: str) -> str:
             return "'" + val.replace("'", "'\"'\"'") + "'"
 
         lines = [
-            f"# WMG_ID={req_id}",
-            f"cd {_shq(str(cwd))} || exit 1",
+            f": > {_shq(str(meta_path))}",
             "__wmg_last_rc=0",
         ]
+        if cwd is not None:
+            if persist_state:
+                lines.append(f"cd {_shq(str(cwd))} || return 1")
+            else:
+                lines.append(f"cd {_shq(str(cwd))} || exit 1")
         for st in steps:
             idx = int(st["index"])
             sf = _shq(str(st["file"]))
@@ -500,10 +680,10 @@ class PersistentShell:
             ef = _shq(str(st["err"]))
             mf = _shq(str(meta_path))
             lines.extend([
-                f"__wmg_t0=$(date +%s%3N 2>/dev/null || echo 0)",
+                "__wmg_t0=$(date +%s%3N 2>/dev/null || echo 0)",
                 f"source {sf} >{of} 2>{ef}",
                 "__wmg_rc=$?",
-                f"__wmg_t1=$(date +%s%3N 2>/dev/null || echo 0)",
+                "__wmg_t1=$(date +%s%3N 2>/dev/null || echo 0)",
                 "__wmg_ms=0",
                 'if [ "$__wmg_t1" -ge "$__wmg_t0" ] 2>/dev/null; then __wmg_ms=$((__wmg_t1 - __wmg_t0)); fi',
                 '__wmg_ok=false; if [ "$__wmg_rc" -eq 0 ]; then __wmg_ok=true; fi',
@@ -511,21 +691,30 @@ class PersistentShell:
                 "__wmg_last_rc=$__wmg_rc",
             ])
             if stop_on_error:
-                lines.append('if [ "$__wmg_rc" -ne 0 ]; then exit "$__wmg_rc"; fi')
-        lines.append('exit "$__wmg_last_rc"')
-        req_script.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-        return req_script
+                if persist_state:
+                    lines.append('if [ "$__wmg_rc" -ne 0 ]; then return "$__wmg_rc"; fi')
+                else:
+                    lines.append('if [ "$__wmg_rc" -ne 0 ]; then exit "$__wmg_rc"; fi')
+        if persist_state:
+            lines.append(f'pwd > {_shq(str(self._work_dir / "slot_cwd.txt"))}')
+            lines.append('return "$__wmg_last_rc"')
+        else:
+            lines.append('exit "$__wmg_last_rc"')
+        self._req_slot.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+        return self._req_slot
 
     def run_steps(
         self,
         commands: list[str],
         *,
-        cwd: Path,
+        cwd: Path | None,
         timeout_s: int,
         stop_on_error: bool = True,
         isolate_env: bool = True,
+        persist_state: bool | None = None,
     ) -> dict[str, Any]:
         """Execute 1 or more commands in one request inside this persistent shell."""
+        use_persist = self._persistent_state if persist_state is None else bool(persist_state)
         with self._lock:
             if not self.healthy or self._proc.stdin is None:
                 raise RuntimeError("PersistentShell is not healthy")
@@ -533,20 +722,23 @@ class PersistentShell:
             self._flush_stale_lines()
             self._stray_stderr.clear()
             req_id = secrets.token_hex(8)
-            meta_path = self._work_dir / f"meta_{req_id}.jsonl"
-            temp_files: list[Path] = [meta_path]
+            meta_path = self._meta_slot
+            # Truncate reusable meta file before execution
+            meta_path.write_bytes(b"")
             steps_spec: list[dict[str, Any]] = []
 
             for idx, cmd in enumerate(commands, 1):
                 ext = ".ps1" if self._is_win else ".sh"
-                cmd_file = self._work_dir / f"cmd_{req_id}_{idx:02d}{ext}"
-                out_file = self._work_dir / f"out_{req_id}_{idx:02d}.txt"
-                err_file = self._work_dir / f"err_{req_id}_{idx:02d}.txt"
+                cmd_file = self._work_dir / f"slot_{idx:02d}{ext}"
+                out_file = self._work_dir / f"slot_{idx:02d}.out"
+                err_file = self._work_dir / f"slot_{idx:02d}.err"
                 if self._is_win:
                     cmd_file.write_bytes(codecs.BOM_UTF8 + cmd.encode("utf-8"))
                 else:
                     cmd_file.write_bytes((cmd + "\n").encode("utf-8"))
-                temp_files.extend([cmd_file, out_file, err_file])
+                # Clear prior step output so aborted runs never read stale output
+                out_file.write_bytes(b"")
+                err_file.write_bytes(b"")
                 steps_spec.append({
                     "index": idx,
                     "command": cmd,
@@ -555,127 +747,137 @@ class PersistentShell:
                     "err": str(err_file),
                 })
 
-            try:
-                if self._is_win:
-                    payload = {
-                        "id": req_id,
-                        "cwd": str(cwd),
-                        "isolate_env": bool(isolate_env),
-                        "stop_on_error": bool(stop_on_error),
-                        "meta": str(meta_path),
-                        "steps": [
-                            {"index": s["index"], "file": s["file"], "out": s["out"], "err": s["err"]}
-                            for s in steps_spec
-                        ],
-                    }
-                    wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                else:
-                    req_script = self._write_bash_request_script(
-                        req_id=req_id,
-                        cwd=cwd,
-                        steps=steps_spec,
-                        meta_path=meta_path,
-                        stop_on_error=stop_on_error,
-                    )
-                    temp_files.append(req_script)
-                    wire = (str(req_script) + "\n").encode("utf-8")
-
-                try:
-                    self._proc.stdin.write(wire)
-                    self._proc.stdin.flush()
-                except OSError as exc:
-                    self._healthy = False
-                    raise RuntimeError(f"Failed to write to persistent shell stdin: {exc}") from exc
-
-                overall_code, timed_out, stray_out = self._wait_for_sentinel(req_id, timeout_s=timeout_s)
-                if not timed_out and self._healthy:
-                    self._commands_run += len(commands)
-                    if self._commands_run >= self._max_commands:
-                        self._healthy = False
-
-                # Parse per-step metadata written by runner
-                meta_by_idx: dict[int, dict[str, Any]] = {}
-                if meta_path.exists():
-                    for ln in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                        ln = ln.strip()
-                        if not ln:
-                            continue
-                        try:
-                            item = json.loads(ln)
-                            meta_by_idx[int(item["index"])] = item
-                        except Exception:
-                            continue
-
-                step_results: list[dict[str, Any]] = []
-                any_truncated = False
-                for st in steps_spec:
-                    idx = int(st["index"])
-                    if idx not in meta_by_idx:
-                        continue
-                    m = meta_by_idx[idx]
-                    out_b, t_out = _read_tail_bytes(Path(st["out"]))
-                    err_b, t_err = _read_tail_bytes(Path(st["err"]))
-                    if t_out or t_err:
-                        any_truncated = True
-                    step_results.append({
-                        "index": idx,
-                        "command": st["command"],
-                        "ok": bool(m.get("ok")),
-                        "exit_code": int(m.get("exit_code", 0)),
-                        "elapsed_ms": float(m.get("elapsed_ms", 0.0)),
-                        "stdout_bytes": out_b,
-                        "stderr_bytes": err_b,
-                        "truncated": t_out or t_err,
-                    })
-
-                # Handle interrupted/timed-out/hard-exited step that didn't flush its meta line
-                if len(step_results) < len(steps_spec) and (
-                    timed_out
-                    or (overall_code not in (0, None) and (not step_results or step_results[-1]["ok"]))
-                ):
-                    next_idx = len(step_results) + 1
-                    st = steps_spec[next_idx - 1]
-                    out_b, t_out = _read_tail_bytes(Path(st["out"]))
-                    err_b, t_err = _read_tail_bytes(Path(st["err"]))
-                    if not out_b and stray_out:
-                        out_b = "".join(stray_out).encode("utf-8", errors="replace")
-                    if not err_b and self._stray_stderr:
-                        err_b = b"".join(self._stray_stderr)
-                    if t_out or t_err:
-                        any_truncated = True
-                    ec = overall_code if overall_code not in (0, None) else (None if timed_out else 1)
-                    step_results.append({
-                        "index": next_idx,
-                        "command": st["command"],
-                        "ok": False,
-                        "exit_code": ec,
-                        "elapsed_ms": 0.0,
-                        "stdout_bytes": out_b,
-                        "stderr_bytes": err_b,
-                        "truncated": t_out or t_err,
-                    })
-                elif len(step_results) == 1 and not step_results[0]["stdout_bytes"] and stray_out:
-                    # Fallback if a command wrote directly to raw console stdout bypassing PowerShell stream
-                    step_results[0]["stdout_bytes"] = "".join(stray_out).encode("utf-8", errors="replace")
-
-                return {
-                    "overall_exit_code": overall_code,
-                    "timed_out": timed_out,
-                    "truncated": any_truncated,
-                    "steps": step_results,
+            if self._is_win:
+                payload = {
+                    "id": req_id,
+                    "cwd": str(cwd) if cwd is not None else "",
+                    "isolate_env": bool(isolate_env) and (not use_persist),
+                    "persist_state": use_persist,
+                    "stop_on_error": bool(stop_on_error),
+                    "meta": str(meta_path),
+                    "steps": [
+                        {"index": s["index"], "file": s["file"], "out": s["out"], "err": s["err"]}
+                        for s in steps_spec
+                    ],
                 }
-            finally:
-                for p in temp_files:
+                wire = _dumps_json_bytes(payload) + b"\n"
+            else:
+                req_script = self._write_bash_request_script(
+                    cwd=cwd,
+                    steps=steps_spec,
+                    meta_path=meta_path,
+                    stop_on_error=stop_on_error,
+                    persist_state=use_persist,
+                )
+                mode_flag = "P" if use_persist else "I"
+                wire = f"{mode_flag} {req_id} {req_script}\n".encode("utf-8")
+
+            try:
+                self._proc.stdin.write(wire)
+                self._proc.stdin.flush()
+            except OSError as exc:
+                self._healthy = False
+                raise RuntimeError(f"Failed to write to persistent shell stdin: {exc}") from exc
+
+            overall_code, timed_out, stray_out = self._wait_for_sentinel(req_id, timeout_s=timeout_s)
+            self.last_used = time.monotonic()
+            if not timed_out and self._healthy:
+                self._commands_run += len(commands)
+                if not use_persist and self._commands_run >= self._max_commands:
+                    self._healthy = False
+
+            # Parse per-step metadata written by runner
+            meta_by_idx: dict[int, dict[str, Any]] = {}
+            if meta_path.exists():
+                for ln in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        item = _loads_json(ln)
+                        meta_by_idx[int(item["index"])] = item
+                        if item.get("cwd"):
+                            self.current_cwd = str(item["cwd"])
+                    except Exception:
+                        continue
+
+            if use_persist and not self._is_win:
+                cwd_file = self._work_dir / "slot_cwd.txt"
+                if cwd_file.exists():
                     with contextlib.suppress(OSError):
-                        p.unlink(missing_ok=True)
+                        val = cwd_file.read_text(encoding="utf-8", errors="replace").strip()
+                        if val:
+                            self.current_cwd = val
+
+            step_results: list[dict[str, Any]] = []
+            any_truncated = False
+            for st in steps_spec:
+                idx = int(st["index"])
+                if idx not in meta_by_idx:
+                    continue
+                m = meta_by_idx[idx]
+                out_b, t_out = _read_tail_bytes(Path(st["out"]))
+                err_b, t_err = _read_tail_bytes(Path(st["err"]))
+                step_trunc = bool(m.get("truncated")) or t_out or t_err
+                if step_trunc:
+                    any_truncated = True
+                step_results.append({
+                    "index": idx,
+                    "command": st["command"],
+                    "ok": bool(m.get("ok")),
+                    "exit_code": int(m.get("exit_code", 0)),
+                    "elapsed_ms": float(m.get("elapsed_ms", 0.0)),
+                    "stdout_bytes": out_b,
+                    "stderr_bytes": err_b,
+                    "truncated": step_trunc,
+                })
+
+            # Handle interrupted/timed-out/hard-exited step that didn't flush its meta line
+            if len(step_results) < len(steps_spec) and (
+                timed_out
+                or (overall_code not in (0, None) and (not step_results or step_results[-1]["ok"]))
+            ):
+                next_idx = len(step_results) + 1
+                st = steps_spec[next_idx - 1]
+                out_b, t_out = _read_tail_bytes(Path(st["out"]))
+                err_b, t_err = _read_tail_bytes(Path(st["err"]))
+                if not out_b and stray_out:
+                    out_b = "".join(stray_out).encode("utf-8", errors="replace")
+                if not err_b and self._stray_stderr:
+                    err_b = b"".join(self._stray_stderr)
+                if t_out or t_err:
+                    any_truncated = True
+                ec = overall_code if overall_code not in (0, None) else (None if timed_out else 1)
+                step_results.append({
+                    "index": next_idx,
+                    "command": st["command"],
+                    "ok": False,
+                    "exit_code": ec,
+                    "elapsed_ms": 0.0,
+                    "stdout_bytes": out_b,
+                    "stderr_bytes": err_b,
+                    "truncated": t_out or t_err,
+                })
+            elif len(step_results) == 1 and not step_results[0]["stdout_bytes"] and stray_out:
+                # Fallback if a command wrote directly to raw console stdout bypassing PowerShell stream
+                step_results[0]["stdout_bytes"] = "".join(stray_out).encode("utf-8", errors="replace")
+
+            return {
+                "overall_exit_code": overall_code,
+                "timed_out": timed_out,
+                "truncated": any_truncated,
+                "cwd": self.current_cwd or (str(cwd) if cwd is not None else ""),
+                "steps": step_results,
+            }
 
     def run(
         self,
         script: str,
         *,
-        cwd: Path,
+        cwd: Path | None,
         timeout_s: int,
         isolate_env: bool = True,
+        persist_state: bool | None = None,
     ) -> tuple[int | None, bytes, bytes, bool, bool]:
         """Same 5-tuple signature as tools_builtin._run_captured_process."""
         res = self.run_steps(
@@ -684,6 +886,7 @@ class PersistentShell:
             timeout_s=timeout_s,
             stop_on_error=True,
             isolate_env=isolate_env,
+            persist_state=persist_state,
         )
         steps = res["steps"]
         if steps:
@@ -721,7 +924,7 @@ class PersistentShell:
 
 
 class ShellPool:
-    """Thread-safe pool of warm PersistentShell workers with lazy startup and auto-replenishment."""
+    """Thread-safe pool of warm PersistentShell workers + named stateful shell sessions."""
 
     def __init__(
         self,
@@ -732,6 +935,8 @@ class ShellPool:
         prefer_pwsh: bool = True,
         max_commands_per_shell: int = 200,
         isolate_env: bool = True,
+        max_named_sessions: int = 6,
+        session_idle_timeout_s: float = 900.0,
     ):
         self._root_dir = state_dir / "shell_pool"
         self._env_factory = env_factory
@@ -740,28 +945,58 @@ class ShellPool:
         self._prefer_pwsh = bool(prefer_pwsh)
         self._max_commands = max(10, int(max_commands_per_shell))
         self._isolate_env = bool(isolate_env)
+        self._max_named_sessions = max(1, min(int(max_named_sessions), 16))
+        self._session_idle_timeout_s = max(30.0, float(session_idle_timeout_s))
 
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._idle: deque[PersistentShell] = deque()
         self._active: set[PersistentShell] = set()
+        self._spawning = 0
         self._closed = False
         self._replenishing = 0
 
-    def _spawn(self) -> PersistentShell:
+        # Named stateful shell sessions (env/cwd/vars persist across calls like run_python sessions)
+        self._sessions_lock = threading.Lock()
+        self._named_sessions: dict[str, PersistentShell] = {}
+        self._named_locks: dict[str, threading.Lock] = {}
+        self._reaper_stop = threading.Event()
+        self._reaper = threading.Thread(target=self._reap_loop, name="wmg-sh-reaper", daemon=True)
+        self._reaper.start()
+
+    def _spawn(self, *, persistent_state: bool = False, tag: str = "sh") -> PersistentShell:
         self._root_dir.mkdir(parents=True, exist_ok=True)
-        sh_dir = self._root_dir / f"sh_{secrets.token_hex(4)}"
+        sh_dir = self._root_dir / f"{tag}_{secrets.token_hex(4)}"
         return PersistentShell(
             sh_dir,
             env=self._env_factory(),
             prefer_pwsh=self._prefer_pwsh,
             max_commands=self._max_commands,
+            persistent_state=persistent_state,
         )
+
+    def _reap_loop(self) -> None:
+        while not self._reaper_stop.wait(timeout=30.0):
+            if self._closed:
+                break
+            now = time.monotonic()
+            to_close: list[PersistentShell] = []
+            with self._sessions_lock:
+                for name, sh in list(self._named_sessions.items()):
+                    if sh.in_use:
+                        continue
+                    if (not sh.healthy) or ((now - sh.last_used) >= self._session_idle_timeout_s):
+                        self._named_sessions.pop(name, None)
+                        to_close.append(sh)
+            for sh in to_close:
+                with contextlib.suppress(Exception):
+                    sh.close()
 
     def _maybe_replenish_async(self) -> None:
         with self._lock:
             if self._closed:
                 return
-            current = len(self._idle) + len(self._active) + self._replenishing
+            current = len(self._idle) + len(self._active) + self._spawning + self._replenishing
             if len(self._idle) >= self._size or current >= self._size:
                 return
             self._replenishing += 1
@@ -770,12 +1005,13 @@ class ShellPool:
             shell: PersistentShell | None = None
             try:
                 shell = self._spawn()
-                with self._lock:
+                with self._cond:
                     if self._closed or len(self._idle) >= self._size:
                         to_close = shell
                         shell = None
                     else:
                         self._idle.append(shell)
+                        self._cond.notify()
                         to_close = None
                         shell = None
                 if to_close is not None:
@@ -784,39 +1020,61 @@ class ShellPool:
                 if shell is not None:
                     shell.close()
             finally:
-                with self._lock:
+                with self._cond:
                     self._replenishing = max(0, self._replenishing - 1)
+                    self._cond.notify_all()
 
         threading.Thread(target=_worker, name="wmg-shell-replenish", daemon=True).start()
 
-    def acquire(self) -> PersistentShell:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("ShellPool is closed")
-            while self._idle:
-                sh = self._idle.popleft()
-                if sh.healthy:
-                    self._active.add(sh)
-                    return sh
-                # Discard dead/expired idle shell outside lock
-                threading.Thread(target=sh.close, daemon=True).start()
+    def acquire(self, *, timeout_s: float = 30.0) -> PersistentShell:
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        with self._cond:
+            while True:
+                if self._closed:
+                    raise RuntimeError("ShellPool is closed")
+                while self._idle:
+                    sh = self._idle.popleft()
+                    if sh.healthy:
+                        self._active.add(sh)
+                        return sh
+                    threading.Thread(target=sh.close, daemon=True).start()
 
-        sh = self._spawn()
-        with self._lock:
+                total_live = len(self._active) + self._spawning
+                if total_live < self._max_total:
+                    self._spawning += 1
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"ShellPool exhausted (max_total={self._max_total})")
+                self._cond.wait(timeout=min(remaining, 0.5))
+
+        try:
+            sh = self._spawn()
+        except Exception:
+            with self._cond:
+                self._spawning = max(0, self._spawning - 1)
+                self._cond.notify()
+            raise
+
+        with self._cond:
+            self._spawning = max(0, self._spawning - 1)
             if self._closed:
                 sh.close()
+                self._cond.notify_all()
                 raise RuntimeError("ShellPool is closed")
             self._active.add(sh)
         return sh
 
     def release(self, sh: PersistentShell, *, healthy: bool | None = None) -> None:
         keep = False
-        with self._lock:
+        with self._cond:
             self._active.discard(sh)
             is_ok = (sh.healthy if healthy is None else (healthy and sh.healthy))
             if not self._closed and is_ok and len(self._idle) < self._size:
                 self._idle.append(sh)
                 keep = True
+            self._cond.notify()
         if not keep:
             sh.close()
             self._maybe_replenish_async()
@@ -828,7 +1086,7 @@ class ShellPool:
         cwd: Path,
         timeout_s: int,
     ) -> tuple[int | None, bytes, bytes, bool, bool]:
-        sh = self.acquire()
+        sh = self.acquire(timeout_s=timeout_s)
         ok = False
         try:
             res = sh.run(script, cwd=cwd, timeout_s=timeout_s, isolate_env=self._isolate_env)
@@ -845,7 +1103,7 @@ class ShellPool:
         timeout_s: int,
         stop_on_error: bool = True,
     ) -> dict[str, Any]:
-        sh = self.acquire()
+        sh = self.acquire(timeout_s=timeout_s)
         ok = False
         try:
             res = sh.run_steps(
@@ -860,24 +1118,139 @@ class ShellPool:
         finally:
             self.release(sh, healthy=ok)
 
+    # ---------- Named Persistent Shell Sessions ----------
+
+    @staticmethod
+    def validate_session_name(name: str) -> str:
+        clean = (name or "").strip()
+        if not _SESSION_NAME_RE.fullmatch(clean):
+            raise ValueError("session must match ^[A-Za-z0-9._-]{1,48}$")
+        return clean
+
+    def list_sessions(self) -> list[str]:
+        with self._sessions_lock:
+            return [name for name, sh in self._named_sessions.items() if sh.healthy]
+
+    def run_session_steps(
+        self,
+        session_name: str,
+        commands: list[str],
+        *,
+        cwd: Path | None,
+        initial_cwd: Path | None = None,
+        timeout_s: int,
+        stop_on_error: bool = True,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Execute command(s) inside a named persistent shell session (keeps cwd, env vars, and venvs)."""
+        sname = self.validate_session_name(session_name)
+        with self._sessions_lock:
+            if self._closed:
+                raise RuntimeError("ShellPool is closed")
+            slock = self._named_locks.get(sname)
+            if slock is None:
+                slock = threading.Lock()
+                self._named_locks[sname] = slock
+
+        with slock:
+            restarted = False
+            evicted: PersistentShell | None = None
+            old_sh: PersistentShell | None = None
+            with self._sessions_lock:
+                if self._closed:
+                    raise RuntimeError("ShellPool is closed")
+                existing = self._named_sessions.get(sname)
+                if existing is not None and (reset or not existing.healthy):
+                    old_sh = self._named_sessions.pop(sname, None)
+                    existing = None
+                    restarted = True
+
+                if existing is None:
+                    if len(self._named_sessions) >= self._max_named_sessions:
+                        idle_candidates = [
+                            (k, s) for k, s in self._named_sessions.items() if not s.in_use
+                        ]
+                        if not idle_candidates:
+                            raise RuntimeError(
+                                f"All {self._max_named_sessions} named shell sessions are busy; retry shortly."
+                            )
+                        victim_name, evicted = min(idle_candidates, key=lambda kv: kv[1].last_used)
+                        self._named_sessions.pop(victim_name, None)
+
+            if old_sh is not None:
+                with contextlib.suppress(Exception):
+                    old_sh.close()
+            if evicted is not None:
+                with contextlib.suppress(Exception):
+                    evicted.close()
+
+            with self._sessions_lock:
+                sh = self._named_sessions.get(sname)
+            if sh is None:
+                sh = self._spawn(persistent_state=True, tag=f"sess_{sname[:12]}")
+                restarted = True
+                effective_cwd = cwd or initial_cwd
+                with self._sessions_lock:
+                    if self._closed:
+                        sh.close()
+                        raise RuntimeError("ShellPool is closed")
+                    self._named_sessions[sname] = sh
+            else:
+                # Only force cd on existing persistent session if caller passed an explicit cwd!
+                effective_cwd = cwd
+
+            sh.in_use = True
+            try:
+                res = sh.run_steps(
+                    commands,
+                    cwd=effective_cwd,
+                    timeout_s=timeout_s,
+                    stop_on_error=stop_on_error,
+                    isolate_env=False,
+                    persist_state=True,
+                )
+            finally:
+                sh.in_use = False
+                if not sh.healthy:
+                    with self._sessions_lock:
+                        if self._named_sessions.get(sname) is sh:
+                            self._named_sessions.pop(sname, None)
+                    with contextlib.suppress(Exception):
+                        sh.close()
+
+            res["session"] = sname
+            res["session_restarted"] = restarted
+            res["shell_sessions"] = self.list_sessions()
+            return res
+
     def reset(self) -> int:
-        """Kill all running and idle shell workers (e.g. Kill Switch) while keeping pool reusable."""
-        with self._lock:
+        """Kill all running/idle pooled workers and named sessions while keeping pool reusable."""
+        with self._cond:
             shells = list(self._idle) + list(self._active)
             self._idle.clear()
             self._active.clear()
-        for sh in shells:
+            self._cond.notify_all()
+        with self._sessions_lock:
+            named = list(self._named_sessions.values())
+            self._named_sessions.clear()
+        all_shells = [*shells, *named]
+        for sh in all_shells:
             with contextlib.suppress(Exception):
                 sh.close()
-        return len(shells)
+        return len(all_shells)
 
     def close(self) -> None:
-        with self._lock:
+        self._reaper_stop.set()
+        with self._cond:
             self._closed = True
             shells = list(self._idle) + list(self._active)
             self._idle.clear()
             self._active.clear()
-        for sh in shells:
+            self._cond.notify_all()
+        with self._sessions_lock:
+            named = list(self._named_sessions.values())
+            self._named_sessions.clear()
+        for sh in [*shells, *named]:
             with contextlib.suppress(Exception):
                 sh.close()
         with contextlib.suppress(OSError):

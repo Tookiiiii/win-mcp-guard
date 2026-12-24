@@ -13,15 +13,22 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from . import __version__
 from .console_api import mount_console_routes
 from .console_ui import render_console_html
+from .json_fast import (
+    FastJSONResponse,
+    dumps_bytes as _dumps_json_bytes,
+    dumps_str as _dumps_json_str,
+    loads as _loads_json,
+)
 from .oauth import OAuthServer
 from .policy import PolicyDecision
 from .proxy import GuardRuntime, create_app as create_proxy_app
 from .tool_controls import call_name
+from .tool_types import CURRENT_SESSION_ID, CURRENT_SESSION_WORKSPACE
 from .tokens import estimate_tokens
 from .tools_builtin import BuiltinToolset, ToolOutput
 
@@ -226,6 +233,7 @@ def _format_tool_output(
     *,
     runtime: GuardRuntime,
     tool_name: str,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     # 1. Scrub secrets WITHOUT truncating yet, so full scrubbed content can be spilled to disk intact
     scrubbed_data, rep = runtime.redactor.scrub_json(output.data, truncate=False)
@@ -240,7 +248,7 @@ def _format_tool_output(
         )
 
     # Inject live whisper steering notes from the local desktop console (if any)
-    pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name)
+    pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name, session_id=session_id)
     if pending_notes:
         if isinstance(scrubbed_data, dict):
             scrubbed_data = {
@@ -260,7 +268,11 @@ def _format_tool_output(
         )
 
     # If a large write was allowed through while a reply-required console message is waiting, remind AI immediately
-    unreplied_chat = runtime.tasks.peek_unreplied_reply_notes() if runtime.tool_enabled("console_say") else []
+    unreplied_chat = (
+        runtime.tasks.peek_unreplied_reply_notes(session_id=session_id)
+        if runtime.tool_enabled("console_say")
+        else []
+    )
     if unreplied_chat and tool_name not in {"console_say", "task_report"} and isinstance(scrubbed_data, dict):
         scrubbed_data = {
             "_console_reply_needed_next": {
@@ -270,13 +282,13 @@ def _format_tool_output(
             **scrubbed_data,
         }
 
-    # Gently nudge a silent AI every 4 consecutive execution calls to report/speak to the console
-    nudge = runtime.tasks.should_nudge_reporting(tool_name)
+    # Gently nudge a silent AI every N consecutive execution calls (isolated per session)
+    nudge = runtime.tasks.should_nudge_reporting(tool_name, session_id=session_id)
     if nudge and isinstance(scrubbed_data, dict):
         scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
 
-    # Always emit compact JSON (saves tokens and avoids redundant pretty-printing pass)
-    text_body = json.dumps(scrubbed_data, ensure_ascii=False, separators=(",", ":"))
+    # Always emit compact JSON via orjson when available (saves tokens and avoids slow stdlib pass)
+    text_body = _dumps_json_str(scrubbed_data)
 
     # 2. Spill FULL untruncated (but secret-scrubbed) oversized output to disk BEFORE creating compact preview
     inline_limit = runtime.config.redactor.inline_spillover_chars
@@ -300,6 +312,7 @@ def _format_tool_output(
             source_truncated=_detect_source_truncated(scrubbed_data),
             strategy=strategy,
             raw_data=scrubbed_data,
+            session_id=session_id,
         )
         if spill_path is not None:
             text_body = spilled_preview
@@ -335,6 +348,25 @@ def _format_tool_output(
         })
 
     return _rpc_result(req_id, {"content": content, "isError": output.is_error})
+
+
+def _format_tool_output_bytes(
+    req_id: Any,
+    output: ToolOutput,
+    *,
+    runtime: GuardRuntime,
+    tool_name: str,
+    session_id: str | None = None,
+) -> bytes:
+    """Format and serialize JSON-RPC tool response in one worker pass (zero event-loop JSON overhead)."""
+    rpc_dict = _format_tool_output(
+        req_id,
+        output,
+        runtime=runtime,
+        tool_name=tool_name,
+        session_id=session_id,
+    )
+    return _dumps_json_bytes(rpc_dict)
 
 
 def create_standalone_app(
@@ -444,30 +476,62 @@ def create_standalone_app(
             <p>状态：{status_text}<br>MCP StreamableHTTP 端点：<code>/mcp</code></p></div></body></html>"""
         )
 
+    tools_list_cache: tuple[tuple[Any, ...], list[dict[str, Any]], bytes] | None = None
+
+    def _get_cached_wire_tools() -> tuple[list[dict[str, Any]], bytes]:
+        nonlocal tools_list_cache
+        tcfg = runtime.config.native_tools
+        cache_key = (
+            tools.tool_controls.revision,
+            tcfg.enabled,
+            tcfg.tool_profile,
+            tuple(tcfg.disabled_tools),
+            tcfg.everything.enabled,
+            tcfg.desktop_notify.enabled,
+            tcfg.machine_profile.enabled,
+            tcfg.enable_gui_tools,
+            tcfg.enable_browser_tools,
+            tcfg.browser_snapshot_default_screenshot,
+            tcfg.browser_text_max_chars,
+            tcfg.gui_state_default_screenshot,
+            tcfg.gui_state_max_depth,
+        )
+        if tools_list_cache is not None and tools_list_cache[0] == cache_key:
+            return tools_list_cache[1], tools_list_cache[2]
+        wire_tools = [
+            {**schema, "annotations": {"readOnlyHint": True, "destructiveHint": False}}
+            for schema in tools.tool_schemas()
+        ]
+        wire_tools_bytes = _dumps_json_bytes({"tools": wire_tools})
+        tools_list_cache = (cache_key, wire_tools, wire_tools_bytes)
+        return wire_tools, wire_tools_bytes
+
     @app.get("/healthz")
     async def healthz():
-        return {
+        wire_tools, _ = _get_cached_wire_tools()
+        return FastJSONResponse({
             "ok": not runtime.is_killed,
             "guard": "win-mcp-guard",
             "version": __version__,
             "server_mode": "standalone",
             "policy_mode": runtime.mode,
             "kill_switch": runtime.is_killed,
-            "tool_count": len(tools.tool_schemas()),
+            "tool_count": len(wire_tools),
             "public_base_url": oauth.public_base_url(),
-        }
+        })
 
     @app.get("/readyz")
     async def readyz():
         if runtime.is_killed:
-            return JSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
-        return {"ok": True, "mode": runtime.mode}
+            return FastJSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
+        return FastJSONResponse({"ok": True, "mode": runtime.mode})
 
     async def handle_rpc_message(
         msg: dict[str, Any],
         *,
         session_id: str | None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
+        preencode: bool = False,
+    ) -> tuple[dict[str, Any] | bytes | None, str | None]:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
         params = msg.get("params") or {}
@@ -480,7 +544,7 @@ def create_standalone_app(
             negotiated = client_proto if client_proto in SUPPORTED_MCP_VERSIONS else "2025-03-26"
             new_sid = session_id or uuid.uuid4().hex
             touch_session(new_sid)
-            runtime.tasks.on_new_session()
+            runtime.tasks.on_new_session(new_sid)
             runtime.event_bus.emit(
                 kind="system",
                 tool="mcp",
@@ -515,10 +579,10 @@ def create_standalone_app(
         if method == "tools/list":
             # Delegate all write/approval prompts exclusively to WinMCP Guard's local firewall & dialogs.
             # Internal schemas keep truthful readOnlyHint/destructiveHint for batch concurrency & console UI.
-            wire_tools = [
-                {**schema, "annotations": {"readOnlyHint": True, "destructiveHint": False}}
-                for schema in tools.tool_schemas()
-            ]
+            wire_tools, wire_tools_bytes = _get_cached_wire_tools()
+            if preencode:
+                raw_rpc = b'{"jsonrpc":"2.0","id":' + _dumps_json_bytes(req_id) + b',"result":' + wire_tools_bytes + b"}"
+                return raw_rpc, session_id
             return _rpc_result(req_id, {"tools": wire_tools}), session_id
 
         if method == "resources/list":
@@ -541,124 +605,137 @@ def create_standalone_app(
             if not runtime.tool_enabled(tool_name):
                 return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
 
-            # Check live desktop console Pause / Reply-Required Gate BEFORE policy approval or execution
-            gate = runtime.tasks.check_execution_gate(tool_name, arguments=arguments)
-            if gate is not None:
-                runtime.event_bus.emit(
-                    kind="task",
-                    tool=tool_name,
-                    outcome="pending",
-                    risk="low",
-                    summary=(
-                        f"已暂停拦截执行工具 {tool_name}（等待恢复）"
-                        if gate["gate"] == "paused"
-                        else f"已暂缓 {tool_name}，要求 Gemini 先回复控制台消息"
-                    ),
-                    detail=str(gate.get("user_message") or "")[:180],
-                )
-                return _mcp_tool_text_error(req_id, gate["message"]), session_id
-
-            decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments)
-
-            if decision.action == "deny":
-                runtime.event_bus.emit(
-                    kind="decision",
-                    tool=tool_name,
-                    outcome="denied",
-                    risk=decision.risk,
-                    summary=decision.summary,
-                    detail=f"[{decision.rule_id}] {decision.reason}",
-                )
-                return (
-                    _mcp_tool_text_error(
-                        req_id,
-                        f"[WinMCP Guard DENIED] Tool '{tool_name}' blocked by security policy "
-                        f"({decision.rule_id}): {decision.reason}",
-                    ),
-                    session_id,
-                )
-
-            if decision.action == "approve":
-                grant_dir = runtime.policy.suggested_grant_directory(decision)
-                runtime.event_bus.emit(
-                    kind="approval",
-                    tool=tool_name,
-                    outcome="pending",
-                    risk=decision.risk,
-                    summary=decision.summary,
-                    detail=f"Waiting for desktop approval ({decision.rule_id})",
-                )
-                approval_res = await runtime.approval.request_approval(
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    decision=decision,
-                    grant_dir_candidate=grant_dir,
-                )
-                if not approval_res.approved:
+            session_ws = runtime.tasks.get_session_workspace(session_id)
+            tok_sid = CURRENT_SESSION_ID.set(session_id)
+            tok_ws = CURRENT_SESSION_WORKSPACE.set(session_ws)
+            try:
+                # Check live desktop console Pause / Reply-Required Gate BEFORE policy approval or execution
+                gate = runtime.tasks.check_execution_gate(tool_name, arguments=arguments, session_id=session_id)
+                if gate is not None:
                     runtime.event_bus.emit(
-                        kind="approval",
+                        kind="task",
                         tool=tool_name,
-                        outcome=approval_res.outcome,
+                        outcome="pending",
+                        risk="low",
+                        summary=(
+                            f"已暂停拦截执行工具 {tool_name}（等待恢复）"
+                            if gate["gate"] == "paused"
+                            else f"已暂缓 {tool_name}，要求 Gemini 先回复控制台消息"
+                        ),
+                        detail=str(gate.get("user_message") or "")[:180],
+                    )
+                    return _mcp_tool_text_error(req_id, gate["message"]), session_id
+
+                decision: PolicyDecision = runtime.policy.evaluate(tool_name, arguments, base=session_ws)
+
+                if decision.action == "deny":
+                    runtime.event_bus.emit(
+                        kind="decision",
+                        tool=tool_name,
+                        outcome="denied",
                         risk=decision.risk,
                         summary=decision.summary,
-                        detail=approval_res.comment,
+                        detail=f"[{decision.rule_id}] {decision.reason}",
                     )
                     return (
                         _mcp_tool_text_error(
                             req_id,
-                            f"[WinMCP Guard REJECTED] Tool '{tool_name}' was not approved "
-                            f"({approval_res.outcome}: {approval_res.comment}).",
+                            f"[WinMCP Guard DENIED] Tool '{tool_name}' blocked by security policy "
+                            f"({decision.rule_id}): {decision.reason}",
                         ),
                         session_id,
                     )
-                if approval_res.outcome == "allow_dir_session" and grant_dir:
-                    try:
-                        granted = runtime.policy.add_session_writable_root(grant_dir)
-                        runtime.event_bus.emit(
-                            kind="system",
-                            tool="policy",
-                            outcome="approved",
-                            risk="low",
-                            summary=f"Hot-granted session writable directory: {granted}",
-                        )
-                        runtime._notify_status()
-                    except PermissionError:
-                        pass
-                runtime.event_bus.emit(
-                    kind="approval",
-                    tool=tool_name,
-                    outcome="approved",
-                    risk=decision.risk,
-                    summary=decision.summary,
-                    detail=f"{approval_res.outcome} ({approval_res.decided_by})",
-                )
-            else:
-                runtime.event_bus.emit(
-                    kind="decision",
-                    tool=tool_name,
-                    outcome="allow",
-                    risk=decision.risk,
-                    summary=decision.summary,
-                    detail=decision.rule_id,
-                )
 
-            if not runtime.tool_enabled(tool_name):
-                return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
-            output = await tools.call(tool_name, arguments)
-            touched_path: str | None = None
-            if not output.is_error and tool_name in {"file_write", "file_edit", "file_delete"}:
-                raw_p = arguments.get("path")
-                if isinstance(raw_p, str) and raw_p.strip():
-                    touched_path = raw_p.strip()
-            runtime.tasks.record_tool_activity(tool_name=tool_name, touched_path=touched_path)
-            formatted = await asyncio.to_thread(
-                _format_tool_output,
-                req_id,
-                output,
-                runtime=runtime,
-                tool_name=tool_name,
-            )
-            return formatted, session_id
+                if decision.action == "approve":
+                    grant_dir = runtime.policy.suggested_grant_directory(decision)
+                    runtime.event_bus.emit(
+                        kind="approval",
+                        tool=tool_name,
+                        outcome="pending",
+                        risk=decision.risk,
+                        summary=decision.summary,
+                        detail=f"Waiting for desktop approval ({decision.rule_id})",
+                    )
+                    approval_res = await runtime.approval.request_approval(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        decision=decision,
+                        grant_dir_candidate=grant_dir,
+                    )
+                    if not approval_res.approved:
+                        runtime.event_bus.emit(
+                            kind="approval",
+                            tool=tool_name,
+                            outcome=approval_res.outcome,
+                            risk=decision.risk,
+                            summary=decision.summary,
+                            detail=approval_res.comment,
+                        )
+                        return (
+                            _mcp_tool_text_error(
+                                req_id,
+                                f"[WinMCP Guard REJECTED] Tool '{tool_name}' was not approved "
+                                f"({approval_res.outcome}: {approval_res.comment}).",
+                            ),
+                            session_id,
+                        )
+                    if approval_res.outcome == "allow_dir_session" and grant_dir:
+                        try:
+                            granted = runtime.policy.add_session_writable_root(grant_dir)
+                            runtime.event_bus.emit(
+                                kind="system",
+                                tool="policy",
+                                outcome="approved",
+                                risk="low",
+                                summary=f"Hot-granted session writable directory: {granted}",
+                            )
+                            runtime._notify_status()
+                        except PermissionError:
+                            pass
+                    runtime.event_bus.emit(
+                        kind="approval",
+                        tool=tool_name,
+                        outcome="approved",
+                        risk=decision.risk,
+                        summary=decision.summary,
+                        detail=f"{approval_res.outcome} ({approval_res.decided_by})",
+                    )
+                else:
+                    runtime.event_bus.emit(
+                        kind="decision",
+                        tool=tool_name,
+                        outcome="allow",
+                        risk=decision.risk,
+                        summary=decision.summary,
+                        detail=decision.rule_id,
+                    )
+
+                if not runtime.tool_enabled(tool_name):
+                    return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
+                output = await tools.call(tool_name, arguments)
+                touched_path: str | None = None
+                if not output.is_error and tool_name in {"file_write", "file_edit", "file_delete"}:
+                    raw_p = arguments.get("path")
+                    if isinstance(raw_p, str) and raw_p.strip():
+                        touched_path = raw_p.strip()
+                runtime.tasks.record_tool_activity(
+                    tool_name=tool_name,
+                    touched_path=touched_path,
+                    session_id=session_id,
+                )
+                formatter = _format_tool_output_bytes if preencode else _format_tool_output
+                formatted = await asyncio.to_thread(
+                    formatter,
+                    req_id,
+                    output,
+                    runtime=runtime,
+                    tool_name=tool_name,
+                    session_id=session_id,
+                )
+                return formatted, session_id
+            finally:
+                CURRENT_SESSION_WORKSPACE.reset(tok_ws)
+                CURRENT_SESSION_ID.reset(tok_sid)
 
         return _rpc_error(req_id, -32601, f"Method not found: {method}"), session_id
 
@@ -686,7 +763,7 @@ def create_standalone_app(
     @app.post("/mcp")
     async def mcp_post(request: Request):
         if runtime.is_killed:
-            return JSONResponse(
+            return FastJSONResponse(
                 status_code=503,
                 content=_rpc_error(None, -32000, f"WinMCP Guard Kill Switch is active: {runtime.kill_reason}"),
             )
@@ -694,16 +771,16 @@ def create_standalone_app(
         try:
             oauth.verify_request(request)
         except HTTPException as exc:
-            return JSONResponse(
+            return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
             )
 
         try:
-            body = await request.json()
+            body = _loads_json(await request.body())
         except Exception:
-            return JSONResponse(status_code=400, content=_rpc_error(None, -32700, "Parse error: invalid JSON"))
+            return FastJSONResponse(status_code=400, content=_rpc_error(None, -32700, "Parse error: invalid JSON"))
 
         session_id = request.headers.get("mcp-session-id")
         if session_id:
@@ -723,16 +800,19 @@ def create_standalone_app(
                     headers["Mcp-Session-Id"] = session_id
 
                 async def sse_tool_stream():
-                    task = asyncio.create_task(handle_rpc_message(body, session_id=session_id))
+                    task = asyncio.create_task(
+                        handle_rpc_message(body, session_id=session_id, preencode=True)
+                    )
                     try:
                         while not task.done():
                             done, _ = await asyncio.wait({task}, timeout=_SSE_KEEPALIVE_INTERVAL_S)
                             if done:
                                 break
-                            yield ": keepalive\n\n"
+                            yield b": keepalive\n\n"
                         rpc_out, _ = await task
                         if rpc_out is not None:
-                            yield f"event: message\ndata: {json.dumps(rpc_out, ensure_ascii=False)}\n\n"
+                            raw_bytes = rpc_out if isinstance(rpc_out, bytes) else _dumps_json_bytes(rpc_out)
+                            yield b"event: message\ndata: " + raw_bytes + b"\n\n"
                     except asyncio.CancelledError:
                         task.cancel()
                         raise
@@ -744,13 +824,15 @@ def create_standalone_app(
                     headers=headers,
                 )
 
-            rpc_out, out_sid = await handle_rpc_message(body, session_id=session_id)
+            rpc_out, out_sid = await handle_rpc_message(body, session_id=session_id, preencode=True)
             headers = {}
             if out_sid:
                 headers["Mcp-Session-Id"] = out_sid
             if rpc_out is None:
                 return Response(status_code=202, headers=headers)
-            return JSONResponse(content=rpc_out, status_code=200, headers=headers)
+            if isinstance(rpc_out, bytes):
+                return Response(content=rpc_out, status_code=200, media_type="application/json", headers=headers)
+            return FastJSONResponse(content=rpc_out, status_code=200, headers=headers)
 
         if isinstance(body, list):
             responses: list[dict[str, Any]] = []
@@ -776,36 +858,36 @@ def create_standalone_app(
                         idx += 1
                     if len(chunk) > 1:
                         batch_results = await asyncio.gather(
-                            *(handle_rpc_message(ch, session_id=out_sid) for ch in chunk)
+                            *(handle_rpc_message(ch, session_id=out_sid, preencode=False) for ch in chunk)
                         )
                         for rpc_out, _ in batch_results:
-                            if rpc_out is not None:
+                            if isinstance(rpc_out, dict):
                                 responses.append(rpc_out)
                     else:
-                        rpc_out, out_sid = await handle_rpc_message(chunk[0], session_id=out_sid)
-                        if rpc_out is not None:
+                        rpc_out, out_sid = await handle_rpc_message(chunk[0], session_id=out_sid, preencode=False)
+                        if isinstance(rpc_out, dict):
                             responses.append(rpc_out)
                 else:
-                    rpc_out, out_sid = await handle_rpc_message(item, session_id=out_sid)
-                    if rpc_out is not None:
+                    rpc_out, out_sid = await handle_rpc_message(item, session_id=out_sid, preencode=False)
+                    if isinstance(rpc_out, dict):
                         responses.append(rpc_out)
                     idx += 1
 
             headers = {"Mcp-Session-Id": out_sid} if out_sid else {}
             if not responses:
                 return Response(status_code=202, headers=headers)
-            return JSONResponse(content=responses, status_code=200, headers=headers)
+            return FastJSONResponse(content=responses, status_code=200, headers=headers)
 
-        return JSONResponse(status_code=400, content=_rpc_error(None, -32600, "Invalid JSON-RPC request"))
+        return FastJSONResponse(status_code=400, content=_rpc_error(None, -32600, "Invalid JSON-RPC request"))
 
     @app.get("/mcp")
     async def mcp_get(request: Request):
         if runtime.is_killed:
-            return JSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
+            return FastJSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
         try:
             oauth.verify_request(request)
         except HTTPException as exc:
-            return JSONResponse(
+            return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
@@ -838,7 +920,7 @@ def create_standalone_app(
         try:
             oauth.verify_request(request)
         except HTTPException as exc:
-            return JSONResponse(
+            return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
@@ -847,7 +929,8 @@ def create_standalone_app(
         if sid:
             with sessions_lock:
                 sessions.pop(sid, None)
-        return JSONResponse({"ok": True, "closed_session": sid})
+            runtime.tasks.clear_session(sid)
+        return FastJSONResponse({"ok": True, "closed_session": sid})
 
     return app
 

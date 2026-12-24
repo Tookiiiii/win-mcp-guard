@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.0 (2026-12-24)
+
+### 极致性能优化 + 持久化 Shell 会话 + MCP 会话级上下文隔离
+
+- **快速 JSON**：新增 `json_fast.py`（orjson + 标准库回退）；审计 JSONL 序列化移出热路径；OAuth 状态后台写盘；控制台改用 `FastJSONResponse` 与单一 SSE 广播 hub。
+- **策略引擎**：统一 LRU+TTL 路径缓存（`invalidate_path_cache()`）、预归一化根目录、`evaluate(..., base=...)` 支持会话工作区。
+- **Everything 搜索**：优先 Win32 IPC，回退 `es.exe`；去除冗余 forbidden 重检。
+- **ShellPool / PyKernel**：槽位文件复用、2MB 输出上限、POSIX `killpg`、`_max_total` 严格限流；新增命名持久化 Shell 会话 `run_shell(session=, reset=)`（空闲回收 + LRU 淘汰）；PyKernel 使用固定槽位输出文件。
+- **会话隔离**（借鉴 Gemini-Bridge，无 SQLite 锁、无重型安全校验）：`CURRENT_SESSION_ID` / `CURRENT_SESSION_WORKSPACE` ContextVar、`SessionContext`（持久化，上限 64）、`task_context(action="bind_workspace")`、`DELETE /mcp` 清理会话；`session_id=None` 保持旧的全局行为。
+- **MCP 服务**：`tools/list` 预编码缓存（按 `ToolControls.revision` 失效）、`tools/call` 响应预序列化（JSON / SSE）。
+- **文件工具**：分条带写锁、`file_edit` 宽容匹配（行尾空白 / 相对缩进自动重排）、`closest_lines` 提示、可选 `expected_sha256`、返回 `sha256`、快速变更回执、`file_patch` 统计修正。
+- **其他**：XLSX 流式 `iterparse` 读取；浏览器 JPEG 零重编码直通与上下文清理；GUI 优先 `ControlFromHandle(hwnd)`。
+- **测试**：新增 `tests/test_v090_perf_and_isolation.py`（10 项）；全量 136 passed / 2 skipped / 6 failed（6 项为 Linux 下 Windows 反斜杠路径的既有失败，与 v0.8.0 基线一致，Windows 上应通过）。
+- **基准（Linux VM，仅供参考）**：`event_bus.emit`×1000 6.7ms、2MB 端到端 71ms（v0.8.0 约 260ms）、`py_kernel` 热调用 ~1.9ms/次。
+
 ## v0.8.0 (2026-12-23)
 
 ### 办公文档解析全面升级、真·一键安装体验与核心工具模块解耦

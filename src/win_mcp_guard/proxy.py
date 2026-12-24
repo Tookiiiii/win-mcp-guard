@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .approval import ApprovalManager
 from .config import GuardConfig, PolicyMode
 from .event_bus import EventBus
+from .json_fast import FastJSONResponse
 from .native_tools import NativeToolsRegistry
 from .policy import PolicyDecision, PolicyEngine
 from .redactor import SecretRedactor
@@ -460,12 +461,22 @@ def create_app(
         inject_schemas = runtime.native_tools.enabled_tool_schemas() if is_tools_list else None
 
         if "text/event-stream" in content_type.lower():
-            rewritten = _transform_sse_body(
-                upstream_resp.text,
-                inject_schemas=inject_schemas,
-                runtime=runtime,
-                tool_label=tool_label,
-            )
+            raw_text = upstream_resp.text
+            if len(raw_text) > 4096:
+                rewritten = await asyncio.to_thread(
+                    _transform_sse_body,
+                    raw_text,
+                    inject_schemas=inject_schemas,
+                    runtime=runtime,
+                    tool_label=tool_label,
+                )
+            else:
+                rewritten = _transform_sse_body(
+                    raw_text,
+                    inject_schemas=inject_schemas,
+                    runtime=runtime,
+                    tool_label=tool_label,
+                )
             return Response(
                 content=rewritten.encode("utf-8"),
                 status_code=200,
@@ -485,7 +496,10 @@ def create_app(
                 )
             if inject_schemas is not None:
                 parsed = _inject_native_tools_into_rpc(parsed, inject_schemas, runtime.tool_controls)
-            scrubbed, rep = runtime.redactor.scrub_json(parsed)
+            if len(upstream_resp.content) > 8192:
+                scrubbed, rep = await asyncio.to_thread(runtime.redactor.scrub_json, parsed)
+            else:
+                scrubbed, rep = runtime.redactor.scrub_json(parsed)
             if rep.redacted_count or rep.truncated:
                 runtime.event_bus.emit(
                     kind="redaction",
@@ -495,7 +509,7 @@ def create_app(
                     summary=f"Scrubbed {rep.redacted_count} secret(s), truncated={rep.truncated}",
                     detail=", ".join(rep.matched_rules),
                 )
-            return JSONResponse(content=scrubbed, status_code=200, headers=out_headers)
+            return FastJSONResponse(content=scrubbed, status_code=200, headers=out_headers)
 
         return Response(
             content=upstream_resp.content,

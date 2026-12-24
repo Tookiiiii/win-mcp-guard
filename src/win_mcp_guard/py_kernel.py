@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import queue
 import re
@@ -14,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .json_fast import dumps_bytes as _dumps_json_bytes, loads as _loads_json
 from .shell_pool import _MAX_CAPTURE_BYTES, _hidden_subprocess_kwargs, _kill_pid_tree, _read_tail_bytes
 
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -195,6 +195,8 @@ class PersistentPyKernel:
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._worker_path = self._work_dir / "worker.py"
         self._worker_path.write_text(_WORKER_SCRIPT, encoding="utf-8")
+        self._out_slot = self._work_dir / "slot_out.txt"
+        self._err_slot = self._work_dir / "slot_err.txt"
 
         self.lock = threading.Lock()
         self.in_use = False
@@ -231,14 +233,14 @@ class PersistentPyKernel:
             return
         try:
             for raw in iter(pipe.readline, b""):
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
+                raw_s = raw.strip()
+                if not raw_s:
                     continue
                 try:
-                    msg = json.loads(line)
+                    msg = _loads_json(raw_s)
                     if isinstance(msg, dict):
                         self._resp_q.put(msg)
-                except json.JSONDecodeError:
+                except ValueError:
                     continue
         except Exception:
             pass
@@ -270,8 +272,11 @@ class PersistentPyKernel:
                 break
 
         req_id = secrets.token_hex(8)
-        out_file = self._work_dir / f"out_{req_id}.txt"
-        err_file = self._work_dir / f"err_{req_id}.txt"
+        out_file = self._out_slot
+        err_file = self._err_slot
+        # Truncate reusable slot files before execution so crashes never leak prior output
+        out_file.write_bytes(b"")
+        err_file.write_bytes(b"")
         payload = {
             "id": req_id,
             "cwd": str(cwd),
@@ -279,57 +284,52 @@ class PersistentPyKernel:
             "out": str(out_file),
             "err": str(err_file),
         }
-        wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        wire = _dumps_json_bytes(payload) + b"\n"
 
         try:
-            try:
-                self._proc.stdin.write(wire)
-                self._proc.stdin.flush()
-            except OSError as exc:
+            self._proc.stdin.write(wire)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self._healthy = False
+            raise RuntimeError(f"Failed to send code to Python kernel: {exc}") from exc
+
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        resp: dict[str, Any] | None = None
+        timed_out = False
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
                 self._healthy = False
-                raise RuntimeError(f"Failed to send code to Python kernel: {exc}") from exc
+                _kill_pid_tree(self._proc.pid, self._proc)
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=2)
+                break
+            try:
+                msg = self._resp_q.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if msg is None:
+                self._healthy = False
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=2)
+                break
+            if msg.get("id") == req_id:
+                resp = msg
+                break
 
-            deadline = time.monotonic() + max(0.2, float(timeout_s))
-            resp: dict[str, Any] | None = None
-            timed_out = False
+        out_b, t_out = _read_tail_bytes(out_file, _MAX_CAPTURE_BYTES)
+        err_b, t_err = _read_tail_bytes(err_file, _MAX_CAPTURE_BYTES)
+        truncated = t_out or t_err
+        self.last_used = time.monotonic()
 
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    self._healthy = False
-                    _kill_pid_tree(self._proc.pid, self._proc)
-                    with contextlib.suppress(Exception):
-                        self._proc.wait(timeout=2)
-                    break
-                try:
-                    msg = self._resp_q.get(timeout=min(remaining, 0.5))
-                except queue.Empty:
-                    continue
-                if msg is None:
-                    self._healthy = False
-                    with contextlib.suppress(Exception):
-                        self._proc.wait(timeout=2)
-                    break
-                if msg.get("id") == req_id:
-                    resp = msg
-                    break
-
-            out_b, t_out = _read_tail_bytes(out_file, _MAX_CAPTURE_BYTES)
-            err_b, t_err = _read_tail_bytes(err_file, _MAX_CAPTURE_BYTES)
-            truncated = t_out or t_err
-            self.last_used = time.monotonic()
-
-            if timed_out:
-                return None, out_b, err_b, True, truncated
-            if resp is None:
-                rc = self._proc.returncode
-                return (rc if rc is not None else 1), out_b, err_b, False, truncated
-            return int(resp.get("exit_code", 0)), out_b, err_b, False, truncated
-        finally:
-            for p in (out_file, err_file):
-                with contextlib.suppress(OSError):
-                    p.unlink(missing_ok=True)
+        if timed_out:
+            return None, out_b, err_b, True, truncated
+        if resp is None:
+            rc = self._proc.returncode
+            return (rc if rc is not None else 1), out_b, err_b, False, truncated
+        return int(resp.get("exit_code", 0)), out_b, err_b, False, truncated
 
     def close(self) -> None:
         if self._closed:

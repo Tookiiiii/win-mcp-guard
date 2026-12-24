@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any
 
 
+from .json_fast import dumps_str as _dumps_json_str
+
+
 @dataclass(frozen=True)
 class GuardEvent:
     timestamp: float
@@ -24,6 +27,18 @@ class GuardEvent:
     summary: str = ""
     detail: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp": self.timestamp,
+            "kind": self.kind,
+            "tool": self.tool,
+            "outcome": self.outcome,
+            "risk": self.risk,
+            "summary": self.summary,
+            "detail": self.detail,
+            "extra": self.extra,
+        }
 
     def format_line(self) -> str:
         t = time.strftime("%H:%M:%S", time.localtime(self.timestamp))
@@ -74,7 +89,7 @@ class EventBus:
         self._backup_count = max(0, int(backup_count))
         self._closed = False
 
-        self._log_q: queue.SimpleQueue[str | threading.Event | None] | None = None
+        self._log_q: queue.SimpleQueue[GuardEvent | threading.Event | None] | None = None
         self._log_thread: threading.Thread | None = None
 
         if self._log_path is not None:
@@ -149,7 +164,11 @@ class EventBus:
                 if handle is None:
                     continue
                 try:
-                    handle.write(item)
+                    line = _dumps_json_str(item.to_audit_dict()) + "\n"
+                except Exception:
+                    continue
+                try:
+                    handle.write(line)
                     now = time.monotonic()
                     if now - last_flush >= 1.0 or self._log_q.empty():
                         handle.flush()
@@ -236,10 +255,7 @@ class EventBus:
             log_q = self._log_q if not self._closed else None
 
         if log_q is not None:
-            try:
-                log_q.put(json.dumps(asdict(event), ensure_ascii=False, separators=(",", ":")) + "\n")
-            except Exception:
-                pass
+            log_q.put(event)
 
         for cb in subscribers:
             try:

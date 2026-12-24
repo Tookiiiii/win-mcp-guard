@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -358,59 +359,55 @@ class BuiltinToolset(FileToolsMixin, GuiToolsMixin, BrowserToolsMixin):
         self,
         commands: list[str],
         *,
-        cwd: Path,
+        cwd: Path | None,
+        initial_cwd: Path | None = None,
         timeout_s: int,
         stop_on_error: bool,
+        session_name: str = "",
+        reset_session: bool = False,
     ) -> ToolOutput:
         t0 = time.perf_counter()
+        if session_name:
+            if self._shell_pool is None:
+                return ToolOutput(
+                    {"ok": False, "error": "Persistent shell session requires shell_pool.enabled=true."},
+                    is_error=True,
+                )
+            try:
+                pool_res = self._shell_pool.run_session_steps(
+                    session_name,
+                    commands,
+                    cwd=cwd,
+                    initial_cwd=initial_cwd,
+                    timeout_s=timeout_s,
+                    stop_on_error=stop_on_error,
+                    reset=reset_session,
+                )
+            except ValueError as exc:
+                return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
+            return self._format_pooled_batch_output(
+                commands,
+                pool_res,
+                cwd_fallback=cwd or initial_cwd,
+                t0=t0,
+            )
+
+        effective_cwd = cwd or initial_cwd or self._resolve(".")
         if self._shell_pool is not None:
             pool_res = self._shell_pool.run_steps(
                 commands,
-                cwd=cwd,
+                cwd=effective_cwd,
                 timeout_s=timeout_s,
                 stop_on_error=stop_on_error,
             )
-            timed_out = bool(pool_res["timed_out"])
-            stream_trunc = bool(pool_res["truncated"])
-            results: list[dict[str, Any]] = []
-            for st in pool_res["steps"]:
-                so, _ = _decode_text_bytes(st["stdout_bytes"])
-                se, _ = _decode_text_bytes(st["stderr_bytes"])
-                results.append({
-                    "index": int(st["index"]),
-                    "command": str(st["command"]),
-                    "ok": bool(st["ok"]),
-                    "exit_code": st["exit_code"],
-                    "elapsed_ms": float(st["elapsed_ms"]),
-                    "stdout": so,
-                    "stderr": se,
-                })
-            executed_indices = {int(r["index"]) for r in results}
-            not_executed = [
-                {"index": idx, "command": cmd}
-                for idx, cmd in enumerate(commands, 1)
-                if idx not in executed_indices
-            ]
-            stopped_early = bool(not_executed) and (not timed_out)
-            all_ok = (len(results) == len(commands)) and all(bool(r["ok"]) for r in results) and not timed_out
-            return ToolOutput(
-                {
-                    "ok": all_ok,
-                    "batch": True,
-                    "pooled": True,
-                    "cwd": str(cwd),
-                    "total_commands": len(commands),
-                    "executed_count": len(results),
-                    "stopped_early": stopped_early,
-                    "timed_out": timed_out,
-                    "output_truncated": stream_trunc,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "results": results,
-                    "not_executed": not_executed,
-                },
-                is_error=not all_ok,
+            return self._format_pooled_batch_output(
+                commands,
+                pool_res,
+                cwd_fallback=effective_cwd,
+                t0=t0,
             )
 
+        cwd = effective_cwd
         if sys.platform != "win32":
             results = []
             stopped_early = False
@@ -615,14 +612,77 @@ foreach ($__step in $__manifest.steps) {
                 is_error=not all_ok,
             )
 
+    @staticmethod
+    def _format_pooled_batch_output(
+        commands: list[str],
+        pool_res: dict[str, Any],
+        *,
+        cwd_fallback: Path | None,
+        t0: float,
+    ) -> ToolOutput:
+        timed_out = bool(pool_res["timed_out"])
+        stream_trunc = bool(pool_res["truncated"])
+        results: list[dict[str, Any]] = []
+        for st in pool_res["steps"]:
+            so, _ = _decode_text_bytes(st["stdout_bytes"])
+            se, _ = _decode_text_bytes(st["stderr_bytes"])
+            results.append({
+                "index": int(st["index"]),
+                "command": str(st["command"]),
+                "ok": bool(st["ok"]),
+                "exit_code": st["exit_code"],
+                "elapsed_ms": float(st["elapsed_ms"]),
+                "stdout": so,
+                "stderr": se,
+            })
+        executed_indices = {int(r["index"]) for r in results}
+        not_executed = [
+            {"index": idx, "command": cmd}
+            for idx, cmd in enumerate(commands, 1)
+            if idx not in executed_indices
+        ]
+        stopped_early = bool(not_executed) and (not timed_out)
+        all_ok = (len(results) == len(commands)) and all(bool(r["ok"]) for r in results) and not timed_out
+        payload: dict[str, Any] = {
+            "ok": all_ok,
+            "batch": True,
+            "pooled": True,
+            "cwd": str(pool_res.get("cwd") or cwd_fallback or ""),
+            "total_commands": len(commands),
+            "executed_count": len(results),
+            "stopped_early": stopped_early,
+            "timed_out": timed_out,
+            "output_truncated": stream_trunc,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "results": results,
+            "not_executed": not_executed,
+        }
+        if pool_res.get("session"):
+            payload["session"] = pool_res["session"]
+            payload["session_restarted"] = bool(pool_res.get("session_restarted", False))
+            payload["shell_sessions"] = pool_res.get("shell_sessions") or []
+        return ToolOutput(payload, is_error=not all_ok)
+
     def _run_shell(self, args: dict[str, Any]) -> ToolOutput:
-        cwd = self._resolve(str(args.get("cwd") or "."))
-        if not cwd.exists():
-            return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+        explicit_cwd_raw = str(args.get("cwd") or "").strip()
+        default_cwd = self._resolve(".")
+        if explicit_cwd_raw:
+            cwd = self._resolve(explicit_cwd_raw)
+            if not cwd.exists():
+                return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+            explicit_cwd: Path | None = cwd
+        else:
+            cwd = default_cwd
+            if not cwd.exists():
+                return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
+            explicit_cwd = None
+
         timeout_s = max(
             1,
             min(int(args.get("timeout_s") or self._tcfg.shell_default_timeout_s), self._tcfg.shell_max_timeout_s),
         )
+        session_name = str(args.get("session") or "").strip()
+        reset_session = bool(args.get("reset", False))
 
         raw_commands = args.get("commands")
         if isinstance(raw_commands, list) and raw_commands:
@@ -633,13 +693,72 @@ foreach ($__step in $__manifest.steps) {
             if not batch:
                 return ToolOutput({"ok": False, "error": "commands list cannot be empty"}, is_error=True)
             stop_on_error = bool(args.get("stop_on_error", True))
-            return self._run_shell_batch(batch, cwd=cwd, timeout_s=timeout_s, stop_on_error=stop_on_error)
+            return self._run_shell_batch(
+                batch,
+                cwd=(explicit_cwd if session_name else cwd),
+                initial_cwd=default_cwd,
+                timeout_s=timeout_s,
+                stop_on_error=stop_on_error,
+                session_name=session_name,
+                reset_session=reset_session,
+            )
 
         command = str(args.get("command") or "")
         if not command.strip():
             return ToolOutput({"ok": False, "error": "Either 'command' or 'commands' is required"}, is_error=True)
 
         t0 = time.perf_counter()
+        if session_name:
+            if self._shell_pool is None:
+                return ToolOutput(
+                    {"ok": False, "error": "Persistent shell session requires shell_pool.enabled=true."},
+                    is_error=True,
+                )
+            try:
+                sres = self._shell_pool.run_session_steps(
+                    session_name,
+                    [command],
+                    cwd=explicit_cwd,
+                    initial_cwd=default_cwd,
+                    timeout_s=timeout_s,
+                    stop_on_error=True,
+                    reset=reset_session,
+                )
+            except ValueError as exc:
+                return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
+
+            steps = sres["steps"]
+            if steps:
+                st = steps[0]
+                exit_code = st["exit_code"]
+                out_b = st["stdout_bytes"]
+                err_b = st["stderr_bytes"]
+            else:
+                exit_code = sres["overall_exit_code"]
+                out_b = b""
+                err_b = b""
+            timed_out = bool(sres["timed_out"])
+            stream_trunc = bool(sres["truncated"])
+            stdout, _ = _decode_text_bytes(out_b)
+            stderr, _ = _decode_text_bytes(err_b)
+            return ToolOutput(
+                {
+                    "ok": (exit_code == 0 and not timed_out),
+                    "exit_code": exit_code,
+                    "timed_out": timed_out,
+                    "output_truncated": stream_trunc,
+                    "pooled": True,
+                    "session": session_name,
+                    "session_restarted": bool(sres.get("session_restarted", False)),
+                    "shell_sessions": sres.get("shell_sessions") or [],
+                    "cwd": str(sres.get("cwd") or cwd),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                },
+                is_error=(exit_code != 0 or timed_out),
+            )
+
         pooled = False
         if self._shell_pool is not None:
             exit_code, out_b, err_b, timed_out, stream_trunc = self._shell_pool.run(
@@ -1028,8 +1147,9 @@ foreach ($__step in $__manifest.steps) {
             }
             pool = self._long_pool if tool_name in long_tools else self._io_pool
             loop = asyncio.get_running_loop()
+            ctx = contextvars.copy_context()
             try:
-                return await loop.run_in_executor(pool, sync_handlers[tool_name])
+                return await loop.run_in_executor(pool, ctx.run, sync_handlers[tool_name])
             except Exception as exc:
                 return ToolOutput({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, is_error=True)
 

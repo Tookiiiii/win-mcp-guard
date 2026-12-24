@@ -10,6 +10,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -216,6 +217,50 @@ def _parse_ipc_list2(buf: bytes) -> tuple[int, list[dict[str, Any]]]:
     return int(totitems), results
 
 
+_IPC_CLASS_LOCK = threading.Lock()
+_IPC_CLASS_NAME: str | None = None
+_IPC_WNDPROC_REF: Any = None
+_IPC_PENDING_REPLIES: dict[int, dict[str, bytes | None]] = {}
+_IPC_REPLY_MSG_ID = 0x574D4701  # 'WMG\x01'
+
+
+def _ensure_ipc_window_class(hinst: Any) -> str | None:
+    global _IPC_CLASS_NAME, _IPC_WNDPROC_REF
+    with _IPC_CLASS_LOCK:
+        if _IPC_CLASS_NAME is not None:
+            return _IPC_CLASS_NAME
+
+        class_name = f"WinMCPGuardEverythingIPC_{os.getpid()}"
+
+        def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_COPYDATA and lparam:
+                cds = ctypes.cast(lparam, ctypes.POINTER(COPYDATASTRUCT)).contents
+                if cds.dwData == _IPC_REPLY_MSG_ID and cds.lpData and cds.cbData > 0:
+                    holder = _IPC_PENDING_REPLIES.get(int(hwnd))
+                    if holder is not None:
+                        holder["data"] = ctypes.string_at(cds.lpData, cds.cbData)
+                    _user32.PostQuitMessage(0)
+                    return 1
+            elif msg == WM_TIMER:
+                _user32.PostQuitMessage(0)
+                return 0
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        proc_ref = WNDPROC(_wnd_proc)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = proc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = class_name
+
+        atom = _user32.RegisterClassExW(ctypes.byref(wc))
+        if not atom:
+            return None
+        _IPC_WNDPROC_REF = proc_ref
+        _IPC_CLASS_NAME = class_name
+        return class_name
+
+
 def _query_everything_ipc_sync(
     query_str: str,
     *,
@@ -231,43 +276,23 @@ def _query_everything_ipc_sync(
         return None
 
     hinst = _kernel32.GetModuleHandleW(None)
-    class_name = f"WinMCPGuardEverythingIPC_{os.getpid()}_{time.monotonic_ns()}"
-    reply_msg_id = 0x574D4701  # 'WMG\x01'
-    reply_holder: dict[str, bytes | None] = {"data": None}
-
-    def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        if msg == WM_COPYDATA and lparam:
-            cds = ctypes.cast(lparam, ctypes.POINTER(COPYDATASTRUCT)).contents
-            if cds.dwData == reply_msg_id and cds.lpData and cds.cbData > 0:
-                reply_holder["data"] = ctypes.string_at(cds.lpData, cds.cbData)
-                _user32.PostQuitMessage(0)
-                return 1
-        elif msg == WM_TIMER:
-            _user32.PostQuitMessage(0)
-            return 0
-        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-    proc_ref = WNDPROC(wnd_proc)
-    wc = WNDCLASSEXW()
-    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-    wc.lpfnWndProc = proc_ref
-    wc.hInstance = hinst
-    wc.lpszClassName = class_name
-
-    atom = _user32.RegisterClassExW(ctypes.byref(wc))
-    if not atom:
+    class_name = _ensure_ipc_window_class(hinst)
+    if not class_name:
         return None
 
+    reply_holder: dict[str, bytes | None] = {"data": None}
     hwnd = 0
     timer_id = 1
     try:
-        # Message-only hidden window (HWND_MESSAGE = -3)
+        # Message-only hidden window (HWND_MESSAGE = -3) using cached process-wide window class
         hwnd = _user32.CreateWindowExW(
             0, class_name, "WinMCPGuardIPC", 0, 0, 0, 0, 0,
             wt.HWND(-3), None, hinst, None,
         )
         if not hwnd:
             return None
+
+        _IPC_PENDING_REPLIES[int(hwnd)] = reply_holder
 
         # Allow elevated Everything.exe to send WM_COPYDATA replies back to our non-elevated window (UIPI)
         try:
@@ -285,7 +310,7 @@ def _query_everything_ipc_sync(
         header = struct.pack(
             "<7I",
             int(hwnd) & 0xFFFFFFFF,
-            reply_msg_id,
+            _IPC_REPLY_MSG_ID,
             search_flags,
             0,  # offset
             max_results,
@@ -316,9 +341,9 @@ def _query_everything_ipc_sync(
             _user32.DispatchMessageW(ctypes.byref(msg))
     finally:
         if hwnd:
+            _IPC_PENDING_REPLIES.pop(int(hwnd), None)
             _user32.KillTimer(hwnd, timer_id)
             _user32.DestroyWindow(hwnd)
-        _user32.UnregisterClassW(class_name, hinst)
 
     if reply_holder["data"] is None:
         return None
@@ -547,13 +572,8 @@ class EverythingClient:
         total_available: int | None = None
         raw_items: list[dict[str, Any]] | None = None
 
-        # 1. Try es.exe CLI first if installed
-        es_items = self._query_es_cli(query_str, max_results=fetch_limit, case_sensitive=case_sensitive)
-        if es_items is not None:
-            engine = "es_cli"
-            raw_items = es_items
-        # 2. Try native Win32 Everything IPC (zero external binaries)
-        elif self._ensure_everything_running():
+        # 1. Try native Win32 Everything IPC FIRST (zero subprocess spawn, includes size & mtime in 1 reply)
+        if self._ensure_everything_running():
             ipc_res = _query_everything_ipc_sync(
                 query_str, max_results=fetch_limit, case_sensitive=case_sensitive
             )
@@ -561,7 +581,15 @@ class EverythingClient:
                 engine = "everything_ipc"
                 total_available, raw_items = ipc_res
 
+        # 2. Fallback to es.exe CLI if IPC unavailable
+        if raw_items is None:
+            es_items = self._query_es_cli(query_str, max_results=fetch_limit, case_sensitive=case_sensitive)
+            if es_items is not None:
+                engine = "es_cli"
+                raw_items = es_items
+
         # 3. Graceful fallback to bounded scandir if Everything isn't available
+        already_policy_checked = False
         if raw_items is None:
             engine = "scandir_fallback"
             raw_items = self._scandir_fallback(
@@ -575,6 +603,7 @@ class EverythingClient:
                 folders_only=folders_only,
                 exclude_noise=exclude_noise,
             )
+            already_policy_checked = True
 
         safe_results: list[dict[str, Any]] = []
         filtered_forbidden = 0
@@ -583,10 +612,10 @@ class EverythingClient:
             p = item.get("path", "")
             if not p:
                 continue
-            if self._policy.is_forbidden_path(p):
+            if not already_policy_checked and self._policy.is_forbidden_path(p):
                 filtered_forbidden += 1
                 continue
-            if active_noise and _is_noise_path(p, active_noise):
+            if not already_policy_checked and active_noise and _is_noise_path(p, active_noise):
                 filtered_noise += 1
                 continue
             safe_results.append(item)
