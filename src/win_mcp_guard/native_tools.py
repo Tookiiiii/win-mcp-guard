@@ -286,29 +286,35 @@ class NativeToolsRegistry:
         return send_windows_toast(title, message, app_id=app_id, level=level)
 
     async def call(self, tool_name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
-        if not self.handles(tool_name):
-            return {"ok": False, "error": f"Tool '{tool_name}' is disabled"}
-        args = arguments or {}
+        try:
+            if not self.handles(tool_name):
+                return {"ok": False, "error": f"Tool '{tool_name}' is disabled"}
+            args = arguments or {}
 
-        if tool_name == "everything_search":
-            query = str(args.get("query") or "").strip()
-            if not query:
-                return {"ok": False, "error": "query is required"}
-            max_results = int(args.get("max_results") or self._config.native_tools.everything.max_results)
-            max_results = max(1, min(max_results, 200))
-            return await self._everything.search_async(
-                query=query,
-                max_results=max_results,
-                path_prefix=args.get("path_prefix"),
-                extensions=args.get("extensions"),
-                regex=bool(args.get("regex", False)),
-                case_sensitive=bool(args.get("case_sensitive", False)),
-                files_only=bool(args.get("files_only", False)),
-                folders_only=bool(args.get("folders_only", False)),
-                exclude_noise=bool(args.get("exclude_noise", True)),
-            )
+            if tool_name == "everything_search":
+                query = str(args.get("query") or "").strip()
+                if not query:
+                    return {"ok": False, "error": "query is required"}
+                max_results = int(args.get("max_results") or self._config.native_tools.everything.max_results)
+                max_results = max(1, min(max_results, 200))
+                return await self._everything.search_async(
+                    query=query,
+                    max_results=max_results,
+                    path_prefix=args.get("path_prefix"),
+                    extensions=args.get("extensions"),
+                    regex=bool(args.get("regex", False)),
+                    case_sensitive=bool(args.get("case_sensitive", False)),
+                    files_only=bool(args.get("files_only", False)),
+                    folders_only=bool(args.get("folders_only", False)),
+                    exclude_noise=bool(args.get("exclude_noise", True)),
+                )
 
-        return await asyncio.to_thread(self._call_sync, tool_name, args)
+            return await asyncio.to_thread(self._call_sync, tool_name, args)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"Native tool '{tool_name}' failed: {type(exc).__name__}: {exc}",
+            }
 
     def _call_sync(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool_name == "desktop_notify":

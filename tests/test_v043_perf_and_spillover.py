@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -476,3 +477,82 @@ async def test_console_explicit_shutdown_endpoint_security_and_trigger(tmp_path:
         assert r_ok.json()["shutting_down"] is True
         await asyncio.sleep(0.25)
         assert shutdown_called.is_set()
+
+
+@pytest.mark.asyncio
+async def test_native_tool_failures_keep_jsonrpc_and_sse_transport_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, ws = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    app = create_standalone_app(runtime)
+
+    # Direct native-layer call: invalid argument type must become a dict error,
+    # never an uncaught exception.
+    direct = await runtime.native_tools.call(
+        "everything_search",
+        {"query": "x", "max_results": "abc"},
+    )
+    assert direct["ok"] is False
+    assert "Native tool 'everything_search' failed" in direct["error"]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18766") as client:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "everything_search",
+                "arguments": {"query": "x", "max_results": "abc"},
+            },
+        }
+        json_resp = await client.post("/mcp", json=body)
+        assert json_resp.status_code == 200
+        json_payload = json_resp.json()
+        assert json_payload["result"]["isError"] is True
+        assert "Native tool 'everything_search' failed" in json_payload["result"]["content"][0]["text"]
+
+        # SSE transport must finish with a complete event, not an incomplete
+        # chunked response caused by a handler exception.
+        sse_resp = await client.post(
+            "/mcp",
+            json={**body, "id": 12},
+            headers={"Accept": "text/event-stream"},
+        )
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers["content-type"]
+        data_lines = [line[6:] for line in sse_resp.text.splitlines() if line.startswith("data: ")]
+        assert data_lines
+        sse_payload = json.loads(data_lines[-1])
+        assert sse_payload["result"]["isError"] is True
+        assert "Native tool 'everything_search' failed" in sse_payload["result"]["content"][0]["text"]
+
+    # Even an unexpected exception escaping the toolset must not tear down
+    # the JSON-RPC transport; it becomes a protocol-level -32603 error.
+    async def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runtime.toolset, "call", _boom)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18766") as client:
+        boom_body = {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "file_read", "arguments": {"path": str(ws / "missing.txt")}},
+        }
+        boom_json = await client.post("/mcp", json=boom_body)
+        assert boom_json.status_code == 200
+        assert boom_json.json()["error"]["code"] == -32603
+
+        boom_sse = await client.post(
+            "/mcp",
+            json={**boom_body, "id": 14},
+            headers={"Accept": "text/event-stream"},
+        )
+        assert boom_sse.status_code == 200
+        boom_lines = [line[6:] for line in boom_sse.text.splitlines() if line.startswith("data: ")]
+        assert boom_lines
+        boom_payload = json.loads(boom_lines[-1])
+        assert boom_payload["error"]["code"] == -32603

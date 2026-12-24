@@ -463,7 +463,7 @@ def create_standalone_app(
             return JSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
         return {"ok": True, "mode": runtime.mode}
 
-    async def handle_rpc_message(
+    async def _handle_rpc_message_impl(
         msg: dict[str, Any],
         *,
         session_id: str | None,
@@ -661,6 +661,23 @@ def create_standalone_app(
             return formatted, session_id
 
         return _rpc_error(req_id, -32601, f"Method not found: {method}"), session_id
+
+    async def handle_rpc_message(
+        msg: dict[str, Any],
+        *,
+        session_id: str | None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        try:
+            return await _handle_rpc_message_impl(msg, session_id=session_id)
+        except Exception as exc:
+            # JSON-RPC must never tear down the HTTP/SSE transport.  Returning an
+            # error object lets the JSON path respond with 200 and the SSE path
+            # finish the event stream cleanly.
+            return (
+                _rpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}"),
+                session_id,
+            )
 
     @app.api_route("/mcp", methods=["HEAD", "OPTIONS"])
     async def mcp_head_or_options(request: Request):
