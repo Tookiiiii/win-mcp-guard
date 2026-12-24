@@ -273,6 +273,119 @@ def test_decode_and_file_edit_patch_preserve_encoding_bom_and_pure_crlf(tmp_path
         runtime.tasks.close()
 
 
+def test_file_read_char_pagination_and_large_range_use_detected_encoding(tmp_path: Path) -> None:
+    cfg, ws = _make_cfg(tmp_path)
+    cfg.native_tools.max_file_read_bytes = 40
+    runtime = GuardRuntime(cfg)
+    tools = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
+    try:
+        gbk = ws / "gbk.txt"
+        gbk.write_bytes("甲乙丙丁戊己庚辛壬癸中文标记子丑寅卯".encode("gb18030"))
+        char_out = tools._read_single_file(str(gbk), None, None, char_offset=10, max_chars=4)
+        assert char_out["ok"] is True
+        assert char_out["encoding"] == "gb18030"
+        assert char_out["content"] == "中文标记"
+
+        bom = ws / "bom.txt"
+        bom.write_bytes(codecs.BOM_UTF8 + "hello world".encode("utf-8"))
+        bom_out = tools._read_single_file(str(bom), None, None, char_offset=0, max_chars=5)
+        assert bom_out["ok"] is True
+        assert bom_out["encoding"] == "utf-8-sig"
+        assert bom_out["content"] == "hello"
+
+        large = ws / "large_gbk.txt"
+        large.write_bytes("第一行中文内容\n第二行中文内容\n第三行中文内容\n".encode("gb18030"))
+        assert large.stat().st_size > cfg.native_tools.max_file_read_bytes
+        large_out = tools._read_single_file(str(large), 2, 2)
+        assert large_out["ok"] is True
+        assert large_out["streamed_large_file"] is True
+        assert large_out["encoding"] == "gb18030"
+        assert "第二行中文内容" in large_out["content"]
+    finally:
+        tools.close()
+        runtime.tasks.close()
+
+
+def test_file_edit_and_patch_preserve_mixed_eols_and_eof(tmp_path: Path) -> None:
+    cfg, ws = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    tools = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
+    try:
+        mixed = ws / "mixed_edit.txt"
+        mixed.write_bytes(b"a\r\nb\nc\r\n")
+        edit_out = tools._file_edit({
+            "path": str(mixed),
+            "edits": [{"old_text": "a\nb\nc\n", "new_text": "A\nB\nC\n"}],
+        })
+        assert edit_out.is_error is False
+        assert mixed.read_bytes() == b"A\r\nB\nC\r\n"
+
+        patched = ws / "mixed_patch.txt"
+        patched.write_bytes(b"a\r\nb\nc\r\n")
+        mixed_patch = (
+            "--- a/mixed_patch.txt\n"
+            "+++ b/mixed_patch.txt\n"
+            "@@ -1,3 +1,3 @@\n"
+            " a\n"
+            "-b\n"
+            "+B\n"
+            " c\n"
+        )
+        patch_out = tools._file_patch({"cwd": str(ws), "patch": mixed_patch})
+        assert patch_out.is_error is False
+        assert patched.read_bytes() == b"a\r\nB\nc\r\n"
+
+        noeol = ws / "noeol.txt"
+        noeol.write_bytes(b"one\ntwo")
+        noeol_patch = (
+            "--- a/noeol.txt\n"
+            "+++ b/noeol.txt\n"
+            "@@ -1,2 +1,2 @@\n"
+            " one\n"
+            "-two\n"
+            "\\ No newline at end of file\n"
+            "+two changed\n"
+            "\\ No newline at end of file\n"
+        )
+        noeol_out = tools._file_patch({"cwd": str(ws), "patch": noeol_patch})
+        assert noeol_out.is_error is False
+        assert noeol.read_bytes() == b"one\ntwo changed"
+
+        gain_eol = ws / "gain_eol.txt"
+        gain_eol.write_bytes(b"one\ntwo")
+        gain_patch = (
+            "--- a/gain_eol.txt\n"
+            "+++ b/gain_eol.txt\n"
+            "@@ -1,2 +1,2 @@\n"
+            " one\n"
+            "-two\n"
+            "\\ No newline at end of file\n"
+            "+two changed\n"
+        )
+        gain_out = tools._file_patch({"cwd": str(ws), "patch": gain_patch})
+        assert gain_out.is_error is False
+        assert gain_eol.read_bytes() == b"one\ntwo changed\n"
+    finally:
+        tools.close()
+        runtime.tasks.close()
+
+
+def test_file_delete_rejects_missing_or_blank_path(tmp_path: Path) -> None:
+    cfg, ws = _make_cfg(tmp_path)
+    runtime = GuardRuntime(cfg)
+    tools = BuiltinToolset(cfg, runtime.policy, runtime.native_tools)
+    sentinel = ws / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    try:
+        for args in ({}, {"path": ""}, {"path": "   "}, {"path": None}):
+            out = tools._file_delete(args)
+            assert out.is_error is True
+        assert sentinel.exists()
+    finally:
+        tools.close()
+        runtime.tasks.close()
+
+
 def test_everything_search_excludes_noise_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg, ws = _make_cfg(tmp_path)
     policy = PolicyEngine(cfg.policy)

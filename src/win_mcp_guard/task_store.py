@@ -1128,6 +1128,9 @@ class TaskContinuityStore:
                 )
             )
             mono_now = time.monotonic()
+            for s in self._sessions.values():
+                if s.active_task_id == rec.task_id:
+                    s.active_task_id = None
             if sid is not None and sid in self._sessions:
                 self._sessions[sid].unreported_tool_streak = 0
                 self._sessions[sid].last_console_report_mono = mono_now
@@ -1329,11 +1332,12 @@ class TaskContinuityStore:
             rec = self._tasks.get(tid) if tid else None
             return rec.to_dict() if rec is not None else None
 
-    def active_task_summary(self) -> dict[str, Any] | None:
+    def active_task_summary(self, *, session_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            if not self._active_task_id:
+            tid = self._resolve_target_task_id_locked(session_id=session_id)
+            if not tid:
                 return None
-            rec = self._tasks.get(self._active_task_id)
+            rec = self._tasks.get(tid)
             if rec is None:
                 return None
             return {

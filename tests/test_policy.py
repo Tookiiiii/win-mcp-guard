@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,14 @@ def test_file_delete_always_requires_approval(tmp_path: Path) -> None:
     assert dec.rule_id == "file_delete_approval"
 
 
+def test_file_delete_requires_explicit_nonempty_path(tmp_path: Path) -> None:
+    engine, _, _ = make_engine(tmp_path, mode="turbo")
+    for args in ({}, {"path": ""}, {"path": "   "}, {"path": None}):
+        dec = engine.evaluate("file_delete", args)
+        assert dec.action == "deny"
+        assert dec.rule_id == "file_delete_missing_path"
+
+
 def test_file_patch_parses_all_diff_targets(tmp_path: Path) -> None:
     engine, writable, outside = make_engine(tmp_path)
 
@@ -74,6 +83,16 @@ def test_file_patch_parses_all_diff_targets(tmp_path: Path) -> None:
     escape_patch = f"--- a/../other_project/secret.py\n+++ b/../other_project/secret.py\n"
     dec_escape = engine.evaluate("file_patch", {"patch": escape_patch, "cwd": str(writable)})
     assert dec_escape.action == "approve"
+
+    quoted_escape_patch = (
+        '--- a/../other_project/secret.py\n'
+        '+++ "b/../other_project/secret.py"\n'
+    )
+    dec_quoted_escape = engine.evaluate(
+        "file_patch", {"patch": quoted_escape_patch, "cwd": str(writable)}
+    )
+    assert dec_quoted_escape.action == "approve"
+    assert dec_quoted_escape.rule_id == "patch_outside_writable_root"
 
     forbidden_patch = "--- a/.env\n+++ b/.env\n"
     dec_forbid = engine.evaluate("file_patch", {"patch": forbidden_patch, "cwd": str(writable)})
@@ -115,6 +134,41 @@ def test_strict_readonly_mode_blocks_mutations(tmp_path: Path) -> None:
     assert engine.evaluate("file_write", {"path": str(writable / "a.txt")}).action == "deny"
     assert engine.evaluate("run_python", {"code": "print(1)", "cwd": str(writable)}).action == "deny"
     assert engine.evaluate("gui_action", {"window_id": "1", "state_id": "s", "actions": []}).action == "deny"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device/extended path semantics")
+def test_windows_device_prefix_cannot_bypass_policy_roots(tmp_path: Path) -> None:
+    engine, writable, _ = make_engine(tmp_path, mode="turbo")
+
+    system_write = engine.evaluate(
+        "file_write",
+        {"path": r"\\?\C:\Windows\System32\evil.dll", "content": "x"},
+    )
+    assert system_write.action == "approve"
+    assert system_write.rule_id == "system_path_write_approval"
+
+    with pytest.raises(PermissionError):
+        engine.add_session_writable_root(r"\\?\C:\Windows\System32")
+
+    private = tmp_path / "private"
+    private.mkdir()
+    guarded = PolicyEngine(PolicyConfig(
+        mode="guarded_workspace",
+        default_workspace=str(writable),
+        writable_roots=[str(writable)],
+        extra_forbidden_paths=[str(private)],
+    ))
+    prefixed_private = "\\\\?\\" + str(private / "x.txt")
+    assert guarded.evaluate("file_read", {"path": prefixed_private}).action == "deny"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device/extended path semantics")
+def test_quoted_absolute_git_patch_target_is_system_protected(tmp_path: Path) -> None:
+    engine, writable, _ = make_engine(tmp_path, mode="turbo")
+    patch = '--- a/x\n+++ "b/C:/Windows/System32/evil.dll"\n'
+    decision = engine.evaluate("file_patch", {"patch": patch, "cwd": str(writable)})
+    assert decision.action == "approve"
+    assert decision.rule_id == "system_patch_approval"
 
 
 def test_high_risk_special_tools_require_approval(tmp_path: Path) -> None:

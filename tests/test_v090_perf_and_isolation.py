@@ -696,3 +696,165 @@ async def test_gui_o1_hwnd_and_browser_context_cleanup_and_jpeg_passthrough(
         enc_spy.assert_not_called()
     finally:
         tools.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #10 Hardening Regressions (Scoped Shell/Py Sessions, cwd='.', Grants, OAuth, Bind)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mcp_session_scoped_shell_python_cwd_dot_and_cleanup(tmp_path: Path) -> None:
+    ws_a = tmp_path / "ws_a"
+    sub_a = ws_a / "nested_a"
+    sub_a.mkdir(parents=True)
+    ws_b = tmp_path / "ws_b"
+    sub_b = ws_b / "nested_b"
+    sub_b.mkdir(parents=True)
+
+    cfg, _ = _make_cfg(tmp_path, a=ws_a, b=ws_b)
+    runtime = GuardRuntime(cfg)
+    app = create_standalone_app(runtime)
+    transport = httpx.ASGITransport(app=app)
+
+    async def _rpc(client: httpx.AsyncClient, method: str, params: dict[str, Any], sid: str | None = None, req_id: int = 1):
+        headers = {"Mcp-Session-Id": sid} if sid else {}
+        resp = await client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+        )
+        assert resp.status_code == 200
+        return resp, resp.json()
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as client:
+            # 1. bind_workspace without Mcp-Session-Id must fail honestly instead of faking ok=True
+            _, r_nosid = await _rpc(
+                client,
+                "tools/call",
+                {"name": "task_context", "arguments": {"action": "bind_workspace", "workspace": str(ws_a)}},
+                sid=None,
+            )
+            p_nosid = json.loads(r_nosid["result"]["content"][0]["text"])
+            assert p_nosid["ok"] is False
+
+            # Initialize two distinct MCP sessions and bind distinct workspaces
+            r_init_a, _ = await _rpc(client, "initialize", {"protocolVersion": "2025-03-26"}, req_id=1)
+            r_init_b, _ = await _rpc(client, "initialize", {"protocolVersion": "2025-03-26"}, req_id=2)
+            sid_a = r_init_a.headers["Mcp-Session-Id"]
+            sid_b = r_init_b.headers["Mcp-Session-Id"]
+
+            await _rpc(client, "tools/call", {"name": "task_context", "arguments": {"action": "bind_workspace", "workspace": str(ws_a)}}, sid=sid_a)
+            await _rpc(client, "tools/call", {"name": "task_context", "arguments": {"action": "bind_workspace", "workspace": str(ws_b)}}, sid=sid_b)
+
+            # 2. Both sessions use the SAME shell session name "dev": must be completely isolated
+            if sys.platform == "win32":
+                cd_a = "Set-Location 'nested_a'; $env:WHO = 'A'; Write-Output (Get-Location).Path"
+                cd_b = "Set-Location 'nested_b'; $env:WHO = 'B'; Write-Output (Get-Location).Path"
+                chk = 'Write-Output "WHO=$($env:WHO)|DIR=$((Get-Location).Path)"'
+            else:
+                cd_a = "cd nested_a; export WHO=A; pwd"
+                cd_b = "cd nested_b; export WHO=B; pwd"
+                chk = 'echo "WHO=$WHO|DIR=$(pwd)"'
+
+            await _rpc(client, "tools/call", {"name": "run_shell", "arguments": {"command": cd_a, "session": "dev"}}, sid=sid_a)
+            await _rpc(client, "tools/call", {"name": "run_shell", "arguments": {"command": cd_b, "session": "dev"}}, sid=sid_b)
+
+            # Passing cwd="." (common LLM default) MUST preserve the session's current directory!
+            _, chk_a = await _rpc(client, "tools/call", {"name": "run_shell", "arguments": {"command": chk, "cwd": ".", "session": "dev"}}, sid=sid_a)
+            _, chk_b = await _rpc(client, "tools/call", {"name": "run_shell", "arguments": {"command": chk, "cwd": ".", "session": "dev"}}, sid=sid_b)
+            pa = json.loads(chk_a["result"]["content"][0]["text"])
+            pb = json.loads(chk_b["result"]["content"][0]["text"])
+            assert "WHO=A" in pa["stdout"] and "nested_a" in pa["stdout"]
+            assert "WHO=B" in pb["stdout"] and "nested_b" in pb["stdout"]
+            assert pa["shell_sessions"] == ["dev"]
+            assert pb["shell_sessions"] == ["dev"]
+
+            # 3. Both sessions use the SAME python session name "main": must be completely isolated
+            await _rpc(client, "tools/call", {"name": "run_python", "arguments": {"code": "val = 'from_A'", "session": "main"}}, sid=sid_a)
+            await _rpc(client, "tools/call", {"name": "run_python", "arguments": {"code": "val = 'from_B'", "session": "main"}}, sid=sid_b)
+            _, py_a = await _rpc(client, "tools/call", {"name": "run_python", "arguments": {"code": "print(val)", "session": "main"}}, sid=sid_a)
+            _, py_b = await _rpc(client, "tools/call", {"name": "run_python", "arguments": {"code": "print(val)", "session": "main"}}, sid=sid_b)
+            assert "from_A" in json.loads(py_a["result"]["content"][0]["text"])["stdout"]
+            assert "from_B" in json.loads(py_b["result"]["content"][0]["text"])["stdout"]
+
+            # 4. machine_profile reflects current session's workspace & active task; complete_task unbinds session task
+            _, ta = await _rpc(client, "tools/call", {"name": "task_begin", "arguments": {"title": "Alpha Only"}}, sid=sid_a)
+            tid_a = json.loads(ta["result"]["content"][0]["text"])["task_id"]
+            _, prof_a = await _rpc(client, "tools/call", {"name": "machine_profile", "arguments": {"section": "guard"}}, sid=sid_a)
+            guard_a = json.loads(prof_a["result"]["content"][0]["text"])["data"]
+            assert guard_a["session_workspace"] == str(ws_a.resolve())
+            assert guard_a["active_task"]["task_id"] == tid_a
+
+            await _rpc(client, "tools/call", {"name": "task_context", "arguments": {"action": "complete", "summary": "done"}}, sid=sid_a)
+            sess_a_info = next(s for s in runtime.tasks.list_sessions() if s["session_id"] == sid_a)
+            assert sess_a_info["active_task_id"] is None
+
+            # 5. DELETE /mcp tears down sid_a's shell & python workers without affecting sid_b
+            r_del = await client.delete("/mcp", headers={"Mcp-Session-Id": sid_a})
+            assert r_del.status_code == 200
+            assert runtime.toolset._shell_pool.list_sessions(owner_id=sid_a) == []
+            assert runtime.toolset._shell_pool.list_sessions(owner_id=sid_b) == ["dev"]
+            assert runtime.toolset._py_kernels.list_sessions(owner_id=sid_a) == []
+            assert len(runtime.toolset._py_kernels.list_sessions(owner_id=sid_b)) == 1
+    finally:
+        runtime.oauth.close()
+        runtime.toolset.close()
+        runtime.tasks.close()
+        runtime.event_bus.close()
+
+
+def test_suggested_grant_directory_uses_session_base_and_oauth_ordered_flush(tmp_path: Path) -> None:
+    from win_mcp_guard.oauth import OAuthClient, OAuthServer
+
+    # 1. suggested_grant_directory resolves relative write target against session workspace, not default_workspace
+    ws_default = tmp_path / "default_ws"
+    ws_session = tmp_path / "session_ws"
+    ws_default.mkdir()
+    ws_session.mkdir()
+    cfg = GuardConfig.model_validate(
+        {
+            "oauth": {"enabled": True, "state_dir": str(tmp_path / "state")},
+            "policy": {
+                "mode": "guarded_workspace",
+                "default_workspace": str(ws_default),
+                "writable_roots": [str(ws_default)],
+                "enable_write_outside_approval": True,
+            },
+        }
+    )
+    policy = PolicyEngine(cfg.policy)
+    dec = policy.evaluate("file_write", {"path": "sub/report.txt", "content": "hi"}, base=ws_session)
+    assert dec.action == "approve"
+    grant_dir = policy.suggested_grant_directory(dec, base=ws_session)
+    assert grant_dir == str((ws_session / "sub").resolve())
+
+    # 2. OAuth ordered persistence + flush guarantees latest generation wins without race overwrite
+    bus = EventBus()
+    from win_mcp_guard.redactor import SecretRedactor
+
+    redactor = SecretRedactor(cfg.redactor)
+    oauth = OAuthServer(cfg, event_bus=bus, redactor=redactor)
+    try:
+        for i in range(15):
+            with oauth._lock:
+                oauth._clients[f"cid_{i}"] = OAuthClient(
+                    client_id=f"cid_{i}",
+                    redirect_uris=["http://127.0.0.1/cb"],
+                    client_name=f"client-{i}",
+                    created_at=1000 + i,
+                    approved=True,
+                )
+                oauth._save_clients_locked()
+        oauth.flush()
+    finally:
+        oauth.close()
+
+    reloaded = OAuthServer(cfg, event_bus=bus, redactor=redactor)
+    try:
+        assert len(reloaded._clients) == 15
+        assert "cid_14" in reloaded._clients
+    finally:
+        reloaded.close()
+        bus.close()

@@ -4,16 +4,15 @@
 
 ### 极致性能优化 + 持久化 Shell 会话 + MCP 会话级上下文隔离
 
-- **快速 JSON**：新增 `json_fast.py`（orjson + 标准库回退）；审计 JSONL 序列化移出热路径；OAuth 状态后台写盘；控制台改用 `FastJSONResponse` 与单一 SSE 广播 hub。
-- **策略引擎**：统一 LRU+TTL 路径缓存（`invalidate_path_cache()`）、预归一化根目录、`evaluate(..., base=...)` 支持会话工作区。
+- **快速 JSON**：新增 `json_fast.py`（orjson + 标准库回退）；审计 JSONL 序列化移出热路径；OAuth 状态改为单写线程代号保序后台写盘并支持退出 `flush()`/`close()`；控制台改用 `FastJSONResponse` 与单一 SSE 广播 hub。
+- **策略引擎**：统一 LRU+TTL 路径缓存（`invalidate_path_cache()`）、预归一化根目录、`evaluate(..., base=...)` 与 `suggested_grant_directory(..., base=...)` 均支持会话工作区；同步吸纳 `@yuhongyu123789` 贡献的 Windows 扩展设备路径前缀（`\\?\`）归一化、统一 `parse_patch_header_path()` 引号路径解析与 `file_delete` 空路径防误删拦截（PR #6 / #7）。
 - **Everything 搜索**：优先 Win32 IPC，回退 `es.exe`；去除冗余 forbidden 重检。
-- **ShellPool / PyKernel**：槽位文件复用、2MB 输出上限、POSIX `killpg`、`_max_total` 严格限流；新增命名持久化 Shell 会话 `run_shell(session=, reset=)`（空闲回收 + LRU 淘汰）；PyKernel 使用固定槽位输出文件。
-- **会话隔离**（借鉴 Gemini-Bridge，无 SQLite 锁、无重型安全校验）：`CURRENT_SESSION_ID` / `CURRENT_SESSION_WORKSPACE` ContextVar、`SessionContext`（持久化，上限 64）、`task_context(action="bind_workspace")`、`DELETE /mcp` 清理会话；`session_id=None` 保持旧的全局行为。
-- **MCP 服务**：`tools/list` 预编码缓存（按 `ToolControls.revision` 失效）、`tools/call` 响应预序列化（JSON / SSE）。
-- **文件工具**：分条带写锁、`file_edit` 宽容匹配（行尾空白 / 相对缩进自动重排）、`closest_lines` 提示、可选 `expected_sha256`、返回 `sha256`、快速变更回执、`file_patch` 统计修正。
+- **ShellPool / PyKernel**：槽位文件复用、2MB 输出上限、POSIX `killpg`、`_max_total` 严格限流；新增命名持久化 Shell 会话 `run_shell(session=, reset=)`（空闲回收 + LRU 淘汰 + 锁内 `in_use` 防误杀 + `cwd="."` 保留当前目录）；融合 `@yuhongyu123789` 的 `PyKernelManager` 硬上限与 busy reset 串行化（PR #9），并实现 Shell / Python 持久会话按 MCP `session_id` 隔离及 `DELETE /mcp` 自动回收。
+- **会话隔离**（借鉴 Gemini-Bridge，无 SQLite 锁、无重型安全校验）：`CURRENT_SESSION_ID` / `CURRENT_SESSION_WORKSPACE` ContextVar、`SessionContext`（持久化，上限 64）、`task_context(action="bind_workspace")`、`machine_profile` 会话工作区/任务感知、`complete_task` 解绑与 `DELETE /mcp` 清理会话；`session_id=None` 保持旧的全局行为。
+- **MCP 服务与异常兜底**：`tools/list` 预编码缓存（按 `ToolControls.revision` 失效）、`tools/call` 响应预序列化（JSON / SSE）；合入 `@yuhongyu123789` 的 `NativeToolsRegistry.call` 与 `handle_rpc_message` 异常兜底，确保工具报错不再掐断 JSON-RPC / SSE 连接（PR #8）。
+- **文件工具**：分条带写锁、`file_edit` 宽容匹配（行尾空白 / 相对缩进自动重排）、`closest_lines` 提示、可选 `expected_sha256`、返回 `sha256`、快速变更回执、`file_patch` 统计修正；吸纳 `@yuhongyu123789` 的流式/分页 GB18030 与 UTF-8 BOM 自动编码检测、混合 CRLF/LF 行尾保真及 `\ No newline at end of file` 支持（PR #7）。
 - **其他**：XLSX 流式 `iterparse` 读取；浏览器 JPEG 零重编码直通与上下文清理；GUI 优先 `ControlFromHandle(hwnd)`。
-- **测试**：新增 `tests/test_v090_perf_and_isolation.py`（10 项）；全量 136 passed / 2 skipped / 6 failed（6 项为 Linux 下 Windows 反斜杠路径的既有失败，与 v0.8.0 基线一致，Windows 上应通过）。
-- **基准（Linux VM，仅供参考）**：`event_bus.emit`×1000 6.7ms、2MB 端到端 71ms（v0.8.0 约 260ms）、`py_kernel` 热调用 ~1.9ms/次。
+- **验证与基准（Windows 11 同机实测）**：全量 `pytest` **154 passed, 1 skipped**（含 `tests/test_v090_perf_and_isolation.py` 12 项及 PR #6/#7/#8/#9 9 项回归用例）；相对 v0.8.0：`event_bus.emit`×1000 `6.5ms → 1.5ms`（4.3×）、2MB 端到端 `43.6ms → 23.5ms`（1.9×）、事件循环最大停顿 `49.0ms → 15.6ms`（3.1×）、`py_kernel` 热调用 `2.4ms → 1.6ms/次`（1.5×）、`shell_pool` `19.3ms → 15.0ms/次`。
 
 ## v0.8.0 (2026-12-23)
 

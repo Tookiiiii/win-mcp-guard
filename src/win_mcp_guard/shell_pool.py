@@ -960,6 +960,7 @@ class ShellPool:
         self._sessions_lock = threading.Lock()
         self._named_sessions: dict[str, PersistentShell] = {}
         self._named_locks: dict[str, threading.Lock] = {}
+        self._named_spawning = 0
         self._reaper_stop = threading.Event()
         self._reaper = threading.Thread(target=self._reap_loop, name="wmg-sh-reaper", daemon=True)
         self._reaper.start()
@@ -1127,9 +1128,46 @@ class ShellPool:
             raise ValueError("session must match ^[A-Za-z0-9._-]{1,48}$")
         return clean
 
-    def list_sessions(self) -> list[str]:
+    @staticmethod
+    def _scope_session_key(owner_id: str | None, session_name: str) -> str:
+        oid = (owner_id or "").strip()
+        return f"{oid}::{session_name}" if oid else session_name
+
+    def list_sessions(self, *, owner_id: str | None = None) -> list[str]:
+        oid = (owner_id or "").strip()
+        prefix = f"{oid}::" if oid else ""
         with self._sessions_lock:
-            return [name for name, sh in self._named_sessions.items() if sh.healthy]
+            out: list[str] = []
+            for key, sh in self._named_sessions.items():
+                if not sh.healthy:
+                    continue
+                if prefix:
+                    if key.startswith(prefix):
+                        out.append(key[len(prefix) :])
+                elif "::" not in key:
+                    out.append(key)
+            return out
+
+    def clear_owner_sessions(self, owner_id: str) -> int:
+        """Close and remove all named persistent shells owned by an MCP session."""
+        oid = (owner_id or "").strip()
+        if not oid:
+            return 0
+        prefix = f"{oid}::"
+        to_close: list[PersistentShell] = []
+        with self._sessions_lock:
+            for key in [k for k in self._named_sessions if k.startswith(prefix)]:
+                sh = self._named_sessions.pop(key, None)
+                if sh is not None:
+                    to_close.append(sh)
+            for key in [k for k in self._named_locks if k.startswith(prefix)]:
+                lk = self._named_locks.get(key)
+                if lk is not None and not lk.locked():
+                    self._named_locks.pop(key, None)
+        for sh in to_close:
+            with contextlib.suppress(Exception):
+                sh.close()
+        return len(to_close)
 
     def run_session_steps(
         self,
@@ -1141,32 +1179,41 @@ class ShellPool:
         timeout_s: int,
         stop_on_error: bool = True,
         reset: bool = False,
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute command(s) inside a named persistent shell session (keeps cwd, env vars, and venvs)."""
         sname = self.validate_session_name(session_name)
+        skey = self._scope_session_key(owner_id, sname)
         with self._sessions_lock:
             if self._closed:
                 raise RuntimeError("ShellPool is closed")
-            slock = self._named_locks.get(sname)
+            slock = self._named_locks.get(skey)
             if slock is None:
                 slock = threading.Lock()
-                self._named_locks[sname] = slock
+                self._named_locks[skey] = slock
 
         with slock:
             restarted = False
             evicted: PersistentShell | None = None
             old_sh: PersistentShell | None = None
+            sh: PersistentShell | None = None
+            reserved_spawn = False
+
             with self._sessions_lock:
                 if self._closed:
                     raise RuntimeError("ShellPool is closed")
-                existing = self._named_sessions.get(sname)
+                existing = self._named_sessions.get(skey)
                 if existing is not None and (reset or not existing.healthy):
-                    old_sh = self._named_sessions.pop(sname, None)
+                    old_sh = self._named_sessions.pop(skey, None)
                     existing = None
                     restarted = True
 
-                if existing is None:
-                    if len(self._named_sessions) >= self._max_named_sessions:
+                if existing is not None:
+                    # Mark in_use INSIDE _sessions_lock so reaper/LRU eviction can never close it mid-flight
+                    existing.in_use = True
+                    sh = existing
+                else:
+                    if len(self._named_sessions) + self._named_spawning >= self._max_named_sessions:
                         idle_candidates = [
                             (k, s) for k, s in self._named_sessions.items() if not s.in_use
                         ]
@@ -1174,8 +1221,10 @@ class ShellPool:
                             raise RuntimeError(
                                 f"All {self._max_named_sessions} named shell sessions are busy; retry shortly."
                             )
-                        victim_name, evicted = min(idle_candidates, key=lambda kv: kv[1].last_used)
-                        self._named_sessions.pop(victim_name, None)
+                        victim_key, evicted = min(idle_candidates, key=lambda kv: kv[1].last_used)
+                        self._named_sessions.pop(victim_key, None)
+                    self._named_spawning += 1
+                    reserved_spawn = True
 
             if old_sh is not None:
                 with contextlib.suppress(Exception):
@@ -1184,22 +1233,29 @@ class ShellPool:
                 with contextlib.suppress(Exception):
                     evicted.close()
 
-            with self._sessions_lock:
-                sh = self._named_sessions.get(sname)
             if sh is None:
-                sh = self._spawn(persistent_state=True, tag=f"sess_{sname[:12]}")
+                try:
+                    new_sh = self._spawn(persistent_state=True, tag=f"sess_{sname[:12]}")
+                except Exception:
+                    if reserved_spawn:
+                        with self._sessions_lock:
+                            self._named_spawning = max(0, self._named_spawning - 1)
+                    raise
                 restarted = True
                 effective_cwd = cwd or initial_cwd
                 with self._sessions_lock:
+                    if reserved_spawn:
+                        self._named_spawning = max(0, self._named_spawning - 1)
                     if self._closed:
-                        sh.close()
+                        new_sh.close()
                         raise RuntimeError("ShellPool is closed")
-                    self._named_sessions[sname] = sh
+                    new_sh.in_use = True
+                    self._named_sessions[skey] = new_sh
+                    sh = new_sh
             else:
                 # Only force cd on existing persistent session if caller passed an explicit cwd!
                 effective_cwd = cwd
 
-            sh.in_use = True
             try:
                 res = sh.run_steps(
                     commands,
@@ -1210,17 +1266,20 @@ class ShellPool:
                     persist_state=True,
                 )
             finally:
-                sh.in_use = False
-                if not sh.healthy:
-                    with self._sessions_lock:
-                        if self._named_sessions.get(sname) is sh:
-                            self._named_sessions.pop(sname, None)
+                should_close = False
+                with self._sessions_lock:
+                    sh.in_use = False
+                    if not sh.healthy:
+                        if self._named_sessions.get(skey) is sh:
+                            self._named_sessions.pop(skey, None)
+                        should_close = True
+                if should_close:
                     with contextlib.suppress(Exception):
                         sh.close()
 
             res["session"] = sname
             res["session_restarted"] = restarted
-            res["shell_sessions"] = self.list_sessions()
+            res["shell_sessions"] = self.list_sessions(owner_id=owner_id)
             return res
 
     def reset(self) -> int:

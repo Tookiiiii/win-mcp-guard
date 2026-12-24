@@ -19,7 +19,7 @@ from .everything import EverythingClient
 from .policy import PolicyEngine
 from .task_store import TaskContinuityStore
 from .tool_controls import ToolControls
-from .tool_types import CURRENT_SESSION_ID
+from .tool_types import CURRENT_SESSION_ID, CURRENT_SESSION_WORKSPACE
 
 NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "everything_search": {
@@ -292,29 +292,35 @@ class NativeToolsRegistry:
         return send_windows_toast(title, message, app_id=app_id, level=level)
 
     async def call(self, tool_name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
-        if not self.handles(tool_name):
-            return {"ok": False, "error": f"Tool '{tool_name}' is disabled"}
-        args = arguments or {}
+        try:
+            if not self.handles(tool_name):
+                return {"ok": False, "error": f"Tool '{tool_name}' is disabled"}
+            args = arguments or {}
 
-        if tool_name == "everything_search":
-            query = str(args.get("query") or "").strip()
-            if not query:
-                return {"ok": False, "error": "query is required"}
-            max_results = int(args.get("max_results") or self._config.native_tools.everything.max_results)
-            max_results = max(1, min(max_results, 200))
-            return await self._everything.search_async(
-                query=query,
-                max_results=max_results,
-                path_prefix=args.get("path_prefix"),
-                extensions=args.get("extensions"),
-                regex=bool(args.get("regex", False)),
-                case_sensitive=bool(args.get("case_sensitive", False)),
-                files_only=bool(args.get("files_only", False)),
-                folders_only=bool(args.get("folders_only", False)),
-                exclude_noise=bool(args.get("exclude_noise", True)),
-            )
+            if tool_name == "everything_search":
+                query = str(args.get("query") or "").strip()
+                if not query:
+                    return {"ok": False, "error": "query is required"}
+                max_results = int(args.get("max_results") or self._config.native_tools.everything.max_results)
+                max_results = max(1, min(max_results, 200))
+                return await self._everything.search_async(
+                    query=query,
+                    max_results=max_results,
+                    path_prefix=args.get("path_prefix"),
+                    extensions=args.get("extensions"),
+                    regex=bool(args.get("regex", False)),
+                    case_sensitive=bool(args.get("case_sensitive", False)),
+                    files_only=bool(args.get("files_only", False)),
+                    folders_only=bool(args.get("folders_only", False)),
+                    exclude_noise=bool(args.get("exclude_noise", True)),
+                )
 
-        return await asyncio.to_thread(self._call_sync, tool_name, args)
+            return await asyncio.to_thread(self._call_sync, tool_name, args)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"Native tool '{tool_name}' failed: {type(exc).__name__}: {exc}",
+            }
 
     def _call_sync(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool_name == "desktop_notify":
@@ -331,6 +337,9 @@ class NativeToolsRegistry:
             level = str(args.get("level") or "info")
             return self._dispatch_toast(title, message, level=level)
 
+        sid = CURRENT_SESSION_ID.get()
+        session_ws = CURRENT_SESSION_WORKSPACE.get()
+
         if tool_name == "machine_profile":
             user_profile, source_path = self._load_profile_yaml()
             guard_info: dict[str, Any] = {
@@ -341,10 +350,12 @@ class NativeToolsRegistry:
                 "read_scope": "whole_pc_except_forbidden_zones",
                 "native_tools": [s["name"] for s in self.enabled_tool_schemas()],
             }
+            if session_ws is not None:
+                guard_info["session_workspace"] = str(session_ws)
             if self._tasks is not None:
-                active = self._tasks.active_task_summary()
+                active = self._tasks.active_task_summary(session_id=sid)
                 guard_info["active_task"] = active
-                guard_info["pending_user_notes_count"] = len(self._tasks.pending_user_notes())
+                guard_info["pending_user_notes_count"] = len(self._tasks.pending_user_notes(session_id=sid))
                 if active and active.get("status") == "active" and self.handles("task_context"):
                     guard_info["continuity_hint"] = (
                         f"Active task '{active['title']}' ({active['task_id']}) is in progress. "
@@ -375,8 +386,6 @@ class NativeToolsRegistry:
                 }
             return {"ok": True, "data": full_payload}
 
-        sid = CURRENT_SESSION_ID.get()
-
         if tool_name == "task_begin" and self._tasks is not None:
             title = str(args.get("title") or "").strip()
             if not title:
@@ -384,7 +393,7 @@ class NativeToolsRegistry:
             raw_ws = str(args.get("workspace") or "").strip()
             resolved_ws = ""
             if raw_ws:
-                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws)
+                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws, base=session_ws)
                 if self._policy.is_forbidden_path(str(res_ws_path)):
                     return {"ok": False, "error": f"Workspace path is forbidden: {res_ws_path}"}
                 resolved_ws = str(res_ws_path)
@@ -481,22 +490,26 @@ class NativeToolsRegistry:
                 limit = max(1, min(int(args.get("limit") or 15), 40))
                 return {"ok": True, "tasks": self._tasks.list_tasks(limit=limit), "sessions": self._tasks.list_sessions()}
             if action == "bind_workspace":
+                if not sid:
+                    return {
+                        "ok": False,
+                        "error": "No Mcp-Session-Id on this request; workspace binding requires an initialized MCP session.",
+                    }
                 raw_ws = str(args.get("workspace") or "").strip()
-                target_sid = sid or "default"
                 if not raw_ws:
-                    self._tasks.bind_session_workspace(target_sid, "")
+                    self._tasks.bind_session_workspace(sid, "")
                     return {
                         "ok": True,
-                        "session_id": target_sid,
+                        "session_id": sid,
                         "workspace": str(self._policy.default_workspace),
                         "reset_to_default": True,
                     }
-                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws)
+                _, res_ws_path = self._policy.resolve_tool_paths(raw_ws, base=session_ws)
                 if self._policy.is_forbidden_path(str(res_ws_path)):
                     return {"ok": False, "error": f"Workspace path is forbidden: {res_ws_path}"}
                 if not res_ws_path.exists() or not res_ws_path.is_dir():
                     return {"ok": False, "error": f"Workspace directory not found: {res_ws_path}"}
-                return self._tasks.bind_session_workspace(target_sid, res_ws_path)
+                return self._tasks.bind_session_workspace(sid, res_ws_path)
             if action == "checkpoint":
                 res = self._tasks.checkpoint_task(
                     task_id=tid,

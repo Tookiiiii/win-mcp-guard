@@ -983,7 +983,13 @@ class GuardTrayApplication:
                     except Exception:
                         pass
             finally:
-                # Flush buffered tasks & audit logs cleanly before forced exit failsafe
+                # Flush buffered OAuth state, tasks & audit logs cleanly before forced exit failsafe
+                oauth_srv = getattr(self.runtime, "oauth", None)
+                if oauth_srv is not None:
+                    try:
+                        oauth_srv.close(timeout=0.5)
+                    except Exception:
+                        pass
                 try:
                     self.runtime.tasks.close(timeout=0.8)
                 except Exception:

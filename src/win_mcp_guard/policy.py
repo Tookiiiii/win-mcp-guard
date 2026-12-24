@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -101,7 +102,6 @@ SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
 SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
 
 _SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|\||&&|\|\||;|\r|\n|`|\$\()")
-_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
 _PYTHON_SYSTEM_DANGER_RE = re.compile(
     r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|subprocess\.(?:run|popen|call|check_output))"
@@ -146,6 +146,34 @@ def _expand_windows_vars(raw: str) -> str:
         return os.environ.get(name, match.group(0))
 
     return re.sub(r"(?i)\$env:([A-Za-z_][A-Za-z0-9_]*)", _repl, expanded)
+
+
+def _strip_windows_device_prefix(path: str) -> str:
+    """Normalize Windows device/extended-length prefixes (\\\\?\\, \\\\.\\) for policy comparisons."""
+    if sys.platform != "win32" or not path:
+        return path
+    lowered = path.casefold()
+    if lowered.startswith("\\\\?\\unc\\"):
+        return "\\\\" + path[8:]
+    if lowered.startswith("//?/unc/"):
+        return "//" + path[8:]
+    if lowered.startswith(("\\\\?\\", "//?/", "\\\\.\\", "//./")):
+        return path[4:]
+    return path
+
+
+def _norm_policy_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(path))))
+
+
+def parse_patch_header_path(line: str) -> str | None:
+    """Parse a unified-diff `---`/`+++` header consistently across policy and file_patch."""
+    if not line.startswith(("--- ", "+++ ")):
+        return None
+    raw = line[4:].strip().split("\t", 1)[0].strip().strip('"')
+    if raw.startswith(("a/", "b/")):
+        raw = raw[2:]
+    return raw
 
 
 _SPILL_HANDLE_RE = re.compile(r"^spill:([0-9a-fA-F]{6,12})$")
@@ -209,19 +237,13 @@ class PolicyEngine:
     def _compile(self) -> None:
         self._default_workspace = self._canonical_path(self._config.default_workspace)
         self._writable_roots = [self._canonical_path(p) for p in self._config.writable_roots]
-        self._writable_roots_norm = tuple(
-            os.path.normcase(os.path.normpath(str(p))) for p in self._writable_roots
-        )
+        self._writable_roots_norm = tuple(_norm_policy_path(p) for p in self._writable_roots)
         self._extra_forbidden = [self._canonical_path(p) for p in self._config.extra_forbidden_paths]
-        self._extra_forbidden_norm = tuple(
-            os.path.normcase(os.path.normpath(str(p))) for p in self._extra_forbidden
-        )
+        self._extra_forbidden_norm = tuple(_norm_policy_path(p) for p in self._extra_forbidden)
         self._system_write_roots = [
             self._canonical_path(p) for p in self._config.system_write_protected_roots
         ]
-        self._system_write_roots_norm = tuple(
-            os.path.normcase(os.path.normpath(str(p))) for p in self._system_write_roots
-        )
+        self._system_write_roots_norm = tuple(_norm_policy_path(p) for p in self._system_write_roots)
         self._forbidden_segments = [
             _norm_slash(seg).strip("/") for seg in self._config.forbidden_segments if seg.strip()
         ]
@@ -263,9 +285,7 @@ class PolicyEngine:
         return [*self._writable_roots, *self._session_writable_roots]
 
     def _refresh_session_roots_norm(self) -> None:
-        self._session_writable_roots_norm = tuple(
-            os.path.normcase(os.path.normpath(str(p))) for p in self._session_writable_roots
-        )
+        self._session_writable_roots_norm = tuple(_norm_policy_path(p) for p in self._session_writable_roots)
 
     def add_session_writable_root(self, raw_path: str | Path) -> Path:
         target = self._canonical_path(raw_path)
@@ -274,16 +294,16 @@ class PolicyEngine:
             raise PermissionError(f"Cannot grant forbidden path: {reason}")
         if self._is_system_protected(str(target)):
             raise PermissionError(f"Cannot hot-grant Windows system/program directory: {target}")
-        if not any(os.path.normcase(str(p)) == os.path.normcase(str(target)) for p in self._session_writable_roots):
+        if not any(_norm_policy_path(p) == _norm_policy_path(target) for p in self._session_writable_roots):
             self._session_writable_roots.append(target)
             self._refresh_session_roots_norm()
         return target
 
     def remove_session_writable_root(self, raw_path: str | Path) -> bool:
-        target = os.path.normcase(str(self._canonical_path(raw_path)))
+        target = _norm_policy_path(self._canonical_path(raw_path))
         before = len(self._session_writable_roots)
         self._session_writable_roots = [
-            p for p in self._session_writable_roots if os.path.normcase(str(p)) != target
+            p for p in self._session_writable_roots if _norm_policy_path(p) != target
         ]
         changed = len(self._session_writable_roots) < before
         if changed:
@@ -294,7 +314,12 @@ class PolicyEngine:
         self._session_writable_roots.clear()
         self._session_writable_roots_norm = ()
 
-    def suggested_grant_directory(self, decision: PolicyDecision) -> str | None:
+    def suggested_grant_directory(
+        self,
+        decision: PolicyDecision,
+        *,
+        base: Path | None = None,
+    ) -> str | None:
         if decision.rule_id not in {
             "outside_writable_root_approval",
             "patch_outside_writable_root",
@@ -304,7 +329,7 @@ class PolicyEngine:
             return None
         if not decision.targets:
             return None
-        _, resolved = self.resolve_tool_paths(decision.targets[0])
+        _, resolved = self.resolve_tool_paths(decision.targets[0], base=base)
         candidate = resolved if resolved.is_dir() else resolved.parent
         if self.is_forbidden_path(str(candidate)) or self._is_system_protected(str(candidate)):
             return None
@@ -373,15 +398,15 @@ class PolicyEngine:
             return False
 
     def _is_under(self, path: Path, root: Path) -> bool:
-        p_norm = os.path.normcase(os.path.normpath(str(path)))
-        r_norm = os.path.normcase(os.path.normpath(str(root)))
+        p_norm = _norm_policy_path(path)
+        r_norm = _norm_policy_path(root)
         return self._is_under_norm(p_norm, r_norm)
 
     def _check_candidate_forbidden(self, candidate: Path) -> str | None:
         cand_str = str(candidate)
         # 1. Explicit forbidden absolute paths
         if self._extra_forbidden_norm:
-            p_norm = os.path.normcase(os.path.normpath(cand_str))
+            p_norm = _norm_policy_path(cand_str)
             for forbidden_root, r_norm in zip(self._extra_forbidden, self._extra_forbidden_norm):
                 if self._is_under_norm(p_norm, r_norm):
                     return f"Path hits forbidden directory: {forbidden_root}"
@@ -427,11 +452,11 @@ class PolicyEngine:
         if reason is not None:
             return False
         candidates_norm = (
-            (os.path.normcase(os.path.normpath(str(lexical))),)
+            (_norm_policy_path(lexical),)
             if lexical == resolved
             else (
-                os.path.normcase(os.path.normpath(str(lexical))),
-                os.path.normcase(os.path.normpath(str(resolved))),
+                _norm_policy_path(lexical),
+                _norm_policy_path(resolved),
             )
         )
         for p_norm in candidates_norm:
@@ -448,12 +473,12 @@ class PolicyEngine:
         if not self._system_write_roots_norm:
             return False
         lexical, resolved, _ = self._resolve_and_check_cached(raw_path, base=base)
-        p_lex = os.path.normcase(os.path.normpath(str(lexical)))
+        p_lex = _norm_policy_path(lexical)
         for sys_norm in self._system_write_roots_norm:
             if self._is_under_norm(p_lex, sys_norm):
                 return True
         if resolved != lexical:
-            p_res = os.path.normcase(os.path.normpath(str(resolved)))
+            p_res = _norm_policy_path(resolved)
             for sys_norm in self._system_write_roots_norm:
                 if self._is_under_norm(p_res, sys_norm):
                     return True
@@ -526,9 +551,11 @@ class PolicyEngine:
 
     def _extract_patch_paths(self, patch_text: str, cwd_path: Path) -> list[str]:
         found: list[str] = []
-        for match in _DIFF_HEADER_RE.finditer(patch_text):
-            candidate = match.group(1).strip().strip('"')
-            if candidate in {"/dev/null", "dev/null", ""}:
+        for line in patch_text.splitlines():
+            if not line.startswith(("--- ", "+++ ")):
+                continue
+            candidate = parse_patch_header_path(line)
+            if not candidate or candidate in {"/dev/null", "dev/null"}:
                 continue
             found.append(candidate)
         return list(dict.fromkeys(found))
@@ -773,7 +800,16 @@ class PolicyEngine:
 
         # 7. File delete
         if tool_name in DELETE_PATH_TOOLS:
-            raw_path = str(args.get("path", ""))
+            raw_path = args.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return PolicyDecision(
+                    action="deny",
+                    risk="high",
+                    rule_id="file_delete_missing_path",
+                    reason="file_delete requires an explicit non-empty path.",
+                    summary="file_delete(<missing path>)",
+                    targets=(),
+                )
             recursive = bool(args.get("recursive", False))
             reason = self.forbidden_reason(raw_path, base=base)
             if reason:

@@ -58,6 +58,7 @@ from .py_kernel import PyKernelManager
 from .shell_pool import ShellPool, _kill_pid_tree
 from .tool_schemas import build_builtin_tool_schemas
 from .tool_types import (
+    CURRENT_SESSION_ID,
     ToolOutput,
     _BLOCKED_ENV_EXACT,
     _BLOCKED_ENV_PREFIXES,
@@ -365,6 +366,7 @@ class BuiltinToolset(FileToolsMixin, GuiToolsMixin, BrowserToolsMixin):
         stop_on_error: bool,
         session_name: str = "",
         reset_session: bool = False,
+        owner_id: str | None = None,
     ) -> ToolOutput:
         t0 = time.perf_counter()
         if session_name:
@@ -382,6 +384,7 @@ class BuiltinToolset(FileToolsMixin, GuiToolsMixin, BrowserToolsMixin):
                     timeout_s=timeout_s,
                     stop_on_error=stop_on_error,
                     reset=reset_session,
+                    owner_id=owner_id,
                 )
             except ValueError as exc:
                 return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
@@ -666,7 +669,12 @@ foreach ($__step in $__manifest.steps) {
     def _run_shell(self, args: dict[str, Any]) -> ToolOutput:
         explicit_cwd_raw = str(args.get("cwd") or "").strip()
         default_cwd = self._resolve(".")
-        if explicit_cwd_raw:
+        session_name = str(args.get("session") or "").strip()
+        reset_session = bool(args.get("reset", False))
+        mcp_sid = CURRENT_SESSION_ID.get()
+
+        # When continuing a persistent shell session, omit/bare "." means "keep the session's current directory"
+        if explicit_cwd_raw and not (session_name and explicit_cwd_raw == "."):
             cwd = self._resolve(explicit_cwd_raw)
             if not cwd.exists():
                 return ToolOutput({"ok": False, "error": f"Working directory not found: {cwd}"}, is_error=True)
@@ -681,8 +689,6 @@ foreach ($__step in $__manifest.steps) {
             1,
             min(int(args.get("timeout_s") or self._tcfg.shell_default_timeout_s), self._tcfg.shell_max_timeout_s),
         )
-        session_name = str(args.get("session") or "").strip()
-        reset_session = bool(args.get("reset", False))
 
         raw_commands = args.get("commands")
         if isinstance(raw_commands, list) and raw_commands:
@@ -701,6 +707,7 @@ foreach ($__step in $__manifest.steps) {
                 stop_on_error=stop_on_error,
                 session_name=session_name,
                 reset_session=reset_session,
+                owner_id=mcp_sid,
             )
 
         command = str(args.get("command") or "")
@@ -723,6 +730,7 @@ foreach ($__step in $__manifest.steps) {
                     timeout_s=timeout_s,
                     stop_on_error=True,
                     reset=reset_session,
+                    owner_id=mcp_sid,
                 )
             except ValueError as exc:
                 return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
@@ -816,6 +824,7 @@ foreach ($__step in $__manifest.steps) {
                     {"ok": False, "error": "Persistent Python kernel is disabled by configuration."},
                     is_error=True,
                 )
+            mcp_sid = CURRENT_SESSION_ID.get()
             try:
                 kres = self._py_kernels.run(
                     session_name,
@@ -824,6 +833,7 @@ foreach ($__step in $__manifest.steps) {
                     python_executable=py_exe,
                     timeout_s=timeout_s,
                     reset=reset_session,
+                    owner_id=mcp_sid,
                 )
             except ValueError as exc:
                 return ToolOutput({"ok": False, "error": str(exc)}, is_error=True)
@@ -837,7 +847,7 @@ foreach ($__step in $__manifest.steps) {
                 "ok": (exit_code == 0 and not timed_out),
                 "session": session_name,
                 "kernel_restarted": bool(kres["kernel_restarted"]),
-                "python_sessions": self._py_kernels.list_sessions(),
+                "python_sessions": self._py_kernels.list_sessions(owner_id=mcp_sid),
                 "python_executable": py_exe,
                 "exit_code": exit_code,
                 "timed_out": timed_out,
@@ -1173,6 +1183,18 @@ foreach ($__step in $__manifest.steps) {
         if not self._readonly_tools_cache:
             self.tool_schemas()
         return tool_name in self._readonly_tools_cache and self.is_tool_enabled(tool_name)
+
+    def clear_mcp_session(self, session_id: str | None) -> None:
+        """Tear down persistent shell/python workers owned by a closed MCP session."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        if self._shell_pool is not None:
+            with contextlib.suppress(Exception):
+                self._shell_pool.clear_owner_sessions(sid)
+        if self._py_kernels is not None:
+            with contextlib.suppress(Exception):
+                self._py_kernels.clear_owner_sessions(sid)
 
     def close(self) -> None:
         self.kill_all_jobs()

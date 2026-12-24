@@ -433,6 +433,7 @@ def create_standalone_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await idle_task
             runtime.updater.stop()
+            oauth.close()
             runtime.tasks.close()
             runtime.event_bus.close()
             tools.close()
@@ -526,7 +527,7 @@ def create_standalone_app(
             return FastJSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
         return FastJSONResponse({"ok": True, "mode": runtime.mode})
 
-    async def handle_rpc_message(
+    async def _handle_rpc_message_impl(
         msg: dict[str, Any],
         *,
         session_id: str | None,
@@ -647,7 +648,7 @@ def create_standalone_app(
                     )
 
                 if decision.action == "approve":
-                    grant_dir = runtime.policy.suggested_grant_directory(decision)
+                    grant_dir = runtime.policy.suggested_grant_directory(decision, base=session_ws)
                     runtime.event_bus.emit(
                         kind="approval",
                         tool=tool_name,
@@ -738,6 +739,22 @@ def create_standalone_app(
                 CURRENT_SESSION_ID.reset(tok_sid)
 
         return _rpc_error(req_id, -32601, f"Method not found: {method}"), session_id
+
+    async def handle_rpc_message(
+        msg: dict[str, Any],
+        *,
+        session_id: str | None,
+        preencode: bool = False,
+    ) -> tuple[dict[str, Any] | bytes | None, str | None]:
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        try:
+            return await _handle_rpc_message_impl(msg, session_id=session_id, preencode=preencode)
+        except Exception as exc:
+            # Never tear down the HTTP/SSE transport on unexpected internal failures.
+            return (
+                _rpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}"),
+                session_id,
+            )
 
     @app.api_route("/mcp", methods=["HEAD", "OPTIONS"])
     async def mcp_head_or_options(request: Request):
@@ -930,6 +947,7 @@ def create_standalone_app(
             with sessions_lock:
                 sessions.pop(sid, None)
             runtime.tasks.clear_session(sid)
+            tools.clear_mcp_session(sid)
         return FastJSONResponse({"ok": True, "closed_session": sid})
 
     return app

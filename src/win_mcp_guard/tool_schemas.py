@@ -187,7 +187,10 @@ def build_builtin_tool_schemas(
                     "command": {"type": "string"},
                     "commands": {"type": "array", "items": {"type": "string"}},
                     "stop_on_error": {"type": "boolean", "default": True},
-                    "cwd": {"type": "string", "default": "."},
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory. Omit when reusing an existing `session` to preserve its current directory.",
+                    },
                     "timeout_s": {"type": "integer", "default": 30},
                     "session": {"type": "string"},
                     "reset": {"type": "boolean", "default": False},
