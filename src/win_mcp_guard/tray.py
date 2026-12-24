@@ -983,8 +983,23 @@ class GuardTrayApplication:
                     except Exception:
                         pass
             finally:
-                # Guarantee process exits cleanly within 1.2s even if Tk/SSE/pystray threads linger
-                time.sleep(1.0)
+                # Flush buffered OAuth state, tasks & audit logs cleanly before forced exit failsafe
+                oauth_srv = getattr(self.runtime, "oauth", None)
+                if oauth_srv is not None:
+                    try:
+                        oauth_srv.close(timeout=0.5)
+                    except Exception:
+                        pass
+                try:
+                    self.runtime.tasks.close(timeout=0.8)
+                except Exception:
+                    pass
+                try:
+                    self.runtime.event_bus.close(timeout=0.8)
+                except Exception:
+                    pass
+                # Guarantee process exits cleanly even if Tk/SSE/pystray threads linger
+                time.sleep(0.5)
                 os._exit(0)
 
         threading.Thread(target=_do_shutdown, name="win-mcp-guard-shutdown", daemon=True).start()

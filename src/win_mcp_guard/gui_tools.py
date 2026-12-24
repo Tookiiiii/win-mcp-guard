@@ -181,6 +181,11 @@ class GuiToolsMixin:
         title_filter = (title_contains or "").casefold().strip()
         if hwnd is None and not title_filter:
             return None
+        if hwnd is not None:
+            with contextlib.suppress(Exception):
+                direct = auto_mod.ControlFromHandle(int(hwnd))
+                if direct is not None:
+                    return direct
         root = auto_mod.GetRootControl()
         for ctrl in root.GetChildren():
             try:
@@ -190,9 +195,6 @@ class GuiToolsMixin:
                     return ctrl
             except Exception:
                 continue
-        if hwnd is not None:
-            with contextlib.suppress(Exception):
-                return auto_mod.ControlFromHandle(int(hwnd))
         return None
 
     def _collect_uia_elements(

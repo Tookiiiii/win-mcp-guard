@@ -56,7 +56,7 @@ def build_builtin_tool_schemas(
         },
         {
             "name": "file_edit",
-            "description": "Exact CRLF-safe search-and-replace edits (compact receipt; set return_diff=true for full diff).",
+            "description": "CRLF-safe search-and-replace with tolerant indent fallback and optional expected_sha256 concurrency check.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -73,6 +73,7 @@ def build_builtin_tool_schemas(
                             "required": ["old_text", "new_text"],
                         },
                     },
+                    "expected_sha256": {"type": "string"},
                     "return_diff": {"type": "boolean", "default": False},
                     "explanation": {"type": "string"},
                 },
@@ -179,15 +180,20 @@ def build_builtin_tool_schemas(
         },
         {
             "name": "run_shell",
-            "description": "Run a PowerShell command (`command`) or ordered batch (`commands`, max 20) in one UTF-8 session.",
+            "description": "Run a shell command (`command`) or batch (`commands`, max 20). Pass `session` to persist cwd/env/venv across calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
                     "commands": {"type": "array", "items": {"type": "string"}},
                     "stop_on_error": {"type": "boolean", "default": True},
-                    "cwd": {"type": "string", "default": "."},
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory. Omit when reusing an existing `session` to preserve its current directory.",
+                    },
                     "timeout_s": {"type": "integer", "default": 30},
+                    "session": {"type": "string"},
+                    "reset": {"type": "boolean", "default": False},
                     "explanation": {"type": "string"},
                 },
             },

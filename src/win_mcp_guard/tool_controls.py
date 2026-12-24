@@ -67,6 +67,7 @@ class ToolControls:
             self._missing["continuity"] = "任务服务不可用"
         self._overrides: dict[str, bool] = {}
         self._profile_override: str | None = None
+        self._revision: int = 0
         try:
             payload = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("overrides"), dict):
@@ -84,6 +85,10 @@ class ToolControls:
         except (OSError, ValueError) as exc:
             logging.getLogger(__name__).warning("Ignoring %s: %s", self._path, exc)
 
+    @property
+    def revision(self) -> int:
+        return self._revision
+
     def register_upstream_tools(self, names: Iterable[str], *, schemas: Iterable[dict[str, Any]] = ()) -> None:
         catalog = {name: {} for name in names if isinstance(name, str) and name.strip()}
         for schema in schemas:
@@ -91,6 +96,7 @@ class ToolControls:
                 catalog[schema["name"]] = schema
         with self._lock:
             self._upstream = catalog
+            self._revision += 1
 
     def _disabled(self) -> set[str]:
         return {name.strip() for name in self._config.disabled_tools if name.strip()}
@@ -134,6 +140,7 @@ class ToolControls:
             os.replace(temp_path, self._path)
             self._profile_override = profile
             self._overrides = overrides
+            self._revision += 1
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)

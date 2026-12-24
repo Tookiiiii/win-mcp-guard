@@ -151,10 +151,21 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
         archive_names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in archive_names:
-            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in root.findall(f"{ns}si"):
-                pieces = [t.text or "" for t in si.iter(f"{ns}t")]
-                shared_strings.append("".join(pieces))
+            si_tag = f"{ns}si"
+            t_tag = f"{ns}t"
+            sst_tag = f"{ns}sst"
+            sst_root: ET.Element | None = None
+            with zf.open("xl/sharedStrings.xml") as ss_fh:
+                for ev, elem in ET.iterparse(ss_fh, events=("start", "end")):
+                    if ev == "start":
+                        if sst_root is None and elem.tag == sst_tag:
+                            sst_root = elem
+                    elif elem.tag == si_tag:
+                        pieces = [t.text or "" for t in elem.iter(t_tag)]
+                        shared_strings.append("".join(pieces))
+                        elem.clear()
+                        if sst_root is not None:
+                            sst_root.clear()
 
         xf_date_kinds = _parse_xlsx_date_styles(zf, archive_names, ns)
 
@@ -196,65 +207,85 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
 
         sections: list[str] = []
         sheet_names: list[str] = []
+        sheet_data_tag = f"{ns}sheetData"
+        row_tag = f"{ns}row"
+        c_tag = f"{ns}c"
+        v_tag = f"{ns}v"
+        f_tag = f"{ns}f"
+        t_tag = f"{ns}t"
+
         for s_name, s_path, s_state in sheet_entries[:max_sheets]:
             sheet_names.append(s_name)
             is_hidden = s_state in ("hidden", "veryHidden")
             if is_hidden:
                 hidden_sheets.append(s_name)
-            s_root = ET.fromstring(zf.read(s_path))
             rows_out: list[str] = []
-            for row_idx, row in enumerate(s_root.iter(f"{ns}row")):
-                if row_idx >= max_rows_per_sheet:
-                    truncated_rows_sheets.append(s_name)
-                    rows_out.append(f"... (truncated after {max_rows_per_sheet} rows)")
-                    break
-                col_values: dict[int, str] = {}
-                next_col = 0
-                for c in row.findall(f"{ns}c"):
-                    parsed_col = _xlsx_col_index(c.attrib.get("r", ""))
-                    col_idx = parsed_col if parsed_col is not None else next_col
-                    next_col = col_idx + 1
-                    if col_idx < 0 or col_idx >= _XLSX_MAX_COLS_PER_ROW:
-                        if col_idx >= _XLSX_MAX_COLS_PER_ROW:
-                            truncated_cols_detected = True
+            row_idx = 0
+            sheet_data_el: ET.Element | None = None
+            with zf.open(s_path) as sheet_fh:
+                for ev, elem in ET.iterparse(sheet_fh, events=("start", "end")):
+                    if ev == "start":
+                        if sheet_data_el is None and elem.tag == sheet_data_tag:
+                            sheet_data_el = elem
                         continue
+                    if elem.tag != row_tag:
+                        continue
+                    if row_idx >= max_rows_per_sheet:
+                        truncated_rows_sheets.append(s_name)
+                        rows_out.append(f"... (truncated after {max_rows_per_sheet} rows)")
+                        elem.clear()
+                        break
+                    row_idx += 1
+                    col_values: dict[int, str] = {}
+                    next_col = 0
+                    for c in elem.findall(c_tag):
+                        parsed_col = _xlsx_col_index(c.attrib.get("r", ""))
+                        col_idx = parsed_col if parsed_col is not None else next_col
+                        next_col = col_idx + 1
+                        if col_idx < 0 or col_idx >= _XLSX_MAX_COLS_PER_ROW:
+                            if col_idx >= _XLSX_MAX_COLS_PER_ROW:
+                                truncated_cols_detected = True
+                            continue
 
-                    ctype = c.attrib.get("t", "")
-                    val = ""
-                    if ctype == "s":
-                        v_el = c.find(f"{ns}v")
-                        if v_el is not None and v_el.text and v_el.text.isdigit():
-                            idx = int(v_el.text)
-                            if 0 <= idx < len(shared_strings):
-                                val = shared_strings[idx]
-                    elif ctype == "inlineStr":
-                        val = "".join(t.text or "" for t in c.iter(f"{ns}t"))
-                    elif ctype == "b":
-                        v_el = c.find(f"{ns}v")
-                        if v_el is not None and v_el.text is not None:
-                            val = "TRUE" if v_el.text.strip() == "1" else "FALSE"
-                    else:
-                        v_el = c.find(f"{ns}v")
-                        if v_el is not None and v_el.text is not None and v_el.text != "":
-                            val = v_el.text
-                            if ctype in ("", "n") and xf_date_kinds:
-                                s_attr = c.attrib.get("s", "")
-                                if s_attr.isdigit():
-                                    s_idx = int(s_attr)
-                                    if 0 <= s_idx < len(xf_date_kinds) and xf_date_kinds[s_idx]:
-                                        val = _format_xlsx_serial_date(val, xf_date_kinds[s_idx], date1904=date1904)
+                        ctype = c.attrib.get("t", "")
+                        val = ""
+                        if ctype == "s":
+                            v_el = c.find(v_tag)
+                            if v_el is not None and v_el.text and v_el.text.isdigit():
+                                idx = int(v_el.text)
+                                if 0 <= idx < len(shared_strings):
+                                    val = shared_strings[idx]
+                        elif ctype == "inlineStr":
+                            val = "".join(t.text or "" for t in c.iter(t_tag))
+                        elif ctype == "b":
+                            v_el = c.find(v_tag)
+                            if v_el is not None and v_el.text is not None:
+                                val = "TRUE" if v_el.text.strip() == "1" else "FALSE"
                         else:
-                            f_el = c.find(f"{ns}f")
-                            if f_el is not None and (f_el.text or "").strip():
-                                val = "=" + f_el.text.strip()
+                            v_el = c.find(v_tag)
+                            if v_el is not None and v_el.text is not None and v_el.text != "":
+                                val = v_el.text
+                                if ctype in ("", "n") and xf_date_kinds:
+                                    s_attr = c.attrib.get("s", "")
+                                    if s_attr.isdigit():
+                                        s_idx = int(s_attr)
+                                        if 0 <= s_idx < len(xf_date_kinds) and xf_date_kinds[s_idx]:
+                                            val = _format_xlsx_serial_date(val, xf_date_kinds[s_idx], date1904=date1904)
+                            else:
+                                f_el = c.find(f_tag)
+                                if f_el is not None and (f_el.text or "").strip():
+                                    val = "=" + f_el.text.strip()
 
-                    clean_val = val.replace("\t", " ").replace("\r", " ").replace("\n", " ")
-                    if clean_val != "":
-                        col_values[col_idx] = clean_val
+                        clean_val = val.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                        if clean_val != "":
+                            col_values[col_idx] = clean_val
 
-                if col_values:
-                    max_col = max(col_values)
-                    rows_out.append("\t".join(col_values.get(i, "") for i in range(max_col + 1)))
+                    if col_values:
+                        max_col = max(col_values)
+                        rows_out.append("\t".join(col_values.get(i, "") for i in range(max_col + 1)))
+                    elem.clear()
+                    if sheet_data_el is not None:
+                        sheet_data_el.clear()
             header = f"=== Sheet: {s_name} ({s_state}) ===" if is_hidden else f"=== Sheet: {s_name} ==="
             sections.append(header + "\n" + "\n".join(rows_out))
 

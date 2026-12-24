@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import re
 import time
 from typing import Any
@@ -9,6 +10,19 @@ from typing import Any
 from .tool_types import ToolOutput, _encode_image_for_llm
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+
+
+def _can_passthrough_jpeg(raw_shot: bytes, *, max_side: int) -> bool:
+    """Check JPEG header dimensions without decoding pixels to allow zero-reencode passthrough."""
+    if max_side <= 0:
+        return True
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_shot)) as img:
+            return (img.format or "").upper() == "JPEG" and max(img.size) <= max_side
+    except Exception:
+        return False
 
 
 class BrowserToolsMixin:
@@ -87,7 +101,8 @@ class BrowserToolsMixin:
         wait_until = str(args.get("wait_until") or "domcontentloaded")
         profile = str(args.get("profile") or "").strip() or None
 
-        page = self._pw_pages.get(sid)
+        prev_page = self._pw_pages.get(sid)
+        page = prev_page
         if page is not None:
             try:
                 if page.is_closed():
@@ -100,12 +115,23 @@ class BrowserToolsMixin:
         if page is None or profile is not None:
             if profile is not None:
                 ctx = await self._ensure_persistent_profile_context(profile, headless=headless)
-                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                new_page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             else:
                 browser = await self._ensure_browser(headless=headless)
                 ctx = await browser.new_context(viewport={"width": 1440, "height": 960})
-                page = await ctx.new_page()
-            self._pw_pages[sid] = page
+                new_page = await ctx.new_page()
+            self._pw_pages[sid] = new_page
+            # Clean up any displaced ephemeral (non-persistent) context to prevent Chromium memory leaks
+            if prev_page is not None and prev_page is not new_page:
+                with contextlib.suppress(Exception):
+                    prev_ctx = prev_page.context
+                    if (
+                        prev_ctx is not new_page.context
+                        and prev_ctx not in self._pw_persistent_contexts.values()
+                        and not any(p.context is prev_ctx for p in self._pw_pages.values())
+                    ):
+                        await prev_ctx.close()
+            page = new_page
 
         await page.goto(url, wait_until=wait_until, timeout=30_000)
         return ToolOutput({
@@ -173,15 +199,29 @@ class BrowserToolsMixin:
             full_page = bool(args.get("full_page", False))
             if icfg.format == "jpeg":
                 raw_shot = await page.screenshot(full_page=full_page, type="jpeg", quality=icfg.quality)
+                if (
+                    not full_page
+                    and len(raw_shot) <= icfg.passthrough_max_bytes
+                    and _can_passthrough_jpeg(raw_shot, max_side=icfg.max_side)
+                ):
+                    encoded, mime = raw_shot, "image/jpeg"
+                else:
+                    encoded, mime = await asyncio.to_thread(
+                        _encode_image_for_llm,
+                        raw_shot,
+                        max_side=icfg.max_side,
+                        fmt=icfg.format,
+                        quality=icfg.quality,
+                    )
             else:
                 raw_shot = await page.screenshot(full_page=full_page, type="png")
-            encoded, mime = await asyncio.to_thread(
-                _encode_image_for_llm,
-                raw_shot,
-                max_side=icfg.max_side,
-                fmt=icfg.format,
-                quality=icfg.quality,
-            )
+                encoded, mime = await asyncio.to_thread(
+                    _encode_image_for_llm,
+                    raw_shot,
+                    max_side=icfg.max_side,
+                    fmt=icfg.format,
+                    quality=icfg.quality,
+                )
             images.append((encoded, mime))
 
         return ToolOutput(

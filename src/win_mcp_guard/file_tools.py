@@ -6,7 +6,7 @@ import codecs
 import contextlib
 import difflib
 import functools
-import json
+import hashlib
 import mimetypes
 import os
 import re
@@ -17,16 +17,268 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .json_fast import loads as _loads_json
 from .office_readers import _read_docx_text, _read_pdf_text, _read_pptx_text, _read_xlsx_text
+from .policy import parse_patch_header_path
 from .shell_pool import _kill_pid_tree
-from .tool_types import ToolOutput, _encode_image_for_llm, _hidden_subprocess_kwargs
+from .tool_types import (
+    CURRENT_SESSION_WORKSPACE,
+    ToolOutput,
+    _encode_image_for_llm,
+    _hidden_subprocess_kwargs,
+)
 
 _SKIP_TREE_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"})
 _BINARY_SAMPLE_BYTES = 8192
+_PATH_LOCK_STRIPES = tuple(threading.Lock() for _ in range(256))
+
+
+@contextlib.contextmanager
+def _acquire_path_locks(paths: Iterable[Path]) -> Iterator[None]:
+    """Acquire striped locks for target paths in deterministic sorted order (deadlock-free)."""
+    stripes = sorted({
+        hash(os.path.normcase(os.path.normpath(str(p)))) & 0xFF
+        for p in paths
+    })
+    acquired: list[threading.Lock] = []
+    try:
+        for idx in stripes:
+            lk = _PATH_LOCK_STRIPES[idx]
+            lk.acquire()
+            acquired.append(lk)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            lk.release()
+
+
+def _line_char_spans(text: str) -> list[tuple[int, int, str]]:
+    """Return list of (start_offset, end_offset, raw_line_with_ending) for each line."""
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    for ln in text.splitlines(keepends=True):
+        end = pos + len(ln)
+        spans.append((pos, end, ln))
+        pos = end
+    return spans
+
+
+def _leading_ws(line: str) -> str:
+    idx = 0
+    n = len(line)
+    while idx < n and line[idx] in (" ", "\t"):
+        idx += 1
+    return line[:idx]
+
+
+def _common_leading_ws(lines: list[str]) -> str | None:
+    """Return shortest common leading whitespace prefix across non-empty lines, or None if none."""
+    prefixes = [_leading_ws(ln) for ln in lines if ln.strip()]
+    if not prefixes:
+        return ""
+    common = prefixes[0]
+    for pref in prefixes[1:]:
+        limit = min(len(common), len(pref))
+        i = 0
+        while i < limit and common[i] == pref[i]:
+            i += 1
+        common = common[:i]
+        if not common:
+            break
+    return common
+
+
+def _reindent_replacement(new_text: str, old_indent: str, cand_indent: str) -> str:
+    """Adjust relative indentation of new_text from old_indent to cand_indent."""
+    if old_indent == cand_indent:
+        return new_text
+    out: list[str] = []
+    for raw_ln in new_text.splitlines(keepends=True):
+        body = raw_ln.rstrip("\r\n")
+        eol = raw_ln[len(body) :]
+        if not body.strip():
+            out.append(eol)
+            continue
+        if old_indent and body.startswith(old_indent):
+            out.append(cand_indent + body[len(old_indent) :] + eol)
+        elif not old_indent:
+            out.append(cand_indent + body + eol)
+        else:
+            out.append(cand_indent + body.lstrip(" \t") + eol)
+    return "".join(out)
+
+
+def _find_tolerant_spans(working: str, old_text: str) -> tuple[str | None, list[tuple[int, int, str, str]]]:
+    """Tiered line-level fallback when exact substring match fails.
+
+    Returns (tier_name, [(start, end, old_indent, cand_indent), ...]):
+      - Tier 2 ('trailing_whitespace'): matches ignoring trailing horizontal whitespace
+      - Tier 3 ('relative_indent'): matches ignoring uniform block indentation shift
+    """
+    old_lines = old_text.splitlines()
+    if not old_lines:
+        return None, []
+    file_spans = _line_char_spans(working)
+    win_len = len(old_lines)
+    if win_len > len(file_spans):
+        return None, []
+
+    ends_nl = old_text.endswith("\n") or old_text.endswith("\r")
+    file_rstripped = [ln.rstrip(" \t\r\n") for _, _, ln in file_spans]
+    old_rstripped = [ln.rstrip(" \t\r\n") for ln in old_lines]
+
+    def _span_bounds(i: int) -> tuple[int, int]:
+        start = file_spans[i][0]
+        last_start, last_end, last_ln = file_spans[i + win_len - 1]
+        if not ends_nl:
+            body_len = len(last_ln.rstrip("\r\n"))
+            end = last_start + body_len
+        else:
+            end = last_end
+        return start, end
+
+    # Tier 2: trailing-whitespace-insensitive full-line match
+    t2_hits: list[tuple[int, int, str, str]] = []
+    i = 0
+    limit = len(file_spans) - win_len + 1
+    while i < limit:
+        if file_rstripped[i : i + win_len] == old_rstripped:
+            s, e = _span_bounds(i)
+            t2_hits.append((s, e, "", ""))
+            i += win_len
+        else:
+            i += 1
+    if t2_hits:
+        return "trailing_whitespace", t2_hits
+
+    # Tier 3: uniform relative-indentation match (preserves empty line positions)
+    if not any(ln.strip() for ln in old_rstripped):
+        return None, []
+    old_indent = _common_leading_ws(old_rstripped) or ""
+    old_dedented = [
+        (ln[len(old_indent) :] if (ln.strip() and ln.startswith(old_indent)) else ln.strip())
+        for ln in old_rstripped
+    ]
+    first_nonempty_idx = next((idx for idx, ln in enumerate(old_dedented) if ln), 0)
+    anchor_stripped = old_dedented[first_nonempty_idx].lstrip(" \t")
+
+    t3_hits: list[tuple[int, int, str, str]] = []
+    i = 0
+    while i < limit:
+        # Fast anchor pre-filter before slicing window
+        if file_rstripped[i + first_nonempty_idx].lstrip(" \t") != anchor_stripped:
+            i += 1
+            continue
+        window = file_rstripped[i : i + win_len]
+        cand_indent = _common_leading_ws(window) or ""
+        cand_dedented = [
+            (ln[len(cand_indent) :] if (ln.strip() and ln.startswith(cand_indent)) else ln.strip())
+            for ln in window
+        ]
+        if cand_dedented == old_dedented:
+            s, e = _span_bounds(i)
+            t3_hits.append((s, e, old_indent, cand_indent))
+            i += win_len
+        else:
+            i += 1
+    if t3_hits:
+        return "relative_indent", t3_hits
+
+    return None, []
+
+
+def _find_closest_lines_hint(working: str, old_text: str, *, max_lines: int = 6) -> list[str]:
+    """Return a compact numbered snippet near the closest line in `working` when old_text fails to match."""
+    target_lines = [ln.strip() for ln in old_text.splitlines() if ln.strip()]
+    if not target_lines:
+        return []
+    anchor = target_lines[0]
+    anchor_low = anchor.casefold()
+    file_lines = working.splitlines()
+    if not file_lines:
+        return []
+
+    best_idx = -1
+    best_score = 0.35  # Require reasonable similarity so we don't emit noise
+    scan_limit = min(len(file_lines), 4000)
+    for idx in range(scan_limit):
+        cand = file_lines[idx].strip()
+        if not cand:
+            continue
+        cand_low = cand.casefold()
+        if anchor_low == cand_low:
+            best_idx = idx
+            best_score = 1.0
+            break
+        if anchor_low in cand_low or cand_low in anchor_low:
+            score = min(len(anchor_low), len(cand_low)) / max(len(anchor_low), len(cand_low), 1)
+            score = max(score, 0.72)
+        else:
+            score = difflib.SequenceMatcher(None, anchor_low[:120], cand_low[:120]).quick_ratio()
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_idx < 0:
+        return []
+    half = max(1, max_lines // 2)
+    start = max(0, best_idx - half + 1)
+    end = min(len(file_lines), start + max_lines)
+    return [f"{n + 1}: {file_lines[n][:200]}" for n in range(start, end)]
+
+
+def _build_fast_changes(
+    orig_lines: list[str],
+    new_lines: list[str],
+    *,
+    max_hunks: int = 12,
+) -> list[dict[str, Any]]:
+    """Compute compact edit hunks in O(N) prefix/suffix trim + local SequenceMatcher."""
+    n_orig = len(orig_lines)
+    n_new = len(new_lines)
+    min_len = min(n_orig, n_new)
+
+    prefix = 0
+    while prefix < min_len and orig_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+
+    suffix = 0
+    rem = min_len - prefix
+    while suffix < rem and orig_lines[n_orig - 1 - suffix] == new_lines[n_new - 1 - suffix]:
+        suffix += 1
+
+    a_mid = orig_lines[prefix : n_orig - suffix]
+    b_mid = new_lines[prefix : n_new - suffix]
+    if not a_mid and not b_mid:
+        return []
+
+    use_autojunk = max(len(a_mid), len(b_mid)) > 800
+    matcher = difflib.SequenceMatcher(a=a_mid, b=b_mid, autojunk=use_autojunk)
+    changes: list[dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        aj1 = j1 + prefix
+        aj2 = j2 + prefix
+        ctx_start = max(0, aj1 - 2)
+        ctx_end = min(n_new, aj2 + 2)
+        snippet_lines = [f"{ln_no}: {new_lines[ln_no - 1]}" for ln_no in range(ctx_start + 1, ctx_end + 1)]
+        changes.append({
+            "line_start": aj1 + 1,
+            "line_end": max(aj1 + 1, aj2),
+            "added": j2 - j1,
+            "removed": i2 - i1,
+            "snippet": "\n".join(snippet_lines)[:600],
+        })
+        if len(changes) >= max_hunks:
+            break
+    return changes
+
 
 _DECL_LINE_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public|private|protected|internal|static|async|final|abstract|override|virtual|inline|extern|\s)*"
@@ -129,6 +381,19 @@ def _decode_text_bytes(raw: bytes) -> tuple[str, str]:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _detect_text_encoding(sample: bytes) -> str:
+    """Detect a text stream's encoding from leading bytes (tolerates truncated final multibyte char)."""
+    if sample.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    for enc in ("utf-8", "gb18030"):
+        try:
+            codecs.getincrementaldecoder(enc)(errors="strict").decode(sample, final=False)
+            return enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return "utf-8"
 
 
 def _encode_text_preserving(text: str, detected_enc: str) -> tuple[bytes, str]:
@@ -237,9 +502,98 @@ def _extract_file_outline(path: Path, text: str) -> tuple[str, list[dict[str, An
     return "text", []
 
 
+def _line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    if line.endswith("\r"):
+        return "\r"
+    return ""
+
+
+def _dominant_line_ending(lines: list[str]) -> str:
+    crlf = sum(1 for line in lines if line.endswith("\r\n"))
+    lf = sum(1 for line in lines if line.endswith("\n") and not line.endswith("\r\n"))
+    cr = sum(1 for line in lines if line.endswith("\r") and not line.endswith("\r\n"))
+    if crlf > lf and crlf >= cr:
+        return "\r\n"
+    if lf > crlf and lf >= cr:
+        return "\n"
+    if cr > 0:
+        return "\r"
+    return "\r\n" if crlf else "\n"
+
+
+def _restore_mixed_line_endings(original_text: str, normalized_text: str) -> str:
+    """Restore per-line endings after CRLF->LF normalization for mixed-EOL files."""
+    orig_lines = original_text.splitlines(keepends=True)
+    new_lines = normalized_text.splitlines(keepends=True)
+    if not new_lines:
+        return ""
+    fallback = _dominant_line_ending(orig_lines)
+    orig_contents = [line.rstrip("\r\n") for line in orig_lines]
+    new_contents = [line.rstrip("\n") for line in new_lines]
+    new_has_eol = [line.endswith("\n") for line in new_lines]
+    out_lines: list[str] = []
+
+    matcher = difflib.SequenceMatcher(a=orig_contents, b=new_contents, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "delete":
+            continue
+        if tag == "equal":
+            for offset in range(j2 - j1):
+                content = new_contents[j1 + offset]
+                if new_has_eol[j1 + offset]:
+                    eol = _line_ending(orig_lines[i1 + offset]) or fallback
+                    out_lines.append(content + eol)
+                else:
+                    out_lines.append(content)
+            continue
+
+        replacement_eols = (
+            [_line_ending(line) for line in orig_lines[i1:i2]]
+            if tag == "replace"
+            else []
+        )
+        previous_eol = _line_ending(out_lines[-1]) if out_lines else ""
+        next_eol = _line_ending(orig_lines[i1]) if i1 < len(orig_lines) else ""
+        for offset in range(j2 - j1):
+            content = new_contents[j1 + offset]
+            if not new_has_eol[j1 + offset]:
+                out_lines.append(content)
+                previous_eol = ""
+                continue
+            if replacement_eols:
+                if len(replacement_eols) == 1:
+                    eol = replacement_eols[0]
+                else:
+                    eol = replacement_eols.pop(0)
+            else:
+                eol = previous_eol or next_eol
+            eol = eol or fallback
+            out_lines.append(content + eol)
+            previous_eol = eol
+    return "".join(out_lines)
+
+
+def _parse_hunk_entries(hunk: list[str]) -> list[tuple[str, str, bool]]:
+    entries: list[tuple[str, str, bool]] = []
+    for line in hunk[1:]:
+        if line.startswith("\\"):
+            if entries:
+                tag, content, _ = entries[-1]
+                entries[-1] = (tag, content, True)
+            continue
+        if line.startswith((" ", "+", "-")):
+            entries.append((line[0], line[1:].rstrip("\r\n"), False))
+    return entries
+
+
 def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]) -> list[str]:
     result = list(original_lines)
     offset = 0
+    fallback = _dominant_line_ending(original_lines)
     for hunk in hunks:
         if not hunk:
             continue
@@ -249,9 +603,8 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
         old_start = int(m.group(1))
         idx = max(0, old_start - 1 + offset)
 
-        body = hunk[1:]
-        expected_old = [ln[1:] for ln in body if ln.startswith((" ", "-"))]
-        replacement = [ln[1:] for ln in body if ln.startswith((" ", "+"))]
+        entries = _parse_hunk_entries(hunk)
+        expected_old = [content for tag, content, _ in entries if tag in {" ", "-"}]
 
         match_pos = None
         if expected_old:
@@ -259,9 +612,7 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
                 cand = idx + delta
                 if cand < 0 or cand + len(expected_old) > len(result):
                     continue
-                if [x.rstrip("\r\n") for x in result[cand : cand + len(expected_old)]] == [
-                    x.rstrip("\r\n") for x in expected_old
-                ]:
+                if [x.rstrip("\r\n") for x in result[cand : cand + len(expected_old)]] == expected_old:
                     match_pos = cand
                     break
             if match_pos is None:
@@ -269,8 +620,40 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
         else:
             match_pos = min(idx, len(result))
 
-        eol = "\r\n" if any(x.endswith("\r\n") for x in original_lines) else "\n"
-        new_slice = [ln.rstrip("\r\n") + eol for ln in replacement]
+        old_slice = result[match_pos : match_pos + len(expected_old)]
+        new_slice: list[str] = []
+        old_idx = 0
+        removed_eols: list[str] = []
+        last_eol = ""
+        for tag, content, no_newline in entries:
+            if tag == " ":
+                old_line = old_slice[old_idx]
+                old_idx += 1
+                new_slice.append(old_line)
+                last_eol = _line_ending(old_line)
+                removed_eols = []
+            elif tag == "-":
+                old_line = old_slice[old_idx]
+                old_idx += 1
+                removed_eols.append(_line_ending(old_line))
+            else:
+                eol = ""
+                if removed_eols:
+                    if len(removed_eols) == 1:
+                        eol = removed_eols[0]
+                    else:
+                        eol = removed_eols.pop(0)
+                if not eol:
+                    if last_eol:
+                        eol = last_eol
+                    elif old_idx < len(old_slice):
+                        eol = _line_ending(old_slice[old_idx])
+                if no_newline:
+                    new_slice.append(content)
+                    last_eol = ""
+                else:
+                    new_slice.append(content + (eol or fallback))
+                    last_eol = eol or fallback
         result[match_pos : match_pos + len(expected_old)] = new_slice
         offset += len(new_slice) - len(expected_old)
     return result
@@ -287,7 +670,8 @@ class FileToolsMixin:
         raise NotImplementedError
 
     def _resolve(self, raw_path: str) -> Path:
-        _, resolved = self._policy.resolve_tool_paths(raw_path)
+        base = CURRENT_SESSION_WORKSPACE.get()
+        _, resolved = self._policy.resolve_tool_paths(raw_path, base=base)
         return resolved
 
     def _read_single_file(
@@ -358,6 +742,8 @@ class FileToolsMixin:
                     "error": "Binary file cannot be read as text (use image_view for images).",
                 }
 
+        text_encoding = _detect_text_encoding(sample)
+
         if char_offset is not None or max_chars is not None:
             offset = max(0, char_offset or 0)
             limit_chars = max(1, min(max_chars or 4000, 60_000))
@@ -365,7 +751,7 @@ class FileToolsMixin:
             chunk_parts: list[str] = []
             remaining = limit_chars
             has_more = False
-            with path.open("r", encoding="utf-8", errors="replace") as tf:
+            with path.open("r", encoding=text_encoding, errors="replace") as tf:
                 while skipped < offset:
                     step = min(65_536, offset - skipped)
                     buf = tf.read(step)
@@ -383,6 +769,7 @@ class FileToolsMixin:
             return {
                 "ok": True,
                 "path": str(path),
+                "encoding": text_encoding,
                 "size": size,
                 "unit": "chars",
                 "char_offset": offset,
@@ -397,7 +784,7 @@ class FileToolsMixin:
             end = max(start, end_line or (start + 400))
             selected: list[str] = []
             bytes_acc = 0
-            with path.open("r", encoding="utf-8", errors="replace") as tf:
+            with path.open("r", encoding=text_encoding, errors="replace") as tf:
                 for idx, line in enumerate(tf, 1):
                     if idx < start:
                         continue
@@ -411,6 +798,7 @@ class FileToolsMixin:
             return {
                 "ok": True,
                 "path": str(path),
+                "encoding": text_encoding,
                 "size": size,
                 "range": [start, start + len(selected) - 1] if selected else [start, start - 1],
                 "streamed_large_file": True,
@@ -467,6 +855,8 @@ class FileToolsMixin:
             "truncated_bytes": truncated_bytes,
             "content": numbered,
         }
+        if not truncated:
+            result_dict["sha256"] = hashlib.sha256(raw).hexdigest()
         if matched_symbol is not None:
             result_dict["symbol"] = matched_symbol
         return result_dict
@@ -520,12 +910,16 @@ class FileToolsMixin:
 
         if batch is not None:
             if len(batch) > 1:
-                items = list(
-                    self._read_fanout_pool.map(
-                        lambda p: self._read_single_file(p, start_line, end_line, char_offset, max_chars, symbol),
-                        batch,
-                    )
-                )
+                ctx_ws = CURRENT_SESSION_WORKSPACE.get()
+
+                def _read_in_session(p: str) -> dict[str, Any]:
+                    tok = CURRENT_SESSION_WORKSPACE.set(ctx_ws)
+                    try:
+                        return self._read_single_file(p, start_line, end_line, char_offset, max_chars, symbol)
+                    finally:
+                        CURRENT_SESSION_WORKSPACE.reset(tok)
+
+                items = list(self._read_fanout_pool.map(_read_in_session, batch))
             else:
                 items = [self._read_single_file(batch[0], start_line, end_line, char_offset, max_chars, symbol)]
             any_ok = any(item.get("ok") for item in items)
@@ -537,9 +931,6 @@ class FileToolsMixin:
     def _file_write(self, args: dict[str, Any]) -> ToolOutput:
         path = self._resolve(str(args.get("path") or ""))
         overwrite = bool(args.get("overwrite", True))
-        if path.exists() and not overwrite:
-            return ToolOutput({"ok": False, "error": f"File already exists and overwrite=False: {path}"}, is_error=True)
-
         content = str(args.get("content") or "")
         encoding = str(args.get("encoding") or "utf-8")
         if encoding == "base64":
@@ -550,94 +941,149 @@ class FileToolsMixin:
         if len(data) > self._tcfg.max_file_write_bytes:
             return ToolOutput({"ok": False, "error": f"Write payload too large ({len(data)} bytes)"}, is_error=True)
 
-        _atomic_write_bytes(path, data)
-        return ToolOutput({"ok": True, "path": str(path), "bytes_written": len(data)})
+        with _acquire_path_locks([path]):
+            if path.exists() and not overwrite:
+                return ToolOutput({"ok": False, "error": f"File already exists and overwrite=False: {path}"}, is_error=True)
+            _atomic_write_bytes(path, data)
+        return ToolOutput({
+            "ok": True,
+            "path": str(path),
+            "bytes_written": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
 
     def _file_edit(self, args: dict[str, Any]) -> ToolOutput:
         path = self._resolve(str(args.get("path") or ""))
-        if not path.exists() or not path.is_file():
-            return ToolOutput({"ok": False, "error": f"File not found: {path}"}, is_error=True)
-
-        raw = path.read_bytes()
-        original, detected_enc = _decode_text_bytes(raw)
-        has_crlf = "\r\n" in original
-        pure_crlf = has_crlf and ("\n" not in original.replace("\r\n", ""))
         edits = args.get("edits") or []
         if not isinstance(edits, list) or not edits:
             return ToolOutput({"ok": False, "error": "edits list is required"}, is_error=True)
 
-        working = original
-        used_lf_normalization = False
-        applied = 0
+        expected_sha = str(args.get("expected_sha256") or "").strip().lower()
 
-        for item in edits:
-            old_text = str(item.get("old_text") if "old_text" in item else item.get("old") or "")
-            new_text = str(item.get("new_text") if "new_text" in item else item.get("new") or "")
-            replace_all = bool(item.get("replace_all", False))
-            if not old_text:
-                return ToolOutput({"ok": False, "error": "old_text cannot be empty"}, is_error=True)
+        with _acquire_path_locks([path]):
+            if not path.exists() or not path.is_file():
+                return ToolOutput({"ok": False, "error": f"File not found: {path}"}, is_error=True)
 
-            occurrences = working.count(old_text)
-            if occurrences == 0 and has_crlf and not used_lf_normalization:
-                lf_working = working.replace("\r\n", "\n")
-                lf_old = old_text.replace("\r\n", "\n")
-                if lf_working.count(lf_old) > 0:
-                    working = lf_working
-                    old_text = lf_old
+            raw = path.read_bytes()
+            if expected_sha:
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                matched_sha = (
+                    actual_sha == expected_sha
+                    or (len(expected_sha) >= 12 and actual_sha.startswith(expected_sha))
+                )
+                if not matched_sha:
+                    return ToolOutput(
+                        {
+                            "ok": False,
+                            "stale_file": True,
+                            "path": str(path),
+                            "expected_sha256": expected_sha,
+                            "actual_sha256": actual_sha,
+                            "error": (
+                                f"stale_file: {path} changed since last read "
+                                f"(expected {expected_sha[:12]}, actual {actual_sha[:12]}). Re-read before editing."
+                            ),
+                        },
+                        is_error=True,
+                    )
+
+            original, detected_enc = _decode_text_bytes(raw)
+            has_crlf = "\r\n" in original
+            pure_crlf = has_crlf and ("\n" not in original.replace("\r\n", ""))
+
+            working = original
+            used_lf_normalization = False
+            applied = 0
+            tolerant_modes: list[str] = []
+
+            for item in edits:
+                old_text = str(item.get("old_text") if "old_text" in item else item.get("old") or "")
+                new_text = str(item.get("new_text") if "new_text" in item else item.get("new") or "")
+                replace_all = bool(item.get("replace_all", False))
+                if not old_text:
+                    return ToolOutput({"ok": False, "error": "old_text cannot be empty"}, is_error=True)
+
+                occurrences = working.count(old_text)
+                if occurrences == 0 and has_crlf and not used_lf_normalization:
+                    lf_working = working.replace("\r\n", "\n")
+                    lf_old = old_text.replace("\r\n", "\n")
+                    if lf_working.count(lf_old) > 0:
+                        working = lf_working
+                        old_text = lf_old
+                        new_text = new_text.replace("\r\n", "\n")
+                        used_lf_normalization = True
+                        occurrences = working.count(old_text)
+                elif used_lf_normalization:
+                    old_text = old_text.replace("\r\n", "\n")
+                    new_text = new_text.replace("\r\n", "\n")
+                    occurrences = working.count(old_text)
+
+                if occurrences > 0:
+                    if occurrences > 1 and not replace_all:
+                        return ToolOutput(
+                            {"ok": False, "error": f"old_text matched {occurrences} times; set replace_all=true or add more context."},
+                            is_error=True,
+                        )
+                    working = working.replace(old_text, new_text) if replace_all else working.replace(old_text, new_text, 1)
+                    applied += occurrences if replace_all else 1
+                    continue
+
+                # Tier 2 / Tier 3 tolerant fallback (trailing whitespace -> uniform relative indentation)
+                if has_crlf and not used_lf_normalization:
+                    working = working.replace("\r\n", "\n")
+                    old_text = old_text.replace("\r\n", "\n")
                     new_text = new_text.replace("\r\n", "\n")
                     used_lf_normalization = True
-                    occurrences = working.count(old_text)
-            elif used_lf_normalization:
-                old_text = old_text.replace("\r\n", "\n")
-                new_text = new_text.replace("\r\n", "\n")
-                occurrences = working.count(old_text)
 
-            if occurrences == 0:
-                return ToolOutput({"ok": False, "error": f"old_text not found in {path}: {old_text[:80]!r}"}, is_error=True)
-            if occurrences > 1 and not replace_all:
-                return ToolOutput(
-                    {"ok": False, "error": f"old_text matched {occurrences} times; set replace_all=true or add more context."},
-                    is_error=True,
-                )
-            working = working.replace(old_text, new_text) if replace_all else working.replace(old_text, new_text, 1)
-            applied += occurrences if replace_all else 1
+                tier, spans = _find_tolerant_spans(working, old_text)
+                if not spans or tier is None:
+                    err_payload: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"old_text not found in {path}: {old_text[:80]!r}",
+                    }
+                    closest = _find_closest_lines_hint(working, old_text)
+                    if closest:
+                        err_payload["closest_lines"] = closest
+                    return ToolOutput(err_payload, is_error=True)
+                if len(spans) > 1 and not replace_all:
+                    return ToolOutput(
+                        {
+                            "ok": False,
+                            "error": f"old_text matched {len(spans)} times ({tier}); set replace_all=true or add more context.",
+                        },
+                        is_error=True,
+                    )
+                target_spans = spans if replace_all else spans[:1]
+                for s_off, e_off, old_ind, cand_ind in reversed(target_spans):
+                    rep_str = _reindent_replacement(new_text, old_ind, cand_ind) if tier == "relative_indent" else new_text
+                    working = working[:s_off] + rep_str + working[e_off:]
+                applied += len(target_spans)
+                if tier not in tolerant_modes:
+                    tolerant_modes.append(tier)
 
-        if pure_crlf:
-            final_text = working.replace("\r\n", "\n").replace("\n", "\r\n")
-        elif has_crlf and used_lf_normalization:
-            final_text = working.replace("\n", "\r\n")
-        else:
-            final_text = working
-        encoded_bytes, written_enc = _encode_text_preserving(final_text, detected_enc)
-        _atomic_write_bytes(path, encoded_bytes)
+            if pure_crlf:
+                final_text = working.replace("\r\n", "\n").replace("\n", "\r\n")
+            elif has_crlf and used_lf_normalization:
+                final_text = _restore_mixed_line_endings(original, working)
+            else:
+                final_text = working
+            encoded_bytes, written_enc = _encode_text_preserving(final_text, detected_enc)
+            _atomic_write_bytes(path, encoded_bytes)
 
         orig_lines = original.splitlines()
         new_lines = final_text.splitlines()
-        matcher = difflib.SequenceMatcher(a=orig_lines, b=new_lines, autojunk=False)
-        changes: list[dict[str, Any]] = []
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == "equal":
-                continue
-            ctx_start = max(0, j1 - 2)
-            ctx_end = min(len(new_lines), j2 + 2)
-            snippet_lines = [f"{ln_no}: {new_lines[ln_no - 1]}" for ln_no in range(ctx_start + 1, ctx_end + 1)]
-            changes.append({
-                "line_start": j1 + 1,
-                "line_end": max(j1 + 1, j2),
-                "added": j2 - j1,
-                "removed": i2 - i1,
-                "snippet": "\n".join(snippet_lines)[:600],
-            })
-            if len(changes) >= 12:
-                break
+        changes = _build_fast_changes(orig_lines, new_lines, max_hunks=12)
 
         payload: dict[str, Any] = {
             "ok": True,
             "path": str(path),
             "encoding": written_enc,
             "replacements": applied,
+            "sha256": hashlib.sha256(encoded_bytes).hexdigest(),
             "changes": changes,
         }
+        if tolerant_modes:
+            payload["match_mode"] = tolerant_modes[0] if len(tolerant_modes) == 1 else tolerant_modes
         if bool(args.get("return_diff", False)):
             diff = "".join(
                 difflib.unified_diff(
@@ -673,17 +1119,13 @@ class FileToolsMixin:
                 current_hunks = []
                 active_hunk = None
             elif line.startswith("+++ "):
-                raw_t = line[4:].strip().split("\t")[0].strip().strip('"')
-                if raw_t.startswith(("b/", "a/")):
-                    raw_t = raw_t[2:]
-                current_target = raw_t
+                current_target = parse_patch_header_path(line)
             elif line.startswith("@@ "):
                 if active_hunk:
                     current_hunks.append(active_hunk)
                 active_hunk = [line]
             elif active_hunk is not None and line.startswith((" ", "+", "-", "\\")):
-                if not line.startswith("\\"):
-                    active_hunk.append(line)
+                active_hunk.append(line)
 
         if current_target is not None:
             if active_hunk:
@@ -693,85 +1135,94 @@ class FileToolsMixin:
         if not files_hunks:
             return ToolOutput({"ok": False, "error": "No valid unified diff file headers found"}, is_error=True)
 
-        # Phase 1: pre-validate & apply every target file in memory before touching disk
-        staged_lines: dict[Path, list[str]] = {}
-        orig_snapshot: dict[Path, list[str]] = {}
-        orig_encodings: dict[Path, str] = {}
-        staged_order: list[Path] = []
+        resolved_entries: list[tuple[Path, list[list[str]]]] = []
         for rel_target, hunks in files_hunks:
             if rel_target in {"/dev/null", "dev/null"}:
                 continue
             _, target_path = self._policy.resolve_tool_paths(rel_target, base=cwd)
-            if target_path in staged_lines:
-                orig_lines = staged_lines[target_path]
-            else:
-                if target_path.exists():
-                    decoded_txt, detected_enc = _decode_text_bytes(target_path.read_bytes())
-                    orig_lines = decoded_txt.splitlines(keepends=True)
-                    orig_encodings[target_path] = detected_enc
-                else:
-                    orig_lines = []
-                    orig_encodings[target_path] = "utf-8"
-                orig_snapshot[target_path] = list(orig_lines)
-                staged_order.append(target_path)
-            try:
-                new_lines = _apply_unified_diff_single(orig_lines, hunks)
-            except Exception as exc:
-                return ToolOutput(
-                    {
-                        "ok": False,
-                        "error": f"Patch pre-validation failed for {target_path} (no files modified): {exc}",
-                    },
-                    is_error=True,
-                )
-            staged_lines[target_path] = new_lines
+            resolved_entries.append((target_path, hunks))
 
-        staged_payloads: list[tuple[Path, bytes]] = []
-        for target_path in staged_order:
-            raw_bytes, _ = _encode_text_preserving(
-                "".join(staged_lines[target_path]),
-                orig_encodings.get(target_path, "utf-8"),
-            )
-            if len(raw_bytes) > self._tcfg.max_file_write_bytes:
-                return ToolOutput(
-                    {
-                        "ok": False,
-                        "error": f"Patched file exceeds max_file_write_bytes ({len(raw_bytes)} bytes): {target_path}",
-                    },
-                    is_error=True,
-                )
-            staged_payloads.append((target_path, raw_bytes))
-
-        # Phase 2: commit all validated targets atomically
-        touched: list[str] = []
-        stats: list[dict[str, Any]] = []
-        diff_chunks: list[str] = []
         want_diff = bool(args.get("return_diff", False))
-        for target_path, raw_bytes in staged_payloads:
-            _atomic_write_bytes(target_path, raw_bytes)
-            touched.append(str(target_path))
-            before = orig_snapshot.get(target_path, [])
-            after = staged_lines[target_path]
-            added = 0
-            removed = 0
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=before, b=after, autojunk=False).get_opcodes():
-                if tag in {"replace", "insert"}:
-                    added += j2 - j1
-                if tag in {"replace", "delete"}:
-                    removed += i2 - i1
-            stats.append({"path": str(target_path), "added": added, "removed": removed})
-            if want_diff:
-                diff_chunks.append(
-                    "".join(
-                        difflib.unified_diff(
-                            before,
-                            after,
-                            fromfile=f"a/{target_path.name}",
-                            tofile=f"b/{target_path.name}",
-                            n=2,
+
+        with _acquire_path_locks([p for p, _ in resolved_entries]):
+            # Phase 1: pre-validate & apply every target file in memory before touching disk
+            staged_lines: dict[Path, list[str]] = {}
+            orig_snapshot: dict[Path, list[str]] = {}
+            orig_encodings: dict[Path, str] = {}
+            hunk_counts: dict[Path, list[int]] = {}  # [added, removed]
+            staged_order: list[Path] = []
+            for target_path, hunks in resolved_entries:
+                if target_path in staged_lines:
+                    orig_lines = staged_lines[target_path]
+                else:
+                    if target_path.exists():
+                        decoded_txt, detected_enc = _decode_text_bytes(target_path.read_bytes())
+                        orig_lines = decoded_txt.splitlines(keepends=True)
+                        orig_encodings[target_path] = detected_enc
+                    else:
+                        orig_lines = []
+                        orig_encodings[target_path] = "utf-8"
+                    orig_snapshot[target_path] = list(orig_lines)
+                    hunk_counts[target_path] = [0, 0]
+                    staged_order.append(target_path)
+                try:
+                    new_lines = _apply_unified_diff_single(orig_lines, hunks)
+                except Exception as exc:
+                    return ToolOutput(
+                        {
+                            "ok": False,
+                            "error": f"Patch pre-validation failed for {target_path} (no files modified): {exc}",
+                        },
+                        is_error=True,
+                    )
+                staged_lines[target_path] = new_lines
+                hc = hunk_counts[target_path]
+                for h in hunks:
+                    for hln in h[1:]:
+                        if hln.startswith("+"):
+                            hc[0] += 1
+                        elif hln.startswith("-"):
+                            hc[1] += 1
+
+            staged_payloads: list[tuple[Path, bytes]] = []
+            for target_path in staged_order:
+                raw_bytes, _ = _encode_text_preserving(
+                    "".join(staged_lines[target_path]),
+                    orig_encodings.get(target_path, "utf-8"),
+                )
+                if len(raw_bytes) > self._tcfg.max_file_write_bytes:
+                    return ToolOutput(
+                        {
+                            "ok": False,
+                            "error": f"Patched file exceeds max_file_write_bytes ({len(raw_bytes)} bytes): {target_path}",
+                        },
+                        is_error=True,
+                    )
+                staged_payloads.append((target_path, raw_bytes))
+
+            # Phase 2: commit all validated targets atomically
+            touched: list[str] = []
+            stats: list[dict[str, Any]] = []
+            diff_chunks: list[str] = []
+            for target_path, raw_bytes in staged_payloads:
+                _atomic_write_bytes(target_path, raw_bytes)
+                touched.append(str(target_path))
+                added, removed = hunk_counts.get(target_path, [0, 0])
+                stats.append({"path": str(target_path), "added": added, "removed": removed})
+                if want_diff:
+                    before = orig_snapshot.get(target_path, [])
+                    after = staged_lines[target_path]
+                    diff_chunks.append(
+                        "".join(
+                            difflib.unified_diff(
+                                before,
+                                after,
+                                fromfile=f"a/{target_path.name}",
+                                tofile=f"b/{target_path.name}",
+                                n=2,
+                            )
                         )
                     )
-                )
 
         res_payload: dict[str, Any] = {"ok": True, "patched_files": touched, "stats": stats}
         if want_diff:
@@ -779,21 +1230,33 @@ class FileToolsMixin:
         return ToolOutput(res_payload)
 
     def _file_delete(self, args: dict[str, Any]) -> ToolOutput:
-        lexical, _ = self._policy.resolve_tool_paths(str(args.get("path") or ""))
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ToolOutput(
+                {"ok": False, "error": "file_delete requires an explicit non-empty path."},
+                is_error=True,
+            )
+        base = CURRENT_SESSION_WORKSPACE.get()
+        lexical, _ = self._policy.resolve_tool_paths(raw_path, base=base)
         recursive = bool(args.get("recursive", False))
-        if not os.path.lexists(lexical):
-            return ToolOutput({"ok": False, "error": f"Path not found: {lexical}"}, is_error=True)
-        if lexical.is_symlink():
-            lexical.unlink()
-            return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "symlink"})
-        if lexical.is_dir():
-            if recursive:
-                shutil.rmtree(lexical)
+        with _acquire_path_locks([lexical]):
+            if not os.path.lexists(lexical):
+                return ToolOutput({"ok": False, "error": f"Path not found: {lexical}"}, is_error=True)
+            if lexical.is_symlink():
+                lexical.unlink()
+                kind = "symlink"
+            elif lexical.is_dir():
+                if recursive:
+                    shutil.rmtree(lexical)
+                else:
+                    lexical.rmdir()
+                kind = "directory"
             else:
-                lexical.rmdir()
-            return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "directory"})
-        lexical.unlink()
-        return ToolOutput({"ok": True, "deleted": str(lexical), "kind": "file"})
+                lexical.unlink()
+                kind = "file"
+        if hasattr(self._policy, "invalidate_path_cache"):
+            self._policy.invalidate_path_cache()
+        return ToolOutput({"ok": True, "deleted": str(lexical), "kind": kind})
 
     def _entry_forbidden(self, entry: os.DirEntry[str], parent_safe: bool) -> bool:
         if parent_safe and not entry.is_symlink() and not _is_junction(entry):
@@ -968,13 +1431,14 @@ class FileToolsMixin:
                         matched_files.append(fpath)
                         if len(matched_files) >= max_results:
                             truncated = True
-                            _kill_pid_tree(proc.pid, proc)
+                            with contextlib.suppress(OSError):
+                                proc.kill()
                             break
                         continue
 
                     try:
-                        ev = json.loads(raw_line)
-                    except json.JSONDecodeError:
+                        ev = _loads_json(raw_line)
+                    except ValueError:
                         continue
                     ev_type = ev.get("type")
                     if ev_type not in {"match", "context"}:
@@ -995,7 +1459,8 @@ class FileToolsMixin:
                             flat_matches.append({"path": fpath, "line": lno, "text": text})
                         if match_count >= max_results:
                             truncated = True
-                            _kill_pid_tree(proc.pid, proc)
+                            with contextlib.suppress(OSError):
+                                proc.kill()
                             break
                     elif context_lines > 0:
                         if group_by_file:

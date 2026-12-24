@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import queue
 import re
@@ -14,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .json_fast import dumps_bytes as _dumps_json_bytes, loads as _loads_json
 from .shell_pool import _MAX_CAPTURE_BYTES, _hidden_subprocess_kwargs, _kill_pid_tree, _read_tail_bytes
 
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -195,6 +195,8 @@ class PersistentPyKernel:
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._worker_path = self._work_dir / "worker.py"
         self._worker_path.write_text(_WORKER_SCRIPT, encoding="utf-8")
+        self._out_slot = self._work_dir / "slot_out.txt"
+        self._err_slot = self._work_dir / "slot_err.txt"
 
         self.lock = threading.Lock()
         self.in_use = False
@@ -231,14 +233,14 @@ class PersistentPyKernel:
             return
         try:
             for raw in iter(pipe.readline, b""):
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
+                raw_s = raw.strip()
+                if not raw_s:
                     continue
                 try:
-                    msg = json.loads(line)
+                    msg = _loads_json(raw_s)
                     if isinstance(msg, dict):
                         self._resp_q.put(msg)
-                except json.JSONDecodeError:
+                except ValueError:
                     continue
         except Exception:
             pass
@@ -270,8 +272,11 @@ class PersistentPyKernel:
                 break
 
         req_id = secrets.token_hex(8)
-        out_file = self._work_dir / f"out_{req_id}.txt"
-        err_file = self._work_dir / f"err_{req_id}.txt"
+        out_file = self._out_slot
+        err_file = self._err_slot
+        # Truncate reusable slot files before execution so crashes never leak prior output
+        out_file.write_bytes(b"")
+        err_file.write_bytes(b"")
         payload = {
             "id": req_id,
             "cwd": str(cwd),
@@ -279,57 +284,52 @@ class PersistentPyKernel:
             "out": str(out_file),
             "err": str(err_file),
         }
-        wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        wire = _dumps_json_bytes(payload) + b"\n"
 
         try:
-            try:
-                self._proc.stdin.write(wire)
-                self._proc.stdin.flush()
-            except OSError as exc:
+            self._proc.stdin.write(wire)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self._healthy = False
+            raise RuntimeError(f"Failed to send code to Python kernel: {exc}") from exc
+
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        resp: dict[str, Any] | None = None
+        timed_out = False
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
                 self._healthy = False
-                raise RuntimeError(f"Failed to send code to Python kernel: {exc}") from exc
+                _kill_pid_tree(self._proc.pid, self._proc)
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=2)
+                break
+            try:
+                msg = self._resp_q.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if msg is None:
+                self._healthy = False
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=2)
+                break
+            if msg.get("id") == req_id:
+                resp = msg
+                break
 
-            deadline = time.monotonic() + max(0.2, float(timeout_s))
-            resp: dict[str, Any] | None = None
-            timed_out = False
+        out_b, t_out = _read_tail_bytes(out_file, _MAX_CAPTURE_BYTES)
+        err_b, t_err = _read_tail_bytes(err_file, _MAX_CAPTURE_BYTES)
+        truncated = t_out or t_err
+        self.last_used = time.monotonic()
 
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    self._healthy = False
-                    _kill_pid_tree(self._proc.pid, self._proc)
-                    with contextlib.suppress(Exception):
-                        self._proc.wait(timeout=2)
-                    break
-                try:
-                    msg = self._resp_q.get(timeout=min(remaining, 0.5))
-                except queue.Empty:
-                    continue
-                if msg is None:
-                    self._healthy = False
-                    with contextlib.suppress(Exception):
-                        self._proc.wait(timeout=2)
-                    break
-                if msg.get("id") == req_id:
-                    resp = msg
-                    break
-
-            out_b, t_out = _read_tail_bytes(out_file, _MAX_CAPTURE_BYTES)
-            err_b, t_err = _read_tail_bytes(err_file, _MAX_CAPTURE_BYTES)
-            truncated = t_out or t_err
-            self.last_used = time.monotonic()
-
-            if timed_out:
-                return None, out_b, err_b, True, truncated
-            if resp is None:
-                rc = self._proc.returncode
-                return (rc if rc is not None else 1), out_b, err_b, False, truncated
-            return int(resp.get("exit_code", 0)), out_b, err_b, False, truncated
-        finally:
-            for p in (out_file, err_file):
-                with contextlib.suppress(OSError):
-                    p.unlink(missing_ok=True)
+        if timed_out:
+            return None, out_b, err_b, True, truncated
+        if resp is None:
+            rc = self._proc.returncode
+            return (rc if rc is not None else 1), out_b, err_b, False, truncated
+        return int(resp.get("exit_code", 0)), out_b, err_b, False, truncated
 
     def close(self) -> None:
         if self._closed:
@@ -375,6 +375,8 @@ class PyKernelManager:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._kernels: dict[str, PersistentPyKernel] = {}
+        self._spawning = 0
+        self._spawning_keys: set[str] = set()
         self._closed = False
         self._reaper_stop = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -394,7 +396,7 @@ class PyKernelManager:
             return 0
         now = time.monotonic()
         stale: list[PersistentPyKernel] = []
-        with self._lock:
+        with self._cond:
             for name, k in list(self._kernels.items()):
                 if (not k.in_use) and ((not k.alive) or (now - k.last_used >= self._idle_timeout_s)):
                     stale.append(self._kernels.pop(name))
@@ -405,15 +407,43 @@ class PyKernelManager:
                 k.close()
         return len(stale)
 
+    @staticmethod
+    def _scope_key(owner_id: str | None, session_name: str) -> str:
+        oid = (owner_id or "").strip()
+        return f"{oid}::{session_name}" if oid else session_name
+
+    def clear_owner_sessions(self, owner_id: str) -> int:
+        """Close and remove all Python kernels owned by an MCP session."""
+        oid = (owner_id or "").strip()
+        if not oid:
+            return 0
+        prefix = f"{oid}::"
+        to_close: list[PersistentPyKernel] = []
+        with self._cond:
+            for key in [k for k in self._kernels if k.startswith(prefix)]:
+                kern = self._kernels.pop(key, None)
+                if kern is not None:
+                    to_close.append(kern)
+            if to_close:
+                self._cond.notify_all()
+        for kern in to_close:
+            with contextlib.suppress(Exception):
+                kern.close()
+        return len(to_close)
+
     def _get_or_spawn(
         self,
         session_name: str,
         *,
         python_executable: str,
         reset: bool,
+        owner_id: str | None = None,
+        wait_timeout_s: float = 30.0,
     ) -> tuple[PersistentPyKernel, bool]:
+        skey = self._scope_key(owner_id, session_name)
         to_close: list[PersistentPyKernel] = []
         restarted = False
+        deadline = time.monotonic() + max(5.0, float(wait_timeout_s))
 
         with self._cond:
             if self._closed:
@@ -424,47 +454,59 @@ class PyKernelManager:
                 if self._closed:
                     raise RuntimeError("PyKernelManager is closed")
 
-                existing = self._kernels.get(session_name)
+                if skey in self._spawning_keys:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(f"Timed out waiting for Python kernel session '{session_name}' to start")
+                    self._cond.wait(timeout=min(remaining, 0.5))
+                    continue
+
+                existing = self._kernels.get(skey)
                 if existing is not None:
                     need_new = (
                         reset
                         or (not existing.alive)
                         or (os.path.normcase(existing.python_executable) != os.path.normcase(python_executable))
                     )
+                    if existing.in_use:
+                        # Serialize concurrent reuse and busy reset so active code is never interrupted
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(f"Python kernel session '{session_name}' is busy; timed out waiting")
+                        self._cond.wait(timeout=min(remaining, 0.5))
+                        continue
                     if not need_new:
-                        if existing.in_use:
-                            self._cond.wait()
-                            continue
                         existing.in_use = True
                         return existing, False
-                    if existing.in_use:
-                        # Never tear down a kernel while another call is executing
-                        # in it; wait for that call to release it first.
-                        self._cond.wait()
-                        continue
-                    self._kernels.pop(session_name, None)
+                    self._kernels.pop(skey, None)
                     to_close.append(existing)
                     restarted = True
 
-                # Enforce max_sessions before creating a process.  If every
-                # existing kernel is executing, wait for the next completion.
-                if len(self._kernels) >= self._max_sessions:
-                    idle_candidates = [k for k in self._kernels.values() if not k.in_use]
+                # Enforce max_sessions as a hard cap (including concurrent in-flight spawns)
+                if len(self._kernels) + self._spawning >= self._max_sessions:
+                    idle_candidates = [(k_key, k) for k_key, k in self._kernels.items() if not k.in_use]
                     if not idle_candidates:
-                        self._cond.wait()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(
+                                f"All {self._max_sessions} Python kernel sessions are busy; retry shortly."
+                            )
+                        self._cond.wait(timeout=min(remaining, 0.5))
                         continue
-                    oldest = min(idle_candidates, key=lambda k: k.last_used)
-                    self._kernels.pop(oldest.session_name, None)
+                    oldest_key, oldest = min(idle_candidates, key=lambda kv: kv[1].last_used)
+                    self._kernels.pop(oldest_key, None)
                     to_close.append(oldest)
                     continue
 
+                self._spawning += 1
+                self._spawning_keys.add(skey)
                 break
 
-            # Holding the manager lock through spawn makes capacity a hard cap:
-            # no other caller can race past the length check above.
-            for old in to_close:
-                with contextlib.suppress(Exception):
-                    old.close()
+        for old in to_close:
+            with contextlib.suppress(Exception):
+                old.close()
+
+        try:
             self._root_dir.mkdir(parents=True, exist_ok=True)
             k_dir = self._root_dir / f"k_{session_name}_{secrets.token_hex(4)}"
             new_kernel = PersistentPyKernel(
@@ -473,16 +515,35 @@ class PyKernelManager:
                 python_executable=python_executable,
                 env=self._env_factory(),
             )
-            new_kernel.in_use = True
-            self._kernels[session_name] = new_kernel
-            return new_kernel, restarted
+        except Exception:
+            with self._cond:
+                self._spawning_keys.discard(skey)
+                self._spawning = max(0, self._spawning - 1)
+                self._cond.notify_all()
+            raise
 
-    def _release_kernel(self, kernel: PersistentPyKernel, session_name: str) -> bool:
+        should_close_new = False
+        with self._cond:
+            self._spawning_keys.discard(skey)
+            self._spawning = max(0, self._spawning - 1)
+            if self._closed:
+                should_close_new = True
+                self._cond.notify_all()
+            else:
+                new_kernel.in_use = True
+                self._kernels[skey] = new_kernel
+                self._cond.notify_all()
+        if should_close_new:
+            new_kernel.close()
+            raise RuntimeError("PyKernelManager is closed")
+        return new_kernel, restarted
+
+    def _release_kernel(self, kernel: PersistentPyKernel, skey: str) -> bool:
         removed = False
         with self._cond:
             kernel.in_use = False
-            if (not kernel.alive) and self._kernels.get(session_name) is kernel:
-                self._kernels.pop(session_name, None)
+            if (not kernel.alive) and self._kernels.get(skey) is kernel:
+                self._kernels.pop(skey, None)
                 removed = True
             self._cond.notify_all()
         if removed:
@@ -499,9 +560,11 @@ class PyKernelManager:
         python_executable: str,
         timeout_s: int,
         reset: bool = False,
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         if not SESSION_NAME_RE.fullmatch(session_name):
             raise ValueError("session must match ^[A-Za-z0-9._-]{1,32}$")
+        skey = self._scope_key(owner_id, session_name)
 
         restarted = False
         kernel: PersistentPyKernel | None = None
@@ -516,10 +579,12 @@ class PyKernelManager:
                 session_name,
                 python_executable=python_executable,
                 reset=(reset if attempt == 0 else True),
+                owner_id=owner_id,
+                wait_timeout_s=max(30.0, float(timeout_s)),
             )
             restarted = restarted or did_restart
             if not cand.alive:
-                if self._release_kernel(cand, session_name):
+                if self._release_kernel(cand, skey):
                     restarted = True
                 continue
             kernel = cand
@@ -531,7 +596,7 @@ class PyKernelManager:
                         timeout_s=timeout_s,
                     )
             finally:
-                if self._release_kernel(cand, session_name):
+                if self._release_kernel(cand, skey):
                     restarted = True
             break
 
@@ -548,22 +613,33 @@ class PyKernelManager:
             "session": session_name,
         }
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, *, owner_id: str | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
+        oid = (owner_id or "").strip()
+        prefix = f"{oid}::" if oid else ""
         with self._lock:
-            return [
-                {
-                    "session": name,
+            out: list[dict[str, Any]] = []
+            for key, k in sorted(self._kernels.items()):
+                if not k.alive:
+                    continue
+                if prefix:
+                    if not key.startswith(prefix):
+                        continue
+                    visible = key[len(prefix) :]
+                else:
+                    if "::" in key:
+                        continue
+                    visible = key
+                out.append({
+                    "session": visible,
                     "idle_s": round(max(0.0, now - k.last_used), 1),
                     "alive": k.alive,
                     "in_use": k.in_use,
-                }
-                for name, k in sorted(self._kernels.items())
-                if k.alive
-            ]
+                })
+            return out
 
     def reset_all(self) -> int:
-        with self._lock:
+        with self._cond:
             items = list(self._kernels.values())
             self._kernels.clear()
             self._cond.notify_all()
@@ -574,7 +650,7 @@ class PyKernelManager:
 
     def close(self) -> None:
         self._reaper_stop.set()
-        with self._lock:
+        with self._cond:
             self._closed = True
             items = list(self._kernels.values())
             self._kernels.clear()

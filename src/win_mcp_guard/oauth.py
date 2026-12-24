@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import hmac
 import html as html_lib
 import json
 import math
+import os
 import secrets
 import threading
 import time
@@ -121,6 +123,16 @@ class OAuthServer:
         self._dynamic_public_base_url: str | None = (
             config.server.public_base_url.rstrip("/") if config.server.public_base_url else None
         )
+        self._persist_lock = threading.Lock()
+        self._persist_io_lock = threading.Lock()
+        self._persist_event = threading.Event()
+        self._persist_stop = threading.Event()
+        self._persist_gen = 0
+        self._persist_pending: dict[Path, tuple[int, bytes]] = {}
+        self._persist_saved_gen: dict[Path, int] = {}
+        self._persist_thread: threading.Thread | None = None
+        atexit.register(self.close)
+
         self._admin_pin, self._jwt_secret = self._load_or_create_secrets()
         self._load_state()
 
@@ -224,17 +236,97 @@ class OAuthServer:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _write_atomic_bytes(target: Path, data: bytes) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, target)
+                    return
+                except PermissionError:
+                    time.sleep(0.015 * (attempt + 1))
+        except OSError:
+            pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _drain_pending_writes(self) -> int:
+        written = 0
+        with self._persist_io_lock:
+            while True:
+                with self._persist_lock:
+                    if not self._persist_pending:
+                        break
+                    batch = list(self._persist_pending.items())
+                    self._persist_pending.clear()
+                for target, (gen, data) in batch:
+                    if gen <= self._persist_saved_gen.get(target, 0):
+                        continue
+                    self._write_atomic_bytes(target, data)
+                    self._persist_saved_gen[target] = gen
+                    written += 1
+        return written
+
+    def _persist_worker_loop(self) -> None:
+        while not self._persist_stop.is_set():
+            self._persist_event.wait(timeout=5.0)
+            self._persist_event.clear()
+            try:
+                self._drain_pending_writes()
+            except Exception:
+                pass
+
+    def _atomic_write_json_bg(self, target: Path, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        with self._persist_lock:
+            self._persist_gen += 1
+            self._persist_pending[target] = (self._persist_gen, data)
+            if self._persist_stop.is_set():
+                sync_fallback = True
+            else:
+                sync_fallback = False
+                if self._persist_thread is None or not self._persist_thread.is_alive():
+                    self._persist_thread = threading.Thread(
+                        target=self._persist_worker_loop,
+                        name="wmg-oauth-writer",
+                        daemon=True,
+                    )
+                    self._persist_thread.start()
+                self._persist_event.set()
+        if sync_fallback:
+            self._drain_pending_writes()
+
+    def flush(self) -> int:
+        """Synchronously flush all pending OAuth client/refresh-token writes in generation order."""
+        return self._drain_pending_writes()
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop background persistence worker and synchronously flush pending OAuth state."""
+        atexit.unregister(self.close)
+        self._persist_stop.set()
+        self._persist_event.set()
+        th = self._persist_thread
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=timeout)
+        try:
+            self._drain_pending_writes()
+        except Exception:
+            pass
+
     def _save_clients_locked(self) -> None:
         payload = {"clients": {cid: asdict(c) for cid, c in self._clients.items()}}
-        tmp = self._clients_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._clients_file)
+        self._atomic_write_json_bg(self._clients_file, payload)
 
     def _save_refresh_locked(self) -> None:
         payload = {"tokens": {t: asdict(r) for t, r in self._refresh_tokens.items()}}
-        tmp = self._refresh_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._refresh_file)
+        self._atomic_write_json_bg(self._refresh_file, payload)
 
     def _prune_locked(self) -> None:
         now = int(time.time())

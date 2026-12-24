@@ -222,7 +222,7 @@ def test_py_kernel_max_sessions_is_hard_cap_under_concurrent_spawns(tmp_path: Pa
                 python_executable=sys.executable,
                 timeout_s=10,
             )
-        except BaseException as exc:  # noqa: BLE001 - surface thread failures to the test
+        except BaseException as exc:  # noqa: BLE001
             results[name] = exc
 
     threads = [threading.Thread(target=worker, args=(f"cap_{i}",)) for i in range(4)]

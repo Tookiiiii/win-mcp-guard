@@ -13,18 +13,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .json_fast import _orjson as _orjson, dumps_str as _fast_dumps_str, loads as _loads_json
 from .tokens import compress_log, estimate_tokens
 
-try:
-    import orjson as _orjson
-except ImportError:
-    _orjson = None  # type: ignore[assignment]
 
-
-def _dumps_compact_json(payload: dict[str, Any]) -> str:
-    if _orjson is not None:
-        return _orjson.dumps(payload).decode("utf-8")
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+def _dumps_compact_json(payload: Any) -> str:
+    if _orjson is None:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _fast_dumps_str(payload)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -77,6 +73,7 @@ _NUDGE_IDLE_RESET_S = 300.0
 _MAX_TASKS = 40
 _MAX_ENTRIES_PER_TASK = 120
 _MAX_SPILLOVER_FILES = 40
+_MAX_SESSIONS_PERSISTED = 64
 
 
 def detect_stop_intent(text: str) -> bool:
@@ -152,6 +149,7 @@ class SteeringNote:
     timestamp: float
     text: str
     task_id: str | None = None
+    session_id: str | None = None
     mode: SteeringMode = "whisper"
     delivered: bool = False
     replied: bool = False
@@ -166,16 +164,53 @@ class SteeringNote:
         mode = str(data.get("mode") or "whisper").strip().lower()
         if mode not in _VALID_STEERING_MODES:
             mode = "whisper"
+        raw_sid = data.get("session_id")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
         return cls(
             note_id=str(data.get("note_id") or secrets.token_hex(4)),
             timestamp=float(data.get("timestamp") or time.time()),
             text=str(data.get("text") or ""),
             task_id=data.get("task_id") if isinstance(data.get("task_id"), str) else None,
+            session_id=sid,
             mode=mode,  # type: ignore[arg-type]
             delivered=bool(data.get("delivered", False)),
             replied=bool(data.get("replied", False)),
             delivered_at=float(data["delivered_at"]) if data.get("delivered_at") is not None else None,
             delivered_via_tool=str(data.get("delivered_via_tool") or ""),
+        )
+
+
+@dataclass
+class SessionContext:
+    """Isolated per-MCP-session state (bound workspace, active task, silent-nudge streak)."""
+
+    session_id: str
+    workspace: str = ""
+    active_task_id: str | None = None
+    unreported_tool_streak: int = 0
+    last_tool_call_mono: float = 0.0
+    last_console_report_mono: float = field(default_factory=time.monotonic)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "workspace": self.workspace,
+            "active_task_id": self.active_task_id,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SessionContext | None:
+        sid = str(data.get("session_id") or "").strip()
+        if not sid:
+            return None
+        tid = data.get("active_task_id")
+        return cls(
+            session_id=sid,
+            workspace=str(data.get("workspace") or "").strip(),
+            active_task_id=tid if isinstance(tid, str) and tid.strip() else None,
+            updated_at=float(data.get("updated_at") or time.time()),
         )
 
 
@@ -301,7 +336,8 @@ _GUIDANCE = (
      "用 `file_grep(files_only=true)` 搜文件，或用 `file_grep(cwd='spill:xxxxxx')` 搜落盘结果。"),
     ("file_read", "Use `file_read(symbol=...)`, `file_read(paths=[...])` or `file_read(path='spill:xxxxxx')` by range.",
      "用 `file_read(symbol=...)` 精读函数，`file_read(paths=[...])` 批量读，`file_read(path='spill:xxxxxx')` 分段读落盘结果。"),
-    ("run_shell", "Batch short commands with `run_shell(commands=[...])`.", "用 `run_shell(commands=[...])` 合并短命令。"),
+    ("run_shell", "Batch short commands with `run_shell(commands=[...])`; pass `session='dev'` to keep cwd/env warm across calls.",
+     "用 `run_shell(commands=[...])` 合并短命令，传 `session='dev'` 可常驻保留目录与环境变量。"),
     ("run_python", "Combine transforms in `run_python`; pass `session='main'` to keep imports/vars warm across calls.",
      "批量处理优先用 `run_python`，传 `session='main'` 可常驻复用库与变量。"),
     ("job_tail", "Filter logs via `job_tail(grep=..., since_line=...)`.", "用 `job_tail(grep=..., since_line=...)` 查日志。"),
@@ -311,8 +347,8 @@ _GUIDANCE = (
      "桌面多步操作用 `gui_action(steps=[...], return_state=true)` 一次完成并回看终态。"),
     ("task_begin", "For long multi-chat tasks, optionally register goal and steps once with `task_begin`.",
      "跨对话长任务可用 `task_begin` 登记目标与步骤。"),
-    ("task_context", "Use `task_context(action='resume'|'checkpoint'|'complete')` for cross-chat handoff.",
-     "用 `task_context(action='resume'|'checkpoint'|'complete')` 接续、保存或完成任务。"),
+    ("task_context", "Use `task_context(action='resume'|'checkpoint'|'complete'|'bind_workspace')` for cross-chat handoff and session workspace isolation.",
+     "用 `task_context(action='resume'|'checkpoint'|'complete'|'bind_workspace')` 接续、保存、完成任务或绑定会话工作区。"),
     ("task_report", "At major milestones or blockers, use `task_report` to save facts and ruled-out paths.",
      "关键里程碑或遇阻时，用 `task_report` 简短记录结论、进展与已排除路径。"),
     ("console_say", "Reply immediately to live console messages via `console_say(message=...)`.",
@@ -365,6 +401,7 @@ class TaskContinuityStore:
         self._io_lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
         self._active_task_id: str | None = None
+        self._sessions: dict[str, SessionContext] = {}
         self._steering_notes: list[SteeringNote] = []
         self._ai_paused: bool = False
         self._pause_reason: str = ""
@@ -421,6 +458,105 @@ class TaskContinuityStore:
     def spillover_dir(self) -> Path:
         return self._spillover_dir
 
+    # ---------- Lightweight Per-Session Context Isolation ----------
+
+    @staticmethod
+    def _norm_sid(session_id: str | None) -> str | None:
+        if not session_id:
+            return None
+        clean = str(session_id).strip()
+        return clean or None
+
+    def _get_or_create_session_locked(self, session_id: str) -> SessionContext:
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            sess = SessionContext(session_id=session_id)
+            self._sessions[session_id] = sess
+            if len(self._sessions) > _MAX_SESSIONS_PERSISTED:
+                oldest = min(self._sessions.values(), key=lambda s: s.updated_at)
+                if oldest.session_id != session_id:
+                    self._sessions.pop(oldest.session_id, None)
+        sess.updated_at = time.time()
+        return sess
+
+    def _task_owned_by_other_session_locked(self, task_id: str, session_id: str) -> bool:
+        for sid, sess in self._sessions.items():
+            if sid != session_id and sess.active_task_id == task_id:
+                return True
+        return False
+
+    def _resolve_target_task_id_locked(
+        self,
+        *,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        allow_fallback_global: bool = False,
+    ) -> str | None:
+        if task_id:
+            return task_id
+        sid = self._norm_sid(session_id)
+        if sid is not None:
+            sess = self._sessions.get(sid)
+            if sess is not None and sess.active_task_id and sess.active_task_id in self._tasks:
+                return sess.active_task_id
+            if self._active_task_id and self._active_task_id in self._tasks:
+                if allow_fallback_global or not self._task_owned_by_other_session_locked(self._active_task_id, sid):
+                    return self._active_task_id
+            return None
+        return self._active_task_id
+
+    @staticmethod
+    def _note_matches_session(note: SteeringNote, sid: str | None) -> bool:
+        if note.session_id is None:
+            return True
+        return sid is not None and note.session_id == sid
+
+    def bind_session_workspace(self, session_id: str, workspace: str | Path) -> dict[str, Any]:
+        sid = self._norm_sid(session_id)
+        if not sid:
+            raise ValueError("session_id is required to bind a session workspace")
+        ws_str = str(workspace).strip()
+        with self._lock:
+            sess = self._get_or_create_session_locked(sid)
+            sess.workspace = ws_str
+            self._mark_dirty_locked(urgent=False, handoff=False)
+            return {"ok": True, "session_id": sid, "workspace": ws_str}
+
+    def get_session_workspace(self, session_id: str | None) -> Path | None:
+        sid = self._norm_sid(session_id)
+        if not sid:
+            return None
+        with self._lock:
+            sess = self._sessions.get(sid)
+            if sess is not None and sess.workspace:
+                return Path(sess.workspace)
+            return None
+
+    def clear_session(self, session_id: str | None) -> bool:
+        sid = self._norm_sid(session_id)
+        if not sid:
+            return False
+        with self._lock:
+            removed = self._sessions.pop(sid, None)
+            if removed is not None:
+                self._mark_dirty_locked(urgent=False, handoff=False)
+                return True
+            return False
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            ordered = sorted(self._sessions.values(), key=lambda s: s.updated_at, reverse=True)
+            return [
+                {
+                    "session_id": s.session_id,
+                    "workspace": s.workspace,
+                    "active_task_id": s.active_task_id,
+                    "unreported_tool_streak": s.unreported_tool_streak,
+                    "updated_at": s.updated_at,
+                }
+                for s in ordered
+            ]
+
     def subscribe(self, callback: Callable[[dict[str, Any]], None]) -> None:
         with self._lock:
             if callback not in self._listeners:
@@ -445,8 +581,10 @@ class TaskContinuityStore:
         if not self._state_file.exists():
             return
         try:
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            raw = _loads_json(self._state_file.read_bytes())
         except Exception:
+            return
+        if not isinstance(raw, dict):
             return
         with self._lock:
             self._tasks.clear()
@@ -456,6 +594,14 @@ class TaskContinuityStore:
                     self._tasks[rec.task_id] = rec
             active_id = raw.get("active_task_id")
             self._active_task_id = active_id if isinstance(active_id, str) and active_id in self._tasks else None
+            self._sessions.clear()
+            for s_item in raw.get("sessions") or []:
+                if isinstance(s_item, dict):
+                    sc = SessionContext.from_dict(s_item)
+                    if sc is not None:
+                        if sc.active_task_id and sc.active_task_id not in self._tasks:
+                            sc.active_task_id = None
+                        self._sessions[sc.session_id] = sc
             self._steering_notes = [
                 SteeringNote.from_dict(n)
                 for n in (raw.get("steering_notes") or [])
@@ -513,17 +659,29 @@ class TaskContinuityStore:
             keep_ids = {t.task_id for t in ordered[:_MAX_TASKS]}
             if self._active_task_id:
                 keep_ids.add(self._active_task_id)
+            for s in self._sessions.values():
+                if s.active_task_id:
+                    keep_ids.add(s.active_task_id)
             for tid in list(self._tasks.keys()):
                 if tid not in keep_ids:
                     self._tasks.pop(tid, None)
 
+        if len(self._sessions) > _MAX_SESSIONS_PERSISTED:
+            ordered_s = sorted(self._sessions.values(), key=lambda s: s.updated_at, reverse=True)
+            keep_sids = {s.session_id for s in ordered_s[:_MAX_SESSIONS_PERSISTED]}
+            for sid in list(self._sessions.keys()):
+                if sid not in keep_sids:
+                    self._sessions.pop(sid, None)
+
         ordered_tasks = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
+        ordered_sessions = sorted(self._sessions.values(), key=lambda s: s.updated_at, reverse=True)
         payload = {
             "active_task_id": self._active_task_id,
             "ai_paused": self._ai_paused,
             "pause_reason": self._pause_reason,
             "paused_at": self._paused_at,
             "tasks": [t.to_dict() for t in ordered_tasks],
+            "sessions": [s.to_dict() for s in ordered_sessions],
             "steering_notes": [n.to_dict() for n in self._steering_notes[-100:]],
         }
         handoff_md: str | None = None
@@ -675,6 +833,7 @@ class TaskContinuityStore:
         workspace: str = "",
         focus: str = "",
         task_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         clean_title = title.strip() or "未命名长任务"
         clean_goal = goal.strip() or clean_title
@@ -687,11 +846,18 @@ class TaskContinuityStore:
             if parsed_steps[0].status == "pending":
                 parsed_steps[0].status = "in_progress"
 
+        sid = self._norm_sid(session_id)
         now = time.time()
         with self._lock:
-            # Pause previous active task if starting a distinct new one
-            if self._active_task_id and self._active_task_id != task_id:
-                prev = self._tasks.get(self._active_task_id)
+            # Pause only THIS session's previous active task (never another concurrent session's task!)
+            if sid is not None:
+                sess = self._get_or_create_session_locked(sid)
+                prev_tid = sess.active_task_id
+            else:
+                sess = None
+                prev_tid = self._active_task_id
+            if prev_tid and prev_tid != task_id:
+                prev = self._tasks.get(prev_tid)
                 if prev is not None and prev.status == "active":
                     prev.status = "paused"
                     prev.updated_at = now
@@ -735,8 +901,16 @@ class TaskContinuityStore:
                 )
             )
             self._active_task_id = rec.task_id
+            mono_now = time.monotonic()
+            if sess is not None:
+                sess.active_task_id = rec.task_id
+                if rec.workspace:
+                    sess.workspace = rec.workspace
+                sess.unreported_tool_streak = 0
+                sess.last_console_report_mono = mono_now
+                sess.updated_at = now
             self._unreported_tool_streak = 0
-            self._last_console_report_mono = time.monotonic()
+            self._last_console_report_mono = mono_now
             self._save_locked()
             snapshot = rec.to_dict()
 
@@ -761,12 +935,14 @@ class TaskContinuityStore:
         next_action: str | None = None,
         kind: str = "progress",
         task_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         entry_kind: EntryKind = kind if kind in _VALID_ENTRY_KINDS else "progress"  # type: ignore[assignment]
+        sid = self._norm_sid(session_id)
 
         with self._lock:
-            target_id = task_id or self._active_task_id
+            target_id = self._resolve_target_task_id_locked(task_id=task_id, session_id=sid)
             rec = self._tasks.get(target_id) if target_id else None
             if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
                 rec = None
@@ -774,10 +950,14 @@ class TaskContinuityStore:
                 # Auto-create an active task so reporting never fails mid-flight
                 auto_title = focus.strip() or (report.strip()[:48] if report.strip() else "进行中的连续任务")
                 tid = f"t-{time.strftime('%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(2)}"
+                ws = ""
+                if sid is not None and sid in self._sessions:
+                    ws = self._sessions[sid].workspace
                 rec = TaskRecord(
                     task_id=tid,
                     title=auto_title,
                     goal=report.strip() or auto_title,
+                    workspace=ws,
                     status="active",
                     focus=focus.strip() or auto_title,
                     created_at=now,
@@ -849,8 +1029,15 @@ class TaskContinuityStore:
                     rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
 
             rec.updated_at = now
+            mono_now = time.monotonic()
+            if sid is not None:
+                sess = self._get_or_create_session_locked(sid)
+                sess.active_task_id = rec.task_id
+                sess.unreported_tool_streak = 0
+                sess.last_console_report_mono = mono_now
+                sess.updated_at = now
             self._unreported_tool_streak = 0
-            self._last_console_report_mono = time.monotonic()
+            self._last_console_report_mono = mono_now
             self._save_locked()
             snapshot = rec.to_dict()
             if step_warning:
@@ -859,9 +1046,16 @@ class TaskContinuityStore:
         self._emit_change("task_updated", {"task": snapshot, "active_task_id": self._active_task_id})
         return snapshot
 
-    def checkpoint_task(self, *, task_id: str | None = None, summary: str = "", next_action: str | None = None) -> dict[str, Any]:
+    def checkpoint_task(
+        self,
+        *,
+        task_id: str | None = None,
+        summary: str = "",
+        next_action: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            target_id = task_id or self._active_task_id
+            target_id = self._resolve_target_task_id_locked(task_id=task_id, session_id=session_id)
             rec = self._tasks.get(target_id) if target_id else None
             if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
                 rec = None
@@ -898,9 +1092,16 @@ class TaskContinuityStore:
             "handoff_prompt": handoff_md,
         }
 
-    def complete_task(self, *, task_id: str | None = None, summary: str = "") -> dict[str, Any]:
+    def complete_task(
+        self,
+        *,
+        task_id: str | None = None,
+        summary: str = "",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = self._norm_sid(session_id)
         with self._lock:
-            target_id = task_id or self._active_task_id
+            target_id = self._resolve_target_task_id_locked(task_id=task_id, session_id=sid)
             rec = self._tasks.get(target_id) if target_id else None
             if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
                 rec = None
@@ -926,8 +1127,16 @@ class TaskContinuityStore:
                     message=msg,
                 )
             )
+            mono_now = time.monotonic()
+            for s in self._sessions.values():
+                if s.active_task_id == rec.task_id:
+                    s.active_task_id = None
+            if sid is not None and sid in self._sessions:
+                self._sessions[sid].unreported_tool_streak = 0
+                self._sessions[sid].last_console_report_mono = mono_now
+                self._sessions[sid].updated_at = now
             self._unreported_tool_streak = 0
-            self._last_console_report_mono = time.monotonic()
+            self._last_console_report_mono = mono_now
             self._save_locked()
             snapshot = rec.to_dict()
 
@@ -958,6 +1167,9 @@ class TaskContinuityStore:
             if task_id not in self._tasks:
                 return False
             self._tasks.pop(task_id, None)
+            for s in self._sessions.values():
+                if s.active_task_id == task_id:
+                    s.active_task_id = None
             if self._active_task_id == task_id:
                 remaining = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
                 self._active_task_id = remaining[0].task_id if remaining else None
@@ -970,9 +1182,13 @@ class TaskContinuityStore:
             to_remove = [tid for tid, rec in self._tasks.items() if rec.status in {"completed", "archived"}]
             if not to_remove:
                 return 0
+            removed_set = set(to_remove)
             for tid in to_remove:
                 self._tasks.pop(tid, None)
-            if self._active_task_id in to_remove:
+            for s in self._sessions.values():
+                if s.active_task_id in removed_set:
+                    s.active_task_id = None
+            if self._active_task_id in removed_set:
                 remaining = sorted(self._tasks.values(), key=lambda t: t.updated_at, reverse=True)
                 self._active_task_id = remaining[0].task_id if remaining else None
             self._save_locked()
@@ -1031,9 +1247,20 @@ class TaskContinuityStore:
                 return ""
             return self._render_handoff_markdown_locked(rec)
 
-    def get_resume_brief(self, task_id: str | None = None, *, include_handoff: bool = False) -> dict[str, Any]:
+    def get_resume_brief(
+        self,
+        task_id: str | None = None,
+        *,
+        include_handoff: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = self._norm_sid(session_id)
         with self._lock:
-            target_id = task_id or self._active_task_id
+            target_id = self._resolve_target_task_id_locked(
+                task_id=task_id,
+                session_id=sid,
+                allow_fallback_global=True,
+            )
             rec = self._tasks.get(target_id) if target_id else None
             if rec is None and self._tasks:
                 # Fall back to most recently updated non-archived task
@@ -1046,7 +1273,11 @@ class TaskContinuityStore:
                     "message": "No active or recent tasks yet." + (
                         " Call task_begin to start tracking a multi-step task." if self._is_tool_enabled("task_begin") else ""
                     ),
-                    "pending_user_notes": [n.to_dict() for n in self._steering_notes if not n.delivered],
+                    "pending_user_notes": [
+                        n.to_dict()
+                        for n in self._steering_notes
+                        if not n.delivered and self._note_matches_session(n, sid)
+                    ],
                 }
             recent = [e.to_dict() for e in rec.entries[-8:]]
             brief: dict[str, Any] = {
@@ -1101,11 +1332,12 @@ class TaskContinuityStore:
             rec = self._tasks.get(tid) if tid else None
             return rec.to_dict() if rec is not None else None
 
-    def active_task_summary(self) -> dict[str, Any] | None:
+    def active_task_summary(self, *, session_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            if not self._active_task_id:
+            tid = self._resolve_target_task_id_locked(session_id=session_id)
+            if not tid:
                 return None
-            rec = self._tasks.get(self._active_task_id)
+            rec = self._tasks.get(tid)
             if rec is None:
                 return None
             return {
@@ -1195,6 +1427,7 @@ class TaskContinuityStore:
         text: str,
         *,
         task_id: str | None = None,
+        session_id: str | None = None,
         mode: str = "whisper",
     ) -> dict[str, Any]:
         clean = text.strip()
@@ -1209,14 +1442,16 @@ class TaskContinuityStore:
         else:
             resolved_mode = "whisper"
 
+        sid = self._norm_sid(session_id)
         now = time.time()
         with self._lock:
-            tid = task_id or self._active_task_id
+            tid = self._resolve_target_task_id_locked(task_id=task_id, session_id=sid)
             note = SteeringNote(
                 note_id=secrets.token_hex(4),
                 timestamp=now,
                 text=clean,
                 task_id=tid,
+                session_id=sid,
                 mode=resolved_mode,
                 delivered=False,
                 replied=(resolved_mode == "whisper"),
@@ -1262,14 +1497,16 @@ class TaskContinuityStore:
         message: str,
         *,
         task_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Record a direct conversational reply from the AI into the desktop console and release reply-gates."""
         clean = message.strip()
         if not clean:
             raise ValueError("message is required")
+        sid = self._norm_sid(session_id)
         now = time.time()
         with self._lock:
-            target_id = task_id or self._active_task_id
+            target_id = self._resolve_target_task_id_locked(task_id=task_id, session_id=sid)
             rec = self._tasks.get(target_id) if target_id else None
             if task_id is None and rec is not None and rec.status in {"completed", "archived"}:
                 rec = None
@@ -1300,10 +1537,10 @@ class TaskContinuityStore:
             if len(rec.entries) > _MAX_ENTRIES_PER_TASK:
                 rec.entries = rec.entries[-_MAX_ENTRIES_PER_TASK:]
 
-            # Mark all awaiting user messages as delivered & replied (unlocks reply-gate; pause lock remains until user resumes!)
+            # Mark matching awaiting user messages as delivered & replied (unlocks reply-gate; pause lock remains until user resumes!)
             answered_ids: set[str] = set()
             for n in self._steering_notes:
-                if not n.replied or not n.delivered:
+                if (not n.replied or not n.delivered) and (sid is None or self._note_matches_session(n, sid)):
                     n.delivered = True
                     n.replied = True
                     n.delivered_at = now
@@ -1315,8 +1552,15 @@ class TaskContinuityStore:
                         entry.delivered = True
                         entry.delivered_via_tool = "console_say"
 
+            mono_now = time.monotonic()
+            if sid is not None:
+                sess = self._get_or_create_session_locked(sid)
+                sess.active_task_id = rec.task_id
+                sess.unreported_tool_streak = 0
+                sess.last_console_report_mono = mono_now
+                sess.updated_at = now
             self._unreported_tool_streak = 0
-            self._last_console_report_mono = time.monotonic()
+            self._last_console_report_mono = mono_now
             rec.updated_at = now
             self._save_locked()
             snapshot = rec.to_dict()
@@ -1348,23 +1592,35 @@ class TaskContinuityStore:
             return len(str(arguments.get("patch") or "")) >= 2000
         return False
 
-    def peek_unreplied_reply_notes(self) -> list[str]:
+    def peek_unreplied_reply_notes(self, *, session_id: str | None = None) -> list[str]:
+        sid = self._norm_sid(session_id)
         with self._lock:
-            return [n.text for n in self._steering_notes if n.mode == "reply" and not n.replied]
+            return [
+                n.text
+                for n in self._steering_notes
+                if n.mode == "reply" and not n.replied and self._note_matches_session(n, sid)
+            ]
 
     def check_execution_gate(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Gate non-communication tools when the user paused execution or sent a reply-required console message."""
         if tool_name in _GATE_EXEMPT_TOOLS:
             return None
 
+        sid = self._norm_sid(session_id)
         now = time.time()
         with self._lock:
             if self._ai_paused:
-                unreplied_msgs = [n.text for n in self._steering_notes if n.mode in {"pause", "reply"} and not n.replied]
+                unreplied_msgs = [
+                    n.text
+                    for n in self._steering_notes
+                    if n.mode in {"pause", "reply"} and not n.replied and self._note_matches_session(n, sid)
+                ]
                 latest = unreplied_msgs[-1] if unreplied_msgs else self._pause_reason
                 msg = (
                     f"[WinMCP Guard USER PAUSED TASK] Execution tool '{tool_name}' was NOT executed because the user "
@@ -1378,7 +1634,11 @@ class TaskContinuityStore:
                     msg += "\nAcknowledge the pause via `console_say(message=...)`."
                 return {"blocked": True, "gate": "paused", "user_message": latest, "message": msg}
 
-            unreplied = [n for n in self._steering_notes if n.mode == "reply" and not n.replied]
+            unreplied = [
+                n
+                for n in self._steering_notes
+                if n.mode == "reply" and not n.replied and self._note_matches_session(n, sid)
+            ]
             if unreplied and self._is_tool_enabled("console_say"):
                 # Speed optimization: for non-pause chat questions, let large file writes (>=2000 chars)
                 # finish cleanly instead of discarding minutes of LLM output; reply-gate fires on the next call!
@@ -1401,30 +1661,66 @@ class TaskContinuityStore:
                     "2. If the user asked you to stop, pause, or switch topics, STOP calling execution tools after replying so you can speak directly in the main web chat.\n"
                     "3. Otherwise, as soon as you call `console_say`, tool execution unlocks automatically and you may retry or adjust your next step."
                 )
-                if self._active_task_id and self._active_task_id in self._tasks:
-                    rec = self._tasks[self._active_task_id]
+                target_tid = self._resolve_target_task_id_locked(session_id=sid)
+                if target_tid and target_tid in self._tasks:
+                    rec = self._tasks[target_tid]
                     for entry in rec.entries:
                         if entry.entry_id in delivered_ids:
                             entry.delivered = True
-                            entry.delivered_via_tool = f"等待回复"
+                            entry.delivered_via_tool = "等待回复"
                 self._save_locked()
                 return {"blocked": True, "gate": "reply_required", "user_message": unreplied[-1].text, "message": msg}
 
         return None
 
-    def on_new_session(self) -> None:
+    def on_new_session(self, session_id: str | None = None) -> None:
         """Reset transient silent-nudge streak when a fresh MCP client session initializes."""
+        sid = self._norm_sid(session_id)
+        now_mono = time.monotonic()
         with self._lock:
+            if sid is not None:
+                sess = self._get_or_create_session_locked(sid)
+                sess.unreported_tool_streak = 0
+                sess.last_console_report_mono = now_mono
+                sess.last_tool_call_mono = now_mono
             self._unreported_tool_streak = 0
-            self._last_console_report_mono = time.monotonic()
-            self._last_tool_call_mono = self._last_console_report_mono
+            self._last_console_report_mono = now_mono
+            self._last_tool_call_mono = now_mono
 
-    def should_nudge_reporting(self, tool_name: str) -> str | None:
+    def should_nudge_reporting(self, tool_name: str, *, session_id: str | None = None) -> str | None:
         """Gently remind a silent web AI to speak/report after N consecutive calls AND cooldown elapsed."""
         if not self._nudge_enabled:
             return None
+        sid = self._norm_sid(session_id)
         now = time.monotonic()
         with self._lock:
+            if sid is not None:
+                sess = self._get_or_create_session_locked(sid)
+                if tool_name in _GATE_EXEMPT_TOOLS:
+                    if tool_name in {"task_begin", "task_report", "console_say"}:
+                        sess.unreported_tool_streak = 0
+                        sess.last_console_report_mono = now
+                    sess.last_tool_call_mono = now
+                    return None
+                if sess.last_tool_call_mono > 0 and (now - sess.last_tool_call_mono) >= self._nudge_idle_reset_s:
+                    sess.unreported_tool_streak = 0
+                    sess.last_console_report_mono = now
+                sess.last_tool_call_mono = now
+                sess.unreported_tool_streak += 1
+                streak = sess.unreported_tool_streak
+                if streak >= self._nudge_interval and (now - sess.last_console_report_mono) >= self._nudge_cooldown_s:
+                    channels = [f"`{name}`" for name in ("task_report", "console_say") if self._is_tool_enabled(name)]
+                    if not channels:
+                        return None
+                    sess.unreported_tool_streak = 0
+                    sess.last_console_report_mono = now
+                    return (
+                        f"You have executed {streak} tool calls since your last desktop console update. "
+                        f"Briefly update the user via {' or '.join(channels)} "
+                        "at the next natural milestone if helpful."
+                    )
+                return None
+
             if tool_name in _GATE_EXEMPT_TOOLS:
                 if tool_name in {"task_begin", "task_report", "console_say"}:
                     self._unreported_tool_streak = 0
@@ -1450,26 +1746,33 @@ class TaskContinuityStore:
                 )
             return None
 
-    def pending_user_notes(self) -> list[dict[str, Any]]:
+    def pending_user_notes(self, *, session_id: str | None = None) -> list[dict[str, Any]]:
+        sid = self._norm_sid(session_id)
         with self._lock:
             return [
                 n.to_dict()
                 for n in self._steering_notes
-                if (n.mode == "whisper" and not n.delivered) or (n.mode in {"reply", "pause"} and not n.replied)
+                if ((n.mode == "whisper" and not n.delivered) or (n.mode in {"reply", "pause"} and not n.replied))
+                and (sid is None or self._note_matches_session(n, sid))
             ]
 
     def recent_user_notes(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             return [n.to_dict() for n in self._steering_notes[-limit:]]
 
-    def pop_pending_user_notes(self, *, via_tool: str = "") -> list[dict[str, Any]]:
+    def pop_pending_user_notes(self, *, via_tool: str = "", session_id: str | None = None) -> list[dict[str, Any]]:
         """Atomically consume undelivered whisper steering notes (reply/pause notes are handled via execution gate)."""
+        sid = self._norm_sid(session_id)
         now = time.time()
         delivered_batch: list[dict[str, Any]] = []
         touched_task_snap: dict[str, Any] | None = None
         with self._lock:
             modes = {"whisper"} if self._is_tool_enabled("console_say") else {"whisper", "reply"}
-            pending = [note for note in self._steering_notes if note.mode in modes and not note.delivered]
+            pending = [
+                note
+                for note in self._steering_notes
+                if note.mode in modes and not note.delivered and self._note_matches_session(note, sid)
+            ]
             if not pending:
                 return []
             pending_ids = {n.note_id for n in pending}
@@ -1498,11 +1801,19 @@ class TaskContinuityStore:
         )
         return delivered_batch
 
-    def record_tool_activity(self, *, tool_name: str, touched_path: str | None = None) -> None:
+    def record_tool_activity(
+        self,
+        *,
+        tool_name: str,
+        touched_path: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        sid = self._norm_sid(session_id)
         with self._lock:
-            if not self._active_task_id:
+            target_tid = self._resolve_target_task_id_locked(session_id=sid)
+            if not target_tid:
                 return
-            rec = self._tasks.get(self._active_task_id)
+            rec = self._tasks.get(target_tid)
             if rec is None or rec.status != "active":
                 return
             rec.tool_calls_count += 1
@@ -1588,7 +1899,7 @@ class TaskContinuityStore:
                         break
             if arr is not None:
                 keys = list(arr[0].keys()) if arr and isinstance(arr[0], dict) else []
-                sample = json.dumps(arr[:3], ensure_ascii=False, separators=(",", ":"))[:head_len]
+                sample = _dumps_compact_json(arr[:3])[:head_len]
                 head_block = f"Array length: {len(arr)} | Item keys: {keys}\nFirst items: {sample}"
                 return head_block, text[-min(300, tail_len) :], max(0, len(text) - len(head_block))
 
@@ -1606,6 +1917,7 @@ class TaskContinuityStore:
         source_truncated: bool = False,
         strategy: str = "head_tail",
         raw_data: Any = None,
+        session_id: str | None = None,
     ) -> tuple[str, Path | None]:
         """Save FULL already-redacted tool output locally and return a smart compact preview with short handle."""
         over_chars = inline_max_chars > 0 and len(text) > inline_max_chars
@@ -1630,10 +1942,11 @@ class TaskContinuityStore:
 
         total_lines = text.count("\n") + 1
 
-        # Record spill handle on active task for cross-chat resumption
+        # Record spill handle on this session's active task for cross-chat resumption
         with self._lock:
-            if self._active_task_id and self._active_task_id in self._tasks:
-                rec = self._tasks[self._active_task_id]
+            target_tid = self._resolve_target_task_id_locked(session_id=session_id)
+            if target_tid and target_tid in self._tasks:
+                rec = self._tasks[target_tid]
                 rec.spills.append({
                     "handle": handle,
                     "tool": tool_name,
