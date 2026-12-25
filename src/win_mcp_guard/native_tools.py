@@ -488,7 +488,16 @@ class NativeToolsRegistry:
             tid = str(args.get("task_id") or "") or None
             if action == "list":
                 limit = max(1, min(int(args.get("limit") or 15), 40))
-                return {"ok": True, "tasks": self._tasks.list_tasks(limit=limit), "sessions": self._tasks.list_sessions()}
+                masked_sessions = []
+                for s in self._tasks.list_sessions():
+                    raw_sid = str(s.get("session_id") or "")
+                    masked = (raw_sid[:8] + "...") if len(raw_sid) > 8 else raw_sid
+                    masked_sessions.append({
+                        **s,
+                        "session_id": masked,
+                        "is_current": bool(sid and raw_sid == sid),
+                    })
+                return {"ok": True, "tasks": self._tasks.list_tasks(limit=limit), "sessions": masked_sessions}
             if action == "bind_workspace":
                 if not sid:
                     return {

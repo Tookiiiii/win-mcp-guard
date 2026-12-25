@@ -44,14 +44,22 @@ def _terminate_pid_fallback(pid: int) -> None:
     if sys.platform == "win32":
         try:
             import ctypes
+            import ctypes.wintypes as wt
 
             PROCESS_TERMINATE = 0x0001
-            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+            k32.TerminateProcess.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+            handle = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
             if handle:
                 try:
-                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                    k32.TerminateProcess(handle, 1)
                 finally:
-                    ctypes.windll.kernel32.CloseHandle(handle)
+                    k32.CloseHandle(handle)
         except Exception:
             pass
     else:

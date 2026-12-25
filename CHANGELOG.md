@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.9.4 (2026-12-25)
+
+### Windows 运行时大坑清零、零损耗安全加固与稳定性闭环
+
+- **Windows 运行时与工具链修复**：
+  - **控制台耳返防吞修复（`mcp_server.py` / `task_store.py` / `console_api.py`）**：将实时纠偏指令、回复提醒与静默提示的注入移至上下文溢出（spillover）之后，彻底解决 `grouped` / `schema` 精炼预览丢失已标“已送达”耳返消息的问题；控制台发消息自动关联目标任务所属会话，`_note_matches_session_locked` 防止跨会话偷读，无会话 `console_say` 不再误清其他活跃会话的私密消息；
+  - **托盘退出竞态修复（`tray.py`）**：`shutdown()` 改为先完成 OAuth / 任务板 / 审计日志落盘与工具资源清理再触发 `_destroy_tk()`，且区分 `mainloop()` 正常退出重入与用户二次点击强退，彻底消除正常退出时 `os._exit(0)` 腰斩持久化的竞态；
+  - **后台任务启动日志不丢行（`tools_builtin.py`）**：`_job_start` 前 20 行即时 flush 并在 `_job_tail` 读盘前同步 flush；日志尚未超出内存环形缓冲时直接读内存，修复启动初期 `n=120 > len(mem_lines)` 误读 0 字节空文件并推进 `next_since_line` 永久跳行的问题；
+  - **编辑 / 补丁 / Junction 修复（`file_tools.py`）**：修复 `_apply_unified_diff_single` 纯插入 hunk（如 `@@ -2,0 +3,1 @@`）差一错位插到目标行之前的问题；修复 `_file_edit` 三目优先级导致 `{"old_text": null}` 变字面量 `"None"`；`_file_delete` 识别 Windows NTFS Junction 安全移除联接点本身而不触碰目标目录；`_git_checkpoint` 改用净化环境变量且在 `strict_readonly` 下跳过写 `.git/objects`；
+  - **多屏 GUI & SendKeys 修复（`gui_tools.py`）**：`_gui_state` 保留副屏负坐标（不再用 `max(0, ...)` 导致 `ImageGrab.grab` 崩溃）；`type_text` 含 `{}` / 换行 / 制表符自动走安全保剪贴板粘贴，防止 `{Alt}{F4}` 等热键误触发与 JSON 输入错乱；
+  - **Office 解析加固（`office_readers.py`）**：新增 OOXML ZIP 解压单文件与总量上限（防 ZIP 炸弹）、`.docx` XML 回退 `gridSpan` 上限（防超大列跨度 OOM）、`.xlsx` 跳过 `<rPh>` 中日文注音假名/拼音节点避免污染单元格正文；
+  - **熔断、热更新与 64 位句柄修复（`cli.py` / `supervisor.py` / `updater.py` / `shell_pool.py`）**：`_cmd_serve` 补齐 `on_kill_switch_toggle` 接线；`ProcessSupervisor.emergency_kill` 与 watchdog 共用 `_reconnect_lock` 杜绝隧道复活竞态；`UpdateManager.apply_update` 原子加锁防并发冲突、随机化备份目录、`_apply_via_git` 在 `pip` 超时抛异常时也自动 `git reset --hard` 回滚；为 `shell_pool.py` 与 `updater.py` 的 Win32 `OpenProcess` 补齐 `restype = HANDLE` 修复 64 位句柄截断；
+  - **PowerShell 运维脚本修复（`scripts/*.ps1`）**：`Start-WinMCPGuard.ps1` 为 `$CfgPath` 加引号支持带空格路径；`Stop-WinMCPGuard.ps1` 校验 `guard.pid` 进程名防误杀并按 `--url ...:<port>` 准确清理孤儿 Quick Tunnel；`Install-WinMCPGuard.ps1` 保护带 stderr 重定向的外部命令不被 PS 5.1 `$ErrorActionPreference = "Stop"` 误杀。
+- **零性能损耗安全闭环**：
+  - **脱敏盾堵洞与 O(N) 重写（`file_tools.py` / `redactor.py`）**：`_image_view` 强制 25MB 上限并通过 PIL 实解码验证真图，禁止非图片文本文件以 raw bytes 绕过出站脱敏盾；重写 `PRIVATE_KEY`、`OPENAI_OR_ANTHROPIC_KEY`、`KV_SECRET` 正则彻底消除 O(N²) ReDoS；补齐尾随 `-` 的 `GOOGLE_API_KEY`、JSON `"Authorization": "Bearer ..."`、`"CLOUDFLARE_TUNNEL_TOKEN"`（含 `+`/`/`）与 `wmg_rt_` 刷新令牌脱敏；
+  - **策略防火墙 & 解析一致（`policy.py` / `config.py` / `mcp_server.py` / `everything.py`）**：修复 `file_patch` 传 `{"cwd": null}` 与执行层的解析分叉；`strict_readonly` 拦截 PowerShell `(...)`/`@(...)`、带路径可执行文件、UNC `python_bin`、`uniq` 及 `git branch`/`tag` 写操作；修复 `_CD_COMMAND_MENTION_RE` 前导空格/多行、`cd -` 与单条串联 `cd`；禁区校验补齐 NTFS ADS（`.env::$DATA`）、`\\localhost\C$` 回环共享与自家 `console_profile`/`browser_profiles`/`tools_state.json`；写/执行工具后失效 3 秒路径缓存防 TOCTOU；`everything_search` 禁 `content:` 修饰符并隐藏禁区命中计数；
+  - **审批、OAuth、浏览器与 Proxy 兼容模式加固（`approval.py` / `oauth.py` / `browser_tools.py` / `proxy.py` / `native_tools.py` / `console_api.py` / `tray.py`）**：审批弹窗去抢焦点与窗口级 `<Return>` 误批准、按命令细粒度收窄会话放行键、高危参数置顶预览；OAuth 严格 RFC 7636 ASCII PKCE、未审批客户端自动淘汰与注册限流、Refresh 强制校验 `client_id`、校验 Token `scope`、`allow_localhost_no_auth` 下关闭通配 CORS 并校验 `Content-Type`；`tray.py` 改用 20 秒一次性交换码启动 Edge 不再暴露 `local_ui_token`；浏览器禁 `profile=".."`、改用 tuple 键防 `:` 碰撞、拦云元数据与 Guard 自身端口同时放行其他本地开发端口；`task_context(list)` 脱敏会话 ID；`proxy.py` 改 UTF-8-SIG + Fail-Closed、拒绝非规范 `/mcp` 穿透并剥离本地管理员 Cookie。
+
 ## v0.9.3 (2026-12-24)
 
 ### 深度安全闭环、办公解析增强、浏览器直通修复与工程收口

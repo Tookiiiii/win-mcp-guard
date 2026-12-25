@@ -283,7 +283,7 @@ def mount_console_routes(
         )
 
     @app.get("/ui", response_class=HTMLResponse)
-    async def console_ui_page(request: Request, token: str | None = None):
+    async def console_ui_page(request: Request, token: str | None = None, code: str | None = None):
         if not _is_loopback_request(request):
             return HTMLResponse(
                 "<!doctype html><meta charset='utf-8'><title>403</title>"
@@ -292,7 +292,9 @@ def mount_console_routes(
                 status_code=403,
             )
 
-        if token and secrets.compare_digest(token.strip(), runtime.local_ui_token):
+        if (code and runtime.consume_console_exchange_code(code)) or (
+            token and secrets.compare_digest(token.strip(), runtime.local_ui_token)
+        ):
             resp = RedirectResponse(url="/ui", status_code=302)
             resp.set_cookie(
                 key=_LOCAL_COOKIE_NAME,
@@ -762,7 +764,8 @@ def mount_console_routes(
             first_line = text.splitlines()[0][:48]
             created = runtime.tasks.begin_task(title=first_line, goal=text, focus="控制台实时对话")
             task_id = created["task_id"]
-        note = runtime.tasks.add_user_note(text, task_id=task_id, mode=mode)
+        bound_sid = str(body.get("session_id") or "").strip() or runtime.tasks.find_session_for_task(task_id)
+        note = runtime.tasks.add_user_note(text, task_id=task_id, session_id=bound_sid, mode=mode)
         summary_map = {
             "pause": "已踩下急刹车并发送叫停消息（执行工具已锁定，等待 Gemini 回复）",
             "reply": "已发送控制台对话（下次执行工具前将要求 Gemini 先回复）",

@@ -36,6 +36,9 @@ def default_forbidden_segments() -> list[str]:
         "oauth-jwt-secret",
         "oauth_clients.json",
         "oauth_refresh.json",
+        "tools_state.json",
+        "console_profile",
+        "browser_profiles",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
@@ -58,6 +61,7 @@ def default_forbidden_filenames() -> list[str]:
         "oauth-codes.json",
         "oauth_clients.json",
         "oauth_refresh.json",
+        "tools_state.json",
         "config.local.yaml",
     ]
 

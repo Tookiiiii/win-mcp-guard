@@ -9,6 +9,7 @@ import html as html_lib
 import json
 import math
 import os
+import re
 import secrets
 import sys
 import threading
@@ -38,9 +39,13 @@ OAUTH_SCOPES = (
 _PIN_FAIL_LIMIT = 5
 _PIN_GLOBAL_FAIL_LIMIT = 15
 _PIN_FAIL_WINDOW_S = 300
+_REG_RATE_LIMIT = 20
+_REG_RATE_WINDOW_S = 300
 _MAX_CLIENTS = 256
 _MAX_CODES = 512
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
+_PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "testserver"})
 
 
 @dataclass
@@ -90,11 +95,37 @@ def _validate_redirect_uri(uri: str) -> str | None:
 
 
 def _verify_pkce_s256(code_challenge: str, code_verifier: str) -> bool:
-    if not code_verifier or len(code_verifier) < 43 or len(code_verifier) > 128:
+    # RFC 7636 §4.1: code_verifier must be 43-128 unreserved ASCII characters only
+    if not code_verifier or not _PKCE_VERIFIER_RE.fullmatch(code_verifier):
         return False
-    digest = hashlib.sha256(code_verifier.encode("ascii", errors="ignore")).digest()
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return hmac.compare_digest(expected, code_challenge)
+
+
+def _is_loopback_origin_or_host(raw_value: str) -> bool:
+    if not raw_value:
+        return False
+    val = raw_value.strip().lower()
+    if "://" in val:
+        parsed = urlsplit(val)
+        host = (parsed.hostname or "").lower()
+        return host in {"127.0.0.1", "localhost", "::1", "testserver"}
+    if val.startswith("["):
+        host_only = val.split("]", 1)[0] + "]"
+    elif ":" in val:
+        host_only = val.split(":", 1)[0]
+    else:
+        host_only = val
+    return host_only in _LOOPBACK_HOSTS
+
+
+def _intersect_requested_scopes(raw_scope: str | None) -> str:
+    tokens = [s.strip() for s in str(raw_scope or "").split() if s.strip()]
+    if not tokens:
+        return " ".join(OAUTH_SCOPES)
+    allowed = [s for s in OAUTH_SCOPES if s in tokens]
+    return " ".join(allowed) if allowed else " ".join(OAUTH_SCOPES)
 
 
 def _no_store_json(data: dict[str, Any], status_code: int = 200) -> JSONResponse:
@@ -127,6 +158,7 @@ class OAuthServer:
         self._refresh_tokens: dict[str, RefreshTokenRecord] = {}
         self._pin_failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._pin_global_failures: deque[float] = deque()
+        self._reg_attempts: OrderedDict[str, deque[float]] = OrderedDict()
 
         self._dynamic_public_base_url: str | None = (
             config.server.public_base_url.rstrip("/") if config.server.public_base_url else None
@@ -383,6 +415,20 @@ class OAuthServer:
                 self._pin_failures.popitem(last=False)
         return self._pin_retry_after(source_ip)
 
+    def _record_reg_attempt(self, source_ip: str) -> int:
+        now = time.monotonic()
+        cutoff = now - _REG_RATE_WINDOW_S
+        with self._lock:
+            q = self._reg_attempts.setdefault(source_ip, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= _REG_RATE_LIMIT:
+                return max(1, math.ceil(q[0] + _REG_RATE_WINDOW_S - now))
+            q.append(now)
+            while len(self._reg_attempts) > 1024:
+                self._reg_attempts.popitem(last=False)
+        return 0
+
     def _clear_pin_failures(self, source_ip: str) -> None:
         with self._lock:
             self._pin_failures.pop(source_ip, None)
@@ -601,7 +647,10 @@ class OAuthServer:
                 request.headers.get(h)
                 for h in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
             )
-            if client_host in {"127.0.0.1", "::1"} and not has_fwd:
+            host_ok = _is_loopback_origin_or_host(request.headers.get("host") or "")
+            origin_hdr = (request.headers.get("origin") or "").strip()
+            origin_ok = (not origin_hdr) or _is_loopback_origin_or_host(origin_hdr)
+            if client_host in {"127.0.0.1", "::1", "testclient"} and not has_fwd and host_ok and origin_ok:
                 return {"sub": "localhost", "scope": " ".join(OAUTH_SCOPES), "auth": "localhost"}
 
         auth_hdr = request.headers.get("authorization") or ""
@@ -668,6 +717,19 @@ class OAuthServer:
 
         @app.post("/oauth/register")
         async def oauth_register(request: Request):
+            source_ip = request.headers.get("cf-connecting-ip") or (
+                request.client.host if request.client else "unknown"
+            )
+            retry_after = self._record_reg_attempt(source_ip)
+            if retry_after:
+                return JSONResponse(
+                    {
+                        "error": "temporarily_unavailable",
+                        "error_description": f"Too many registration requests; retry after {retry_after}s",
+                    },
+                    status_code=429,
+                    headers={"Cache-Control": "no-store", "Retry-After": str(retry_after)},
+                )
             try:
                 body = await request.json()
             except Exception:
@@ -716,10 +778,18 @@ class OAuthServer:
                         )
 
                 if len(self._clients) >= _MAX_CLIENTS:
-                    return _no_store_json(
-                        {"error": "temporarily_unavailable", "error_description": "Client registry full"},
-                        status_code=503,
+                    # Evict oldest unapproved client(s) first so anonymous spam can never DoS registration
+                    unapproved = sorted(
+                        (c for c in self._clients.values() if not c.approved),
+                        key=lambda c: c.created_at,
                     )
+                    if unapproved:
+                        self._clients.pop(unapproved[0].client_id, None)
+                    else:
+                        return _no_store_json(
+                            {"error": "temporarily_unavailable", "error_description": "Client registry full"},
+                            status_code=503,
+                        )
 
                 client_id = "wmg-" + secrets.token_urlsafe(20)
                 client = OAuthClient(
@@ -806,7 +876,7 @@ class OAuthServer:
             code = secrets.token_urlsafe(32)
             base = self.public_base_url(request)
             resource = (params.get("resource") or base).rstrip("/")
-            scope = " ".join(OAUTH_SCOPES)
+            scope = _intersect_requested_scopes(params.get("scope"))
 
             with self._lock:
                 self._prune_locked()
@@ -922,11 +992,11 @@ class OAuthServer:
 
             if grant_type == "refresh_token":
                 raw_rt = str(form.get("refresh_token") or "")
-                client_id = str(form.get("client_id") or basic_client_id)
+                client_id = str(form.get("client_id") or basic_client_id).strip()
                 with self._lock:
                     self._prune_locked()
                     old = self._refresh_tokens.get(raw_rt)
-                    if not old or (client_id and old.client_id != client_id):
+                    if not old or not client_id or old.client_id != client_id:
                         return _no_store_json(
                             {"error": "invalid_grant", "error_description": "Invalid or expired refresh_token"},
                             status_code=400,

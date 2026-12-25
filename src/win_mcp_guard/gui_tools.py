@@ -354,8 +354,17 @@ class GuiToolsMixin:
                 minimized = bool(ctypes.windll.user32.IsIconic(target_hwnd)) if (target_hwnd and sys.platform == "win32") else False
                 if not minimized:
                     r = target.BoundingRectangle
-                    if r is not None and r.width() > 0 and r.height() > 0 and r.left > -10000 and r.top > -10000:
-                        bbox = (max(0, r.left), max(0, r.top), r.right, r.bottom)
+                    if (
+                        r is not None
+                        and r.width() > 0
+                        and r.height() > 0
+                        and r.right > r.left
+                        and r.bottom > r.top
+                        and r.left > -10000
+                        and r.top > -10000
+                    ):
+                        # Preserve negative coordinates on secondary monitors positioned left/above primary
+                        bbox = (r.left, r.top, r.right, r.bottom)
 
                 elements, visited_nodes, tree_truncated = self._collect_uia_elements(
                     target,
@@ -501,7 +510,10 @@ class GuiToolsMixin:
             elif x is not None and y is not None:
                 auto_mod.Click(int(x), int(y))
             has_non_ascii = any(ord(ch) > 127 for ch in text)
-            use_paste = (action == "paste_text") or bool(step_args.get("paste")) or has_non_ascii
+            # SendKeys interprets `{...}` as live hotkeys (e.g. `{Alt}{F4}`, `{Win}r`) and mishandles newlines;
+            # route any text containing braces/newlines/non-ASCII through clipboard-preserving paste.
+            has_sendkeys_special = any(ch in "{}\r\n\t" for ch in text)
+            use_paste = (action == "paste_text") or bool(step_args.get("paste")) or has_non_ascii or has_sendkeys_special
             if use_paste:
                 ok = _paste_text_preserving_clipboard(auto_mod, text)
                 return {"ok": ok, "action": action, "method": "clipboard_paste_restored", "chars": len(text)}

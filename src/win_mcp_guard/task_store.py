@@ -505,11 +505,26 @@ class TaskContinuityStore:
             return None
         return self._active_task_id
 
-    @staticmethod
-    def _note_matches_session(note: SteeringNote, sid: str | None) -> bool:
-        if note.session_id is None:
-            return True
-        return sid is not None and note.session_id == sid
+    def _note_matches_session_locked(self, note: SteeringNote, sid: str | None) -> bool:
+        if note.session_id is not None:
+            return sid is not None and note.session_id == sid
+        # Note has no explicit session_id (e.g. sent from desktop console): if bound to a task
+        # owned by another active session, prevent unrelated sessions from stealing it.
+        if sid is not None and note.task_id and self._task_owned_by_other_session_locked(note.task_id, sid):
+            return False
+        return True
+
+    def find_session_for_task(self, task_id: str | None = None) -> str | None:
+        """Return the most recently active MCP session owning `task_id` (or the active task)."""
+        with self._lock:
+            tid = task_id or self._active_task_id
+            if not tid:
+                return None
+            matches = [s for s in self._sessions.values() if s.active_task_id == tid]
+            if not matches:
+                return None
+            matches.sort(key=lambda s: s.updated_at, reverse=True)
+            return matches[0].session_id
 
     def bind_session_workspace(self, session_id: str, workspace: str | Path) -> dict[str, Any]:
         sid = self._norm_sid(session_id)
@@ -1276,7 +1291,7 @@ class TaskContinuityStore:
                     "pending_user_notes": [
                         n.to_dict()
                         for n in self._steering_notes
-                        if not n.delivered and self._note_matches_session(n, sid)
+                        if not n.delivered and self._note_matches_session_locked(n, sid)
                     ],
                 }
             recent = [e.to_dict() for e in rec.entries[-8:]]
@@ -1540,12 +1555,18 @@ class TaskContinuityStore:
             # Mark matching awaiting user messages as delivered & replied (unlocks reply-gate; pause lock remains until user resumes!)
             answered_ids: set[str] = set()
             for n in self._steering_notes:
-                if (not n.replied or not n.delivered) and (sid is None or self._note_matches_session(n, sid)):
-                    n.delivered = True
-                    n.replied = True
-                    n.delivered_at = now
-                    n.delivered_via_tool = "console_say"
-                    answered_ids.add(n.note_id)
+                if not n.replied or not n.delivered:
+                    if sid is not None:
+                        matched = self._note_matches_session_locked(n, sid)
+                    else:
+                        # Unscoped console_say must NEVER wipe private steering notes owned by explicit MCP sessions!
+                        matched = (n.session_id is None) and (n.task_id is None or n.task_id == rec.task_id)
+                    if matched:
+                        n.delivered = True
+                        n.replied = True
+                        n.delivered_at = now
+                        n.delivered_via_tool = "console_say"
+                        answered_ids.add(n.note_id)
             if answered_ids:
                 for entry in rec.entries:
                     if entry.entry_id in answered_ids:
@@ -1598,7 +1619,7 @@ class TaskContinuityStore:
             return [
                 n.text
                 for n in self._steering_notes
-                if n.mode == "reply" and not n.replied and self._note_matches_session(n, sid)
+                if n.mode == "reply" and not n.replied and self._note_matches_session_locked(n, sid)
             ]
 
     def check_execution_gate(
@@ -1619,7 +1640,7 @@ class TaskContinuityStore:
                 unreplied_msgs = [
                     n.text
                     for n in self._steering_notes
-                    if n.mode in {"pause", "reply"} and not n.replied and self._note_matches_session(n, sid)
+                    if n.mode in {"pause", "reply"} and not n.replied and self._note_matches_session_locked(n, sid)
                 ]
                 latest = unreplied_msgs[-1] if unreplied_msgs else self._pause_reason
                 msg = (
@@ -1637,7 +1658,7 @@ class TaskContinuityStore:
             unreplied = [
                 n
                 for n in self._steering_notes
-                if n.mode == "reply" and not n.replied and self._note_matches_session(n, sid)
+                if n.mode == "reply" and not n.replied and self._note_matches_session_locked(n, sid)
             ]
             if unreplied and self._is_tool_enabled("console_say"):
                 # Speed optimization: for non-pause chat questions, let large file writes (>=2000 chars)
@@ -1753,7 +1774,7 @@ class TaskContinuityStore:
                 n.to_dict()
                 for n in self._steering_notes
                 if ((n.mode == "whisper" and not n.delivered) or (n.mode in {"reply", "pause"} and not n.replied))
-                and (sid is None or self._note_matches_session(n, sid))
+                and (sid is None or self._note_matches_session_locked(n, sid))
             ]
 
     def recent_user_notes(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -1771,7 +1792,7 @@ class TaskContinuityStore:
             pending = [
                 note
                 for note in self._steering_notes
-                if note.mode in modes and not note.delivered and self._note_matches_session(note, sid)
+                if note.mode in modes and not note.delivered and self._note_matches_session_locked(note, sid)
             ]
             if not pending:
                 return []

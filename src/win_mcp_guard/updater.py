@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -233,20 +234,49 @@ def pid_alive(pid: int) -> bool:
         return False
     if sys.platform == "win32":
         import ctypes
+        import ctypes.wintypes as wt
         SYNCHRONIZE = 0x00100000
-        h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.WaitForSingleObject.restype = wt.DWORD
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        h = k32.OpenProcess(SYNCHRONIZE, False, pid)
         if not h:
             return False
         try:
-            res = ctypes.windll.kernel32.WaitForSingleObject(h, 0)
+            res = k32.WaitForSingleObject(h, 0)
             return res == 0x00000102  # WAIT_TIMEOUT
         finally:
-            ctypes.windll.kernel32.CloseHandle(h)
+            k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
     except OSError:
         return False
+
+def kill_proc_tree(proc) -> None:
+    try:
+        if proc.poll() is None:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=1.5)
+    except Exception:
+        pass
 
 def wait_healthz(proc, timeout_s: float = 18.0) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -277,11 +307,8 @@ proc = subprocess.Popen(cmd, cwd=str(cwd), **kwargs)
 
 # 3. Verify healthz; if new version crashes on boot, roll back and relaunch previous version
 if not wait_healthz(proc, timeout_s=18.0):
-    try:
-        if proc.poll() is None:
-            proc.terminate()
-    except Exception:
-        pass
+    kill_proc_tree(proc)
+    time.sleep(0.35)
     method = rollback.get("method")
     if method == "git" and rollback.get("old_head"):
         subprocess.run(["git", "reset", "--hard", str(rollback["old_head"])], cwd=str(cwd), check=False)
@@ -682,7 +709,12 @@ class UpdateManager:
                 f"无法快进合并到 {ff_target}（本地分支可能已分叉），请手动 git pull：{merge.stderr.strip()[:180]}"
             )
 
-        ok_deps, dep_msg = self._reinstall_deps_if_changed(old_py_hash)
+        try:
+            ok_deps, dep_msg = self._reinstall_deps_if_changed(old_py_hash)
+        except Exception as exc:
+            if old_head:
+                self._run_git(["reset", "--hard", old_head])
+            raise RuntimeError(f"依赖安装异常，已自动回滚代码: {exc}") from exc
         if not ok_deps:
             if old_head:
                 self._run_git(["reset", "--hard", old_head])
@@ -695,7 +727,7 @@ class UpdateManager:
         backup_dir = (
             self._config.resolve_local_path(self._config.oauth.state_dir)
             / "update_backup"
-            / f"v{self._current_version}_{int(time.time())}"
+            / f"v{self._current_version}_{int(time.time())}_{secrets.token_hex(3)}"
         )
         self._set_progress(f"正在下载 {rel.tag} 发布源码包...")
 
@@ -750,19 +782,37 @@ class UpdateManager:
                 "update": self.snapshot(),
             }
 
-        # Ensure we have latest release metadata
+        # Atomically claim update lock so two concurrent apply_update() calls can never overlap
         with self._lock:
             if self._state in {"updating", "restarting"}:
                 return {"ok": False, "detail": "更新正在进行中，请稍候。", "update": self.snapshot()}
+            self._state = "updating"
+            self._last_error = ""
             latest = self._latest
+            self._progress_message = (
+                f"准备升级至 {latest.tag}..." if latest is not None else "正在获取最新版本信息..."
+            )
+        self._emit_status_change()
+
         if latest is None:
-            chk = self.check_for_updates(force=True)
-            if not chk.get("ok"):
-                return {"ok": False, "detail": chk.get("detail") or "检查更新失败。", "update": self.snapshot()}
-            with self._lock:
-                latest = self._latest
+            try:
+                latest = self._fetch_latest_release()
+                with self._lock:
+                    self._latest = latest
+                    self._last_checked_at = time.time()
+            except Exception as exc:
+                with self._lock:
+                    self._state = "error"
+                    self._last_error = str(exc)[:240]
+                    self._progress_message = ""
+                self._emit_status_change()
+                return {"ok": False, "detail": str(exc), "update": self.snapshot()}
 
         if latest is None or not is_newer_version(latest.version, self._current_version):
+            with self._lock:
+                self._state = "up_to_date"
+                self._progress_message = ""
+            self._emit_status_change()
             return {
                 "ok": True,
                 "already_latest": True,
@@ -771,8 +821,6 @@ class UpdateManager:
             }
 
         with self._lock:
-            self._state = "updating"
-            self._last_error = ""
             self._progress_message = f"准备升级至 {latest.tag}..."
         self._emit_status_change()
 

@@ -10,6 +10,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from .config import PolicyConfig, PolicyMode
 
@@ -88,7 +89,7 @@ DYNAMIC_MCP_CALL_TOOLS = frozenset({"mcp_tool_call"})
 STRICT_READONLY_EXECUTABLES = frozenset({
     "pwd", "whoami", "hostname", "uname", "ver", "echo", "date",
     "ls", "dir", "gci", "get-childitem", "get-location", "get-date",
-    "cat", "type", "get-content", "gc", "head", "tail", "wc", "sort", "uniq",
+    "cat", "type", "get-content", "gc", "head", "tail", "wc", "sort",
     "rg", "findstr", "select-string", "grep", "where", "where.exe", "which", "get-command",
     "tree", "stat", "file", "certutil", "get-filehash",
     "get-process", "ps", "tasklist", "get-service", "ipconfig", "netstat",
@@ -107,12 +108,36 @@ SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
 SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
 
 _SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|<<?|[&|;]|\r|\n|`|\$\()")
-_CD_COMMAND_MENTION_RE = re.compile(r"(?i)(?:^|[;&|]\s*)(?:cd|chdir|set-location|sl|pushd)\b")
+_SHELL_PS_SUBEXPR_RE = re.compile(r"(?:@?\(|\$\{)")
+_CD_COMMAND_MENTION_RE = re.compile(r"(?im)(?:^|[;&|])\s*(?:cd|chdir|set-location|sl|pushd)\b")
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
+_UNC_LOOPBACK_DRIVE_RE = re.compile(
+    r"^(?:\\\\|//)(?:localhost|127\.0\.0\.1|\.)[\\/]([A-Za-z])\$(?:([\\/].*)|$)",
+    re.IGNORECASE,
+)
 _PYTHON_BIN_NAME_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py|pythonw|pypy3?)(?:\.exe)?$", re.IGNORECASE)
 _PYTHON_SYSTEM_DANGER_RE = re.compile(
-    r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|subprocess\.(?:run|popen|call|check_output))"
+    r"(?i)(?:shutil\.rmtree|winreg|ctypes\.windll|os\.system|os\.startfile|subprocess\.(?:run|popen|call|check_output|check_call))"
 )
+_SAFE_GIT_BRANCH_LIST_FLAGS = frozenset({
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list",
+    "--show-current", "--merged", "--no-merged", "--contains", "--no-contains",
+    "--color", "--no-color", "--abbrev", "--no-abbrev", "--sort", "--format",
+    "--points-at", "--column", "--no-column", "--ignore-case", "-i",
+})
+_SAFE_GIT_BRANCH_VALUE_FLAGS = frozenset({
+    "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--color", "--abbrev", "--column",
+})
+_SAFE_GIT_TAG_LIST_FLAGS = frozenset({
+    "-l", "--list", "-n", "--sort", "--format", "--merged", "--no-merged",
+    "--contains", "--no-contains", "--points-at", "--color", "--no-color",
+    "--ignore-case", "-i", "--column", "--no-column",
+})
+_SAFE_GIT_TAG_VALUE_FLAGS = frozenset({
+    "-n", "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--color", "--column",
+})
 _TURBO_SYSTEM_APPROVAL_RE = re.compile(
     r"(?i)(?:\breg\s+(?:add|delete|import)\b|\bschtasks\b|\bregister-scheduledtask\b|\bsc\.exe\b|"
     r"\bnet\s+(?:user|localgroup)\b|\bset-executionpolicy\b|\bshutdown\b|\brestart-computer\b|"
@@ -177,14 +202,38 @@ def _strip_windows_device_prefix(path: str) -> str:
     return path
 
 
+def _normalize_unc_loopback_drive(path: str) -> str:
+    """Normalize local admin shares like \\\\localhost\\C$\\... to C:\\... so policy checks cannot be bypassed."""
+    m = _UNC_LOOPBACK_DRIVE_RE.match(path)
+    if not m:
+        return path
+    drive = m.group(1).upper()
+    rest = (m.group(2) or "\\").replace("/", "\\")
+    return f"{drive}:{rest}"
+
+
+def _strip_windows_ads_and_trailing(segment: str) -> str:
+    """Strip NTFS Alternate Data Streams (`file::$DATA`) and Win32 trailing dots/spaces (`file. `)."""
+    cleaned = segment
+    # Strip NTFS ADS suffix (preserve Windows drive letter like 'C:' at index 1)
+    colon_idx = cleaned.find(":")
+    if colon_idx != -1 and not (colon_idx == 1 and len(cleaned) >= 2 and cleaned[0].isalpha()):
+        cleaned = cleaned[:colon_idx]
+    cleaned = cleaned.rstrip(". ")
+    return cleaned
+
+
 def _norm_policy_path(path: str | Path) -> str:
-    return os.path.normcase(os.path.normpath(_strip_windows_device_prefix(str(path))))
+    raw = _normalize_unc_loopback_drive(_strip_windows_device_prefix(str(path)))
+    return os.path.normcase(os.path.normpath(raw))
 
 
 def is_valid_python_binary_path(raw_path: str) -> bool:
-    """Ensure python_bin points to a genuine Python interpreter executable name."""
+    """Ensure python_bin points to a genuine local Python interpreter executable name (no UNC)."""
     cleaned = str(raw_path or "").strip()
     if not cleaned:
+        return False
+    if cleaned.startswith(("\\\\", "//")):
         return False
     name = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
     return bool(_PYTHON_BIN_NAME_RE.fullmatch(name))
@@ -285,9 +334,16 @@ _JOB_HANDLE_RE = re.compile(r"^job:([A-Za-z0-9_-]{3,40})$")
 class PolicyEngine:
     """Deterministic Windows-first security policy evaluator for MCP tool calls."""
 
-    def __init__(self, config: PolicyConfig, *, state_dir: Path | None = None):
+    def __init__(
+        self,
+        config: PolicyConfig,
+        *,
+        state_dir: Path | None = None,
+        guard_port: int | None = None,
+    ):
         self._config = config
         self._state_dir = state_dir.resolve() if state_dir is not None else None
+        self._guard_port = int(guard_port) if guard_port is not None else None
         self._mode: PolicyMode = config.mode
         self._session_writable_roots: list[Path] = []
         self._session_writable_roots_norm: tuple[str, ...] = ()
@@ -513,20 +569,26 @@ class PolicyEngine:
                 if self._is_under_norm(p_norm, r_norm):
                     return f"Path hits forbidden directory: {forbidden_root}"
 
-        # 2. Exact filename matches
-        name_low = candidate.name.casefold()
-        if name_low in self._forbidden_filenames:
+        # 2. Exact filename matches (normalize NTFS ADS `::$DATA` and Win32 trailing dots/spaces)
+        name_low = _strip_windows_ads_and_trailing(candidate.name).casefold()
+        if name_low in self._forbidden_filenames or candidate.name.casefold() in self._forbidden_filenames:
             return f"Filename is in forbidden list: {candidate.name}"
 
         # 3. Single-segment forbidden names (slash-normalized so Windows backslash paths match on POSIX too)
         if self._forbidden_segments_plain:
-            for part in _norm_slash(cand_str).split("/"):
-                if part and part in self._forbidden_segments_plain:
-                    return f"Path matches forbidden segment: {part}"
+            for raw_part in _norm_slash(cand_str).split("/"):
+                if not raw_part:
+                    continue
+                norm_part = _strip_windows_ads_and_trailing(raw_part)
+                if raw_part in self._forbidden_segments_plain or (
+                    norm_part and norm_part in self._forbidden_segments_plain
+                ):
+                    return f"Path matches forbidden segment: {norm_part or raw_part}"
 
         # 4. Multi-segment forbidden subpaths
         if self._forbidden_subpaths:
-            norm_str = _norm_slash(cand_str)
+            norm_parts = [_strip_windows_ads_and_trailing(p) for p in _norm_slash(cand_str).split("/")]
+            norm_str = "/".join(norm_parts)
             norm_trailing = f"{norm_str}/"
             for seg in self._forbidden_subpaths:
                 if f"/{seg}/" in norm_trailing or norm_str.endswith(f"/{seg}"):
@@ -594,7 +656,10 @@ class PolicyEngine:
                 return f"Command/code references forbidden path pattern: {seg}"
         for fname in self._forbidden_filenames:
             if fname in {".env"}:
-                if re.search(r"(?:^|[\s/\\'\"])\.env(?:\.local|\.production)?(?:$|[\s'\"])", folded):
+                if re.search(
+                    r"(?:^|[\s/\\'\"])\.env(?:\.local|\.production)?(?:\.+(?=[\s'\"/:;\\]|$)|:[^\s'\"]*)?(?:$|[\s'\"])",
+                    folded,
+                ):
                     return f"Command/code references forbidden file: {fname}"
             elif fname in folded:
                 return f"Command/code references forbidden file: {fname}"
@@ -608,7 +673,7 @@ class PolicyEngine:
         stripped = command.strip()
         if not stripped:
             return True
-        if _SHELL_CHAIN_OR_REDIR_RE.search(stripped):
+        if _SHELL_CHAIN_OR_REDIR_RE.search(stripped) or _SHELL_PS_SUBEXPR_RE.search(stripped):
             return False
         try:
             tokens = shlex.split(stripped, posix=False)
@@ -616,7 +681,11 @@ class PolicyEngine:
             return False
         if not tokens:
             return True
-        exe = Path(tokens[0].strip("\"'")).name.casefold()
+        raw_exe_tok = tokens[0].strip("\"'")
+        # Reject explicit local/relative/UNC executable paths (e.g. ./ls, C:\Temp\whoami.exe, \\host\share\echo.exe)
+        if "/" in raw_exe_tok or "\\" in raw_exe_tok or ":" in raw_exe_tok:
+            return False
+        exe = raw_exe_tok.casefold()
         if exe.endswith(".exe"):
             exe_stem = exe[:-4]
         else:
@@ -643,16 +712,54 @@ class PolicyEngine:
                 return False
             sub = args[0].casefold()
             if sub in SAFE_GIT_READONLY_SUBCOMMANDS:
-                # Guard against `git branch -D` / `git tag -d` / `git remote add`
-                if sub in {"branch", "tag"} and any(
-                    a in {"-d", "-D", "-m", "-M", "--delete", "--move"} for a in args[1:]
-                ):
-                    return False
-                if sub == "remote" and any(a not in {"-v", "--verbose"} for a in args[1:]):
+                sub_args = args[1:]
+                # Guard `git branch` & `git tag` strictly to read-only listing/inspection flags
+                # (blocks creating branches/tags, `-f`/`--force`, `-d`/`-D`, `-m`/`-M`, `-c`/`-C`, etc.)
+                if sub == "branch":
+                    expect_val = False
+                    has_list_flag = False
+                    for a in sub_args:
+                        if expect_val:
+                            expect_val = False
+                            continue
+                        if a in {"-l", "--list"}:
+                            has_list_flag = True
+                            continue
+                        if a in _SAFE_GIT_BRANCH_LIST_FLAGS:
+                            if a in _SAFE_GIT_BRANCH_VALUE_FLAGS:
+                                expect_val = True
+                            continue
+                        if a.startswith("--") and "=" in a and a.split("=", 1)[0] in _SAFE_GIT_BRANCH_VALUE_FLAGS:
+                            continue
+                        if has_list_flag and not a.startswith("-"):
+                            continue
+                        return False
+                    return True
+                if sub == "tag":
+                    expect_val = False
+                    has_list_flag = False
+                    for a in sub_args:
+                        if expect_val:
+                            expect_val = False
+                            continue
+                        if a in {"-l", "--list"}:
+                            has_list_flag = True
+                            continue
+                        if a in _SAFE_GIT_TAG_LIST_FLAGS:
+                            if a in _SAFE_GIT_TAG_VALUE_FLAGS:
+                                expect_val = True
+                            continue
+                        if a.startswith("--") and "=" in a and a.split("=", 1)[0] in _SAFE_GIT_TAG_VALUE_FLAGS:
+                            continue
+                        if has_list_flag and not a.startswith("-"):
+                            continue
+                        return False
+                    return True
+                if sub == "remote" and any(a not in {"-v", "--verbose"} for a in sub_args):
                     return False
                 if strict and any(
                     a == "--output" or a.startswith("--output=") or a == "-o"
-                    for a in args[1:]
+                    for a in sub_args
                 ):
                     return False
                 return True
@@ -710,7 +817,10 @@ class PolicyEngine:
             if low.startswith(("-path:", "-literalpath:")):
                 val = tok.split(":", 1)[1].strip("\"'")
                 return val or None
-            if tok.startswith("-") and tok != "-":
+            if tok == "-":
+                # `cd -` jumps to previous directory (unknown target): let caller treat CWD as untrusted
+                return None
+            if tok.startswith("-"):
                 idx += 1
                 continue
             return tok or None
@@ -911,7 +1021,7 @@ class PolicyEngine:
 
         # 6. Unified diff file_patch
         if tool_name in PATCH_TOOLS:
-            cwd_raw = str(args.get("cwd", "."))
+            cwd_raw = str(args.get("cwd") or ".")
             _, cwd_resolved, _ = self._resolve_and_check_cached(cwd_raw, base=base)
             patch_text = str(args.get("patch", ""))
             patch_targets = self._extract_patch_paths(patch_text, cwd_resolved) or [cwd_raw]
@@ -1099,11 +1209,16 @@ class PolicyEngine:
                         targets=strictest.targets,
                     )
                 return strictest
+            single_cd_untrusted = bool(
+                _CD_COMMAND_MENTION_RE.search(single_cmd)
+                and (_SHELL_CHAIN_OR_REDIR_RE.search(single_cmd) or self._extract_cd_target(single_cmd) is None)
+            )
             return self._evaluate_shell(
                 tool_name=tool_name,
                 command=single_cmd,
                 cwd=cwd,
                 base=base,
+                cwd_untrusted=single_cd_untrusted,
             )
 
         if tool_name in SHELL_INPUT_TOOLS:
@@ -1331,7 +1446,8 @@ class PolicyEngine:
             # Block local file:// or dangerous URL schemes from bypassing filesystem forbidden zones!
             raw_url = str(args.get("url") or "").strip()
             if raw_url:
-                scheme = raw_url.split(":", 1)[0].casefold() if ":" in raw_url else ""
+                parsed_url = urlsplit(raw_url)
+                scheme = (parsed_url.scheme or "").casefold()
                 if scheme not in {"http", "https", "about", "data"}:
                     return PolicyDecision(
                         action="deny",
@@ -1340,6 +1456,31 @@ class PolicyEngine:
                         reason=f"Browser navigation only allows http/https/about/data URLs (blocked: {scheme or 'unknown'}://).",
                         summary=f"{tool_name}({raw_url[:80]})",
                     )
+                if scheme in {"http", "https"}:
+                    host_low = (parsed_url.hostname or "").strip().casefold()
+                    if host_low in {"169.254.169.254", "metadata.google.internal", "100.100.100.200"}:
+                        return PolicyDecision(
+                            action="deny",
+                            risk="critical",
+                            rule_id="forbidden_browser_ssrf",
+                            reason=f"Browser navigation to cloud metadata host '{host_low}' is blocked.",
+                            summary=f"{tool_name}({raw_url[:80]})",
+                        )
+                    if self._guard_port is not None and host_low in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
+                        try:
+                            target_port = parsed_url.port
+                        except ValueError:
+                            target_port = None
+                        if target_port == self._guard_port:
+                            return PolicyDecision(
+                                action="deny",
+                                risk="critical",
+                                rule_id="forbidden_browser_guard_self",
+                                reason=(
+                                    f"Browser navigation to WinMCP Guard's own local port ({self._guard_port}) is blocked."
+                                ),
+                                summary=f"{tool_name}({raw_url[:80]})",
+                            )
             if self._mode == "strict_readonly":
                 return PolicyDecision(
                     action="deny",

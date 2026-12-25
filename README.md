@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.9.3](https://img.shields.io/badge/Version-v0.9.3-06B6D4)](CHANGELOG.md)
+[![Version v0.9.4](https://img.shields.io/badge/Version-v0.9.4-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -43,7 +43,7 @@ Cloudflare Tunnel（免费免域名临时地址 OR 你自己的固定域名）
 
 ### 1. 极速性能——部分本地能力比官方快 20 倍以上
 不是“能用就行”的玩具脚本，整个链路从底到顶按高性能 Agent 标准重写：
-- **常驻 PowerShell 会话池**：省去每次冷启动 PowerShell 的 ~370 ms 开销，连续热命令低至 **~17 ms/条**，单调用严格隔离 `cwd` 与环境变量，批跑支持同会话共享变量。
+- **常驻 PowerShell 会话池**：省去每次冷启动 PowerShell 的 ~370 ms 开销，连续热命令低至 **~17 ms/条**，单调用自动还原 `cwd` 与环境变量，批跑支持同会话共享变量。
 - **常驻 Python 内核（`run_python(session="main")`）**：首次导入 `numpy` / `pandas` / `openpyxl` 后跨调用复用变量与库，二次调用低至 **~2.4 ms**（较冷启动提速 **50×+**）。
 - **Everything IPC 毫秒级全盘检索**：直连本地 Everything 内存索引，默认过滤 `.venv` / `__pycache__` / `node_modules` / `.git` 噪点，全盘搜代码仅 **~33 ms**。
 - **为网页端上下文极限省 Token**：自带 `file_outline` 代码骨架导航、紧凑编辑回执、大输出自动脱敏压缩落盘（`spill:<6位短码>` 按需回查）、非 SSE GZip 压缩（`tools/list` 体积直降近 **80%**）。

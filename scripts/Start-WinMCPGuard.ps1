@@ -32,7 +32,8 @@ New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 $CrashLog = Join-Path $LogsDir "tray_crash.log"
 Remove-Item -Force $CrashLog -ErrorAction SilentlyContinue
 
-$ArgsList = @("-m", "win_mcp_guard.cli", "tray", "--config", $CfgPath)
+$QuotedCfg = '"' + ($CfgPath -replace '"', '\"') + '"'
+$ArgsList = @("-m", "win_mcp_guard.cli", "tray", "--config", $QuotedCfg)
 if ($Minimized) {
     $ArgsList += "--minimized"
 }

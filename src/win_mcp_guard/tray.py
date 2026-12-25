@@ -102,6 +102,8 @@ class GuardTrayApplication:
         self._console_proc: subprocess.Popen[Any] | None = None
         self._minimized = False
         self._shutting_down = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = threading.Event()
 
         self._counts = {"allow": 0, "approved": 0, "denied": 0, "redacted": 0}
 
@@ -256,7 +258,10 @@ class GuardTrayApplication:
         host = self.config.server.listen_host
         if host in {"0.0.0.0", "::"}:
             host = "127.0.0.1"
-        return f"http://{host}:{self.config.server.listen_port}/ui?token={self.runtime.local_ui_token}"
+        # Use a short-lived one-time exchange code so the long-lived local_ui_token
+        # never appears in msedge.exe / chrome.exe process command lines.
+        code = self.runtime.issue_console_exchange_code(ttl_s=20.0)
+        return f"http://{host}:{self.config.server.listen_port}/ui?code={code}"
 
     def _wait_for_local_server(self, timeout_s: float = 4.0) -> bool:
         host = self.config.server.listen_host
@@ -946,11 +951,22 @@ class GuardTrayApplication:
         threading.Timer(0.35, self.shutdown).start()
         return True
 
-    def shutdown(self) -> None:
-        if self._shutting_down:
-            # User clicked Quit a second time — force immediate exit so tray can never hang!
-            os._exit(0)
-        self._shutting_down = True
+    def shutdown(self, *, from_mainloop_exit: bool = False) -> None:
+        with self._shutdown_lock:
+            if self._shutting_down:
+                if from_mainloop_exit:
+                    # Normal shutdown triggered _destroy_tk() on main thread; wait cleanly
+                    # for the background shutdown thread to finish flushing OAuth/tasks/audit!
+                    already_running = True
+                else:
+                    # User explicitly clicked Quit a second time — force immediate exit so tray never hangs
+                    os._exit(0)
+            else:
+                self._shutting_down = True
+                already_running = False
+        if already_running:
+            self._shutdown_done.wait(timeout=4.0)
+            return
 
         def _do_shutdown() -> None:
             try:
@@ -976,18 +992,21 @@ class GuardTrayApplication:
                 if self._uvicorn_server is not None:
                     self._uvicorn_server.should_exit = True
                     self._uvicorn_server.force_exit = True
+                if self._server_thread is not None and self._server_thread.is_alive():
+                    self._server_thread.join(timeout=1.5)
                 self.supervisor.stop_all()
-                if self._root is not None:
+                toolset = getattr(self.runtime, "toolset", None)
+                if toolset is not None:
                     try:
-                        self._root.after(0, self._destroy_tk)
+                        toolset.close()
                     except Exception:
                         pass
             finally:
-                # Flush buffered OAuth state, tasks & audit logs cleanly before forced exit failsafe
+                # Flush buffered OAuth state, tasks & audit logs BEFORE signalling Tk mainloop to exit
                 oauth_srv = getattr(self.runtime, "oauth", None)
                 if oauth_srv is not None:
                     try:
-                        oauth_srv.close(timeout=0.5)
+                        oauth_srv.close(timeout=0.8)
                     except Exception:
                         pass
                 try:
@@ -998,6 +1017,12 @@ class GuardTrayApplication:
                     self.runtime.event_bus.close(timeout=0.8)
                 except Exception:
                     pass
+                self._shutdown_done.set()
+                if self._root is not None:
+                    try:
+                        self._root.after(0, self._destroy_tk)
+                    except Exception:
+                        pass
                 # Guarantee process exits cleanly even if Tk/SSE/pystray threads linger
                 time.sleep(0.5)
                 os._exit(0)
@@ -1057,4 +1082,4 @@ class GuardTrayApplication:
         except KeyboardInterrupt:
             pass
         finally:
-            self.shutdown()
+            self.shutdown(from_mainloop_exit=True)

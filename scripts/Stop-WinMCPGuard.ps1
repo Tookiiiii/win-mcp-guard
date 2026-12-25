@@ -28,10 +28,11 @@ $stopped = @()
 if (Test-Path $PidFile) {
     $raw = (Get-Content -Raw $PidFile).Trim()
     if ($raw -match '^\d+$') {
-        $p = Get-Process -Id ([int]$raw) -ErrorAction SilentlyContinue
-        if ($p) {
-            & taskkill /F /T /PID $p.Id | Out-Null
-            $stopped += "win-mcp-guard($($p.Id))"
+        $pidVal = [int]$raw
+        $procInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $pidVal" -ErrorAction SilentlyContinue
+        if ($procInfo -and $procInfo.Name -like "python*" -and $procInfo.CommandLine -like "*win_mcp_guard*") {
+            & taskkill /F /T /PID $pidVal | Out-Null
+            $stopped += "win-mcp-guard($pidVal)"
         }
     }
     Remove-Item -Force $PidFile -ErrorAction SilentlyContinue
@@ -57,7 +58,22 @@ foreach ($port in $UniquePorts) {
 }
 
 Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" | ForEach-Object {
-    if ($_.CommandLine -like "*local-shell-mcp*" -or $_.CommandLine -like "*win-mcp-guard*" -or $_.CommandLine -like "*cloudflared-config*" -or $_.CommandLine -like "*trycloudflare*") {
+    $cl = [string]$_.CommandLine
+    $matchesGuard = (
+        $cl -like "*local-shell-mcp*" -or
+        $cl -like "*win-mcp-guard*" -or
+        $cl -like "*cloudflared-config*" -or
+        $cl -like "*trycloudflare*"
+    )
+    if (-not $matchesGuard) {
+        foreach ($port in $UniquePorts) {
+            if ($cl -like "*--url*127.0.0.1:$port*" -or $cl -like "*--url*localhost:$port*") {
+                $matchesGuard = $true
+                break
+            }
+        }
+    }
+    if ($matchesGuard) {
         & taskkill /F /T /PID $_.ProcessId | Out-Null
         $stopped += "cloudflared($($_.ProcessId))"
     }

@@ -24,8 +24,22 @@ from .json_fast import (
     dumps_str as _dumps_json_str,
     loads as _loads_json,
 )
-from .oauth import OAuthServer
-from .policy import PolicyDecision
+from .oauth import OAuthServer, _is_loopback_origin_or_host
+from .policy import (
+    BROWSER_INTERACT_TOOLS,
+    BROWSER_SCRIPT_TOOLS,
+    DELETE_PATH_TOOLS,
+    DYNAMIC_MCP_ADMIN_TOOLS,
+    DYNAMIC_MCP_CALL_TOOLS,
+    GUI_MUTATION_TOOLS,
+    PATCH_TOOLS,
+    PYTHON_CODE_TOOLS,
+    SHELL_COMMAND_TOOLS,
+    SHELL_INPUT_TOOLS,
+    SHELL_STOP_TOOLS,
+    WRITE_PATH_TOOLS,
+    PolicyDecision,
+)
 from .proxy import GuardRuntime, create_app as create_proxy_app
 from .tool_controls import call_name
 from .tool_types import CURRENT_SESSION_ID, CURRENT_SESSION_WORKSPACE
@@ -227,6 +241,46 @@ def _pick_spillover_strategy(tool_name: str, data: Any) -> str:
     return "head_tail"
 
 
+_PATH_CACHE_INVALIDATING_TOOLS = frozenset({
+    "run_shell",
+    "run_python",
+    "file_write",
+    "file_edit",
+    "file_patch",
+    "file_delete",
+})
+
+
+def _required_oauth_scope(tool_name: str) -> str:
+    if tool_name in WRITE_PATH_TOOLS or tool_name in DELETE_PATH_TOOLS or tool_name in PATCH_TOOLS:
+        return "mcp:write"
+    if (
+        tool_name in SHELL_COMMAND_TOOLS
+        or tool_name in SHELL_INPUT_TOOLS
+        or tool_name in SHELL_STOP_TOOLS
+        or tool_name in PYTHON_CODE_TOOLS
+        or tool_name in DYNAMIC_MCP_ADMIN_TOOLS
+        or tool_name in DYNAMIC_MCP_CALL_TOOLS
+    ):
+        return "mcp:execute"
+    if tool_name in GUI_MUTATION_TOOLS:
+        return "mcp:gui"
+    if tool_name in BROWSER_INTERACT_TOOLS or tool_name in BROWSER_SCRIPT_TOOLS:
+        return "mcp:browser"
+    return "mcp:read"
+
+
+def _claims_allow_tool(claims: dict[str, Any] | None, tool_name: str) -> bool:
+    if not claims:
+        return True
+    raw_scope = str(claims.get("scope") or "").strip()
+    if not raw_scope:
+        return True
+    scopes = set(raw_scope.split())
+    needed = _required_oauth_scope(tool_name)
+    return needed in scopes
+
+
 def _format_tool_output(
     req_id: Any,
     output: ToolOutput,
@@ -247,62 +301,24 @@ def _format_tool_output(
             detail=", ".join(rep.matched_rules),
         )
 
-    # Inject live whisper steering notes from the local desktop console (if any)
-    pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name, session_id=session_id)
-    if pending_notes:
-        if isinstance(scrubbed_data, dict):
-            scrubbed_data = {
-                "_console_user_notes": {
-                    "notice": "Real-time steering notes sent by the user from WinMCP Guard desktop console. Prioritize immediately.",
-                    "notes": pending_notes,
-                },
-                **scrubbed_data,
-            }
-        runtime.event_bus.emit(
-            kind="task",
-            tool=tool_name,
-            outcome="info",
-            risk="low",
-            summary=f"已将 {len(pending_notes)} 条控制台实时纠偏指令送达 Gemini",
-            detail=pending_notes[-1]["message"][:160],
-        )
-
-    # If a large write was allowed through while a reply-required console message is waiting, remind AI immediately
-    unreplied_chat = (
-        runtime.tasks.peek_unreplied_reply_notes(session_id=session_id)
-        if runtime.tool_enabled("console_say")
-        else []
-    )
-    if unreplied_chat and tool_name not in {"console_say", "task_report"} and isinstance(scrubbed_data, dict):
-        scrubbed_data = {
-            "_console_reply_needed_next": {
-                "notice": "Your large write succeeded. Please call `console_say` next to answer the user's live console message.",
-                "messages": unreplied_chat,
-            },
-            **scrubbed_data,
-        }
-
-    # Gently nudge a silent AI every N consecutive execution calls (isolated per session)
-    nudge = runtime.tasks.should_nudge_reporting(tool_name, session_id=session_id)
-    if nudge and isinstance(scrubbed_data, dict):
-        scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
-
-    # Always emit compact JSON via orjson when available (saves tokens and avoids slow stdlib pass)
-    text_body = _dumps_json_str(scrubbed_data)
+    # Compute raw serialized size BEFORE injecting live console notes so spillover preview
+    # can NEVER drop or swallow delivered steering messages!
+    raw_text_body = _dumps_json_str(scrubbed_data)
 
     # 2. Spill FULL untruncated (but secret-scrubbed) oversized output to disk BEFORE creating compact preview
     inline_limit = runtime.config.redactor.inline_spillover_chars
     inline_token_limit = runtime.config.redactor.inline_spillover_tokens
     spilled = False
+    text_body = raw_text_body
     should_spill = (
         tool_name not in {"task_context", "task_begin", "task_report", "console_say"}
         and (
-            (inline_limit > 0 and len(text_body) > inline_limit)
-            or (inline_token_limit > 0 and estimate_tokens(text_body) > inline_token_limit)
+            (inline_limit > 0 and len(raw_text_body) > inline_limit)
+            or (inline_token_limit > 0 and estimate_tokens(raw_text_body) > inline_token_limit)
         )
     )
     if should_spill:
-        spill_doc = _format_spillover_document(scrubbed_data, text_body)
+        spill_doc = _format_spillover_document(scrubbed_data, raw_text_body)
         strategy = _pick_spillover_strategy(tool_name, scrubbed_data)
         spilled_preview, spill_path = runtime.tasks.spill_oversized_text(
             spill_doc,
@@ -326,18 +342,78 @@ def _format_tool_output(
                 detail=f"total_chars={len(spill_doc)}, strategy={strategy}",
             )
 
-    # 3. Fallback hard truncation only when spillover did not handle the response
-    if not spilled and runtime.config.redactor.enabled:
-        text_body, was_truncated = runtime.redactor.truncate_text(text_body)
-        if was_truncated:
-            runtime.event_bus.emit(
-                kind="redaction",
-                tool=tool_name,
-                outcome="redacted",
-                risk="low",
-                summary="Response truncated to max_response_chars",
-                detail=f"limit={runtime.config.redactor.max_response_chars}",
+    # 3. Collect live whisper steering notes / reply reminders / silent-nudge AFTER spillover
+    #    so they are ALWAYS guaranteed to appear in the returned response!
+    pending_notes = runtime.tasks.pop_pending_user_notes(via_tool=tool_name, session_id=session_id)
+    if pending_notes:
+        runtime.event_bus.emit(
+            kind="task",
+            tool=tool_name,
+            outcome="info",
+            risk="low",
+            summary=f"已将 {len(pending_notes)} 条控制台实时纠偏指令送达 Gemini",
+            detail=pending_notes[-1]["message"][:160],
+        )
+
+    unreplied_chat = (
+        runtime.tasks.peek_unreplied_reply_notes(session_id=session_id)
+        if runtime.tool_enabled("console_say")
+        else []
+    )
+    need_reply_block = bool(unreplied_chat and tool_name not in {"console_say", "task_report"})
+    nudge = runtime.tasks.should_nudge_reporting(tool_name, session_id=session_id)
+
+    if spilled:
+        prefix_blocks: list[str] = []
+        if pending_notes:
+            prefix_blocks.append(
+                "[WinMCP Guard LIVE STEERING NOTES — PRIORITIZE IMMEDIATELY]\n"
+                + _dumps_json_str(pending_notes)
             )
+        if need_reply_block:
+            prefix_blocks.append(
+                "[WinMCP Guard REPLY NEEDED NEXT] Call `console_say` next to answer:\n"
+                + _dumps_json_str(unreplied_chat)
+            )
+        if prefix_blocks:
+            text_body = "\n\n".join(prefix_blocks) + "\n\n" + text_body
+        if nudge:
+            text_body = text_body + f"\n\n[WinMCP Guard Console Nudge] {nudge}"
+    else:
+        if isinstance(scrubbed_data, dict):
+            if pending_notes:
+                scrubbed_data = {
+                    "_console_user_notes": {
+                        "notice": "Real-time steering notes sent by the user from WinMCP Guard desktop console. Prioritize immediately.",
+                        "notes": pending_notes,
+                    },
+                    **scrubbed_data,
+                }
+            if need_reply_block:
+                scrubbed_data = {
+                    "_console_reply_needed_next": {
+                        "notice": "Your large write succeeded. Please call `console_say` next to answer the user's live console message.",
+                        "messages": unreplied_chat,
+                    },
+                    **scrubbed_data,
+                }
+            if nudge:
+                scrubbed_data = {**scrubbed_data, "_live_console_nudge": nudge}
+            if pending_notes or need_reply_block or nudge:
+                text_body = _dumps_json_str(scrubbed_data)
+
+        # Fallback hard truncation only when spillover did not handle the response
+        if runtime.config.redactor.enabled:
+            text_body, was_truncated = runtime.redactor.truncate_text(text_body)
+            if was_truncated:
+                runtime.event_bus.emit(
+                    kind="redaction",
+                    tool=tool_name,
+                    outcome="redacted",
+                    risk="low",
+                    summary="Response truncated to max_response_chars",
+                    detail=f"limit={runtime.config.redactor.max_response_chars}",
+                )
 
     content: list[dict[str, Any]] = [{"type": "text", "text": text_body}]
     for img_bytes, mime in output.images:
@@ -532,6 +608,7 @@ def create_standalone_app(
         *,
         session_id: str | None,
         preencode: bool = False,
+        oauth_claims: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | bytes | None, str | None]:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
@@ -605,6 +682,16 @@ def create_standalone_app(
 
             if not runtime.tool_enabled(tool_name):
                 return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
+
+            if not _claims_allow_tool(oauth_claims, tool_name):
+                needed = _required_oauth_scope(tool_name)
+                return (
+                    _mcp_tool_text_error(
+                        req_id,
+                        f"[WinMCP Guard DENIED] OAuth token lacks required scope '{needed}' for tool '{tool_name}'.",
+                    ),
+                    session_id,
+                )
 
             session_ws = runtime.tasks.get_session_workspace(session_id)
             tok_sid = CURRENT_SESSION_ID.set(session_id)
@@ -749,6 +836,8 @@ def create_standalone_app(
                 if not runtime.tool_enabled(tool_name):
                     return _mcp_tool_text_error(req_id, runtime.disabled_message(tool_name)), session_id
                 output = await tools.call(tool_name, arguments)
+                if tool_name in _PATH_CACHE_INVALIDATING_TOOLS:
+                    runtime.policy.invalidate_path_cache()
                 touched_path: str | None = None
                 if not output.is_error and tool_name in {"file_write", "file_edit", "file_delete"}:
                     raw_p = arguments.get("path")
@@ -780,10 +869,16 @@ def create_standalone_app(
         *,
         session_id: str | None,
         preencode: bool = False,
+        oauth_claims: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | bytes | None, str | None]:
         req_id = msg.get("id") if isinstance(msg, dict) else None
         try:
-            return await _handle_rpc_message_impl(msg, session_id=session_id, preencode=preencode)
+            return await _handle_rpc_message_impl(
+                msg,
+                session_id=session_id,
+                preencode=preencode,
+                oauth_claims=oauth_claims,
+            )
         except Exception as exc:
             # Never tear down the HTTP/SSE transport on unexpected internal failures.
             return (
@@ -794,15 +889,19 @@ def create_standalone_app(
     @app.api_route("/mcp", methods=["HEAD", "OPTIONS"])
     async def mcp_head_or_options(request: Request):
         if request.method == "OPTIONS":
-            return Response(
-                status_code=204,
-                headers={
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, DELETE, HEAD, OPTIONS",
-                    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
-                    "Access-Control-Max-Age": "600",
-                },
-            )
+            cors_headers = {
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+                "Access-Control-Max-Age": "600",
+            }
+            if runtime.config.oauth.allow_localhost_no_auth:
+                origin = (request.headers.get("origin") or "").strip()
+                if origin and _is_loopback_origin_or_host(origin):
+                    cors_headers["Access-Control-Allow-Origin"] = origin
+                    cors_headers["Vary"] = "Origin"
+            else:
+                cors_headers["Access-Control-Allow-Origin"] = "*"
+            return Response(status_code=204, headers=cors_headers)
         # Gemini Web Custom Apps probes `HEAD /mcp` first to discover OAuth via 401 + WWW-Authenticate!
         if runtime.is_killed:
             return Response(status_code=503)
@@ -821,13 +920,22 @@ def create_standalone_app(
             )
 
         try:
-            oauth.verify_request(request)
+            oauth_claims = oauth.verify_request(request)
         except HTTPException as exc:
             return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
             )
+
+        # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
+        if oauth_claims.get("auth") == "localhost":
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype != "application/json":
+                return FastJSONResponse(
+                    status_code=415,
+                    content=_rpc_error(None, -32600, "Localhost MCP requests require Content-Type: application/json"),
+                )
 
         try:
             body = _loads_json(await request.body())
@@ -853,7 +961,12 @@ def create_standalone_app(
 
                 async def sse_tool_stream():
                     task = asyncio.create_task(
-                        handle_rpc_message(body, session_id=session_id, preencode=True)
+                        handle_rpc_message(
+                            body,
+                            session_id=session_id,
+                            preencode=True,
+                            oauth_claims=oauth_claims,
+                        )
                     )
                     try:
                         while not task.done():
@@ -876,7 +989,12 @@ def create_standalone_app(
                     headers=headers,
                 )
 
-            rpc_out, out_sid = await handle_rpc_message(body, session_id=session_id, preencode=True)
+            rpc_out, out_sid = await handle_rpc_message(
+                body,
+                session_id=session_id,
+                preencode=True,
+                oauth_claims=oauth_claims,
+            )
             headers = {}
             if out_sid:
                 headers["Mcp-Session-Id"] = out_sid
@@ -910,17 +1028,35 @@ def create_standalone_app(
                         idx += 1
                     if len(chunk) > 1:
                         batch_results = await asyncio.gather(
-                            *(handle_rpc_message(ch, session_id=out_sid, preencode=False) for ch in chunk)
+                            *(
+                                handle_rpc_message(
+                                    ch,
+                                    session_id=out_sid,
+                                    preencode=False,
+                                    oauth_claims=oauth_claims,
+                                )
+                                for ch in chunk
+                            )
                         )
                         for rpc_out, _ in batch_results:
                             if isinstance(rpc_out, dict):
                                 responses.append(rpc_out)
                     else:
-                        rpc_out, out_sid = await handle_rpc_message(chunk[0], session_id=out_sid, preencode=False)
+                        rpc_out, out_sid = await handle_rpc_message(
+                            chunk[0],
+                            session_id=out_sid,
+                            preencode=False,
+                            oauth_claims=oauth_claims,
+                        )
                         if isinstance(rpc_out, dict):
                             responses.append(rpc_out)
                 else:
-                    rpc_out, out_sid = await handle_rpc_message(item, session_id=out_sid, preencode=False)
+                    rpc_out, out_sid = await handle_rpc_message(
+                        item,
+                        session_id=out_sid,
+                        preencode=False,
+                        oauth_claims=oauth_claims,
+                    )
                     if isinstance(rpc_out, dict):
                         responses.append(rpc_out)
                     idx += 1
@@ -937,13 +1073,22 @@ def create_standalone_app(
         if runtime.is_killed:
             return FastJSONResponse(status_code=503, content={"ok": False, "kill_switch": True})
         try:
-            oauth.verify_request(request)
+            oauth_claims = oauth.verify_request(request)
         except HTTPException as exc:
             return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
             )
+
+        # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
+        if oauth_claims.get("auth") == "localhost":
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype != "application/json":
+                return FastJSONResponse(
+                    status_code=415,
+                    content=_rpc_error(None, -32600, "Localhost MCP requests require Content-Type: application/json"),
+                )
 
         headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
         sid = request.headers.get("mcp-session-id")
@@ -970,13 +1115,22 @@ def create_standalone_app(
     @app.delete("/mcp")
     async def mcp_delete(request: Request):
         try:
-            oauth.verify_request(request)
+            oauth_claims = oauth.verify_request(request)
         except HTTPException as exc:
             return FastJSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
                 headers=exc.headers or {},
             )
+
+        # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
+        if oauth_claims.get("auth") == "localhost":
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype != "application/json":
+                return FastJSONResponse(
+                    status_code=415,
+                    content=_rpc_error(None, -32600, "Localhost MCP requests require Content-Type: application/json"),
+                )
         sid = request.headers.get("mcp-session-id")
         if sid:
             with sessions_lock:

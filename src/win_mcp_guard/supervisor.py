@@ -299,6 +299,8 @@ class ProcessSupervisor:
         err_path = logs_dir / "cloudflared.err.log"
 
         with self._lock:
+            if self._runtime.is_killed:
+                return False
             self.stop_cloudflared()
             self._err_log_offset = 0
             self._dead_score = 0
@@ -526,8 +528,10 @@ class ProcessSupervisor:
                     risk="critical",
                     summary=f"Terminated {killed} running background job(s)",
                 )
-        self.stop_cloudflared()
-        self.stop_upstream()
+        # Acquire _reconnect_lock so an in-flight watchdog reconnect_tunnel() can never revive cloudflared
+        with self._reconnect_lock:
+            self.stop_cloudflared()
+            self.stop_upstream()
 
     def resume_after_kill(self) -> bool:
         self._runtime.reset_kill_switch()

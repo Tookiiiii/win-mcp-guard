@@ -10,6 +10,9 @@ from typing import Any
 
 _XLSX_COL_RE = re.compile(r"^([A-Za-z]+)")
 _XLSX_MAX_COLS_PER_ROW = 256
+_OOXML_MAX_MEMBER_BYTES = 32 * 1024 * 1024  # 32 MB per XML member (prevents ZIP bomb OOM)
+_OOXML_MAX_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MB cumulative uncompressed budget per archive
+_DOCX_MAX_GRID_SPAN = 64
 _XLSX_DATE_FMT_IDS = frozenset({14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58})
 _XLSX_TIME_FMT_IDS = frozenset({18, 19, 20, 21, 32, 33, 45, 46, 47})
 _XLSX_DATETIME_FMT_IDS = frozenset({22})
@@ -19,6 +22,48 @@ _XLSX_ELAPSED_TIME_RE = re.compile(r"\[(?:h+|m+|s+)\]", re.IGNORECASE)
 _XLSX_ESCAPE_PAD_RE = re.compile(r"\\.|\*.|_.")
 _MC_FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
+    """Reject maliciously crafted ZIP bombs before reading XML entries into memory."""
+    total_uncompressed = 0
+    for info in zf.infolist():
+        if info.file_size > _OOXML_MAX_MEMBER_BYTES and info.filename.lower().endswith((".xml", ".rels")):
+            raise ValueError(
+                f"OOXML member '{info.filename}' exceeds safe size limit ({info.file_size} bytes)"
+            )
+        total_uncompressed += max(0, int(info.file_size))
+        if total_uncompressed > _OOXML_MAX_TOTAL_BYTES:
+            raise ValueError(
+                f"Office archive uncompressed size exceeds safe limit ({_OOXML_MAX_TOTAL_BYTES} bytes)"
+            )
+
+
+def _safe_zip_read(zf: zipfile.ZipFile, name: str, *, max_bytes: int = _OOXML_MAX_MEMBER_BYTES) -> bytes:
+    """Read a ZIP member with a hard streaming byte cap (guards even against spoofed ZIP headers)."""
+    with zf.open(name) as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"OOXML member '{name}' exceeded {max_bytes} uncompressed bytes")
+    return data
+
+
+def _extract_xlsx_text_excluding_rph(elem: ET.Element, ns: str) -> str:
+    """Extract cell text from <si> or <is>, skipping <rPh> phonetic furigana/pinyin runs."""
+    rph_tag = f"{ns}rPh"
+    t_tag = f"{ns}t"
+    parts: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        if node.tag == rph_tag:
+            return
+        if node.tag == t_tag and node.text:
+            parts.append(node.text)
+        for child in node:
+            walk(child)
+
+    walk(elem)
+    return "".join(parts)
 
 
 def _xlsx_col_index(cell_ref: str) -> int | None:
@@ -115,7 +160,7 @@ def _parse_xlsx_date_styles(zf: zipfile.ZipFile, archive_names: set[str], ns: st
     if "xl/styles.xml" not in archive_names:
         return []
     try:
-        styles_root = ET.fromstring(zf.read("xl/styles.xml"))
+        styles_root = ET.fromstring(_safe_zip_read(zf, "xl/styles.xml"))
     except Exception:
         return []
     custom_fmts: dict[int, str] = {}
@@ -148,11 +193,11 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
     with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
         archive_names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in archive_names:
             si_tag = f"{ns}si"
-            t_tag = f"{ns}t"
             sst_tag = f"{ns}sst"
             sst_root: ET.Element | None = None
             with zf.open("xl/sharedStrings.xml") as ss_fh:
@@ -161,8 +206,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                         if sst_root is None and elem.tag == sst_tag:
                             sst_root = elem
                     elif elem.tag == si_tag:
-                        pieces = [t.text or "" for t in elem.iter(t_tag)]
-                        shared_strings.append("".join(pieces))
+                        shared_strings.append(_extract_xlsx_text_excluding_rph(elem, ns))
                         elem.clear()
                         if sst_root is not None:
                             sst_root.clear()
@@ -172,7 +216,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
         # Map relationship IDs -> worksheet paths
         rid_to_target: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in archive_names:
-            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rels_root = ET.fromstring(_safe_zip_read(zf, "xl/_rels/workbook.xml.rels"))
             for rel in rels_root:
                 rid = rel.attrib.get("Id")
                 target = _normalize_ooxml_target("xl", rel.attrib.get("Target", ""))
@@ -182,7 +226,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
         date1904 = False
         sheet_entries: list[tuple[str, str, str]] = []
         if "xl/workbook.xml" in archive_names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = ET.fromstring(_safe_zip_read(zf, "xl/workbook.xml"))
             wb_pr = wb_root.find(f"{ns}workbookPr")
             if wb_pr is not None:
                 date1904 = str(wb_pr.attrib.get("date1904", "")).strip().lower() in ("1", "true")
@@ -256,7 +300,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                                 if 0 <= idx < len(shared_strings):
                                     val = shared_strings[idx]
                         elif ctype == "inlineStr":
-                            val = "".join(t.text or "" for t in c.iter(t_tag))
+                            val = _extract_xlsx_text_excluding_rph(c, ns)
                         elif ctype == "b":
                             v_el = c.find(v_tag)
                             if v_el is not None and v_el.text is not None:
@@ -385,13 +429,14 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
     slide_re = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 
     with zipfile.ZipFile(path, "r") as zf:
+        _validate_zip_limits(zf)
         archive_names = set(zf.namelist())
         ordered_slides: list[str] = []
 
         # Resolve true presentation playback order from ppt/presentation.xml + _rels/presentation.xml.rels
         rid_to_target: dict[str, str] = {}
         if "ppt/_rels/presentation.xml.rels" in archive_names:
-            rels_root = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+            rels_root = ET.fromstring(_safe_zip_read(zf, "ppt/_rels/presentation.xml.rels"))
             for rel in rels_root:
                 rid = rel.attrib.get("Id")
                 target = _normalize_ooxml_target("ppt", rel.attrib.get("Target", ""))
@@ -399,7 +444,7 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
                     rid_to_target[rid] = target
 
         if "ppt/presentation.xml" in archive_names and rid_to_target:
-            pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
+            pres_root = ET.fromstring(_safe_zip_read(zf, "ppt/presentation.xml"))
             seen: set[str] = set()
             for sld in pres_root.iter(f"{p_ns}sldId"):
                 rid = sld.attrib.get(f"{rel_ns}id", "")
@@ -424,7 +469,7 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
         sections: list[str] = []
 
         for num, slide_path in enumerate(ordered_slides[:max_slides], start=1):
-            root = ET.fromstring(zf.read(slide_path))
+            root = ET.fromstring(_safe_zip_read(zf, slide_path))
             slide_lines = _extract_pptx_element_lines(root, a_ns, p_ns)
 
             # Extract speaker notes linked from slideN.xml.rels (ignoring slide-number placeholders)
@@ -433,14 +478,14 @@ def _read_pptx_text(path: Path, max_slides: int = 100) -> dict[str, Any]:
             slide_rels = f"{slide_dir}/_rels/{posixpath.basename(slide_path)}.rels"
             if slide_rels in archive_names:
                 try:
-                    srels_root = ET.fromstring(zf.read(slide_rels))
+                    srels_root = ET.fromstring(_safe_zip_read(zf, slide_rels))
                     for rel in srels_root:
                         rtype = rel.attrib.get("Type", "")
                         target_raw = rel.attrib.get("Target", "")
                         if rtype.lower().endswith("/notesslide") or "notesslides/" in target_raw.lower():
                             notes_target = _normalize_ooxml_target(slide_dir, target_raw)
                             if notes_target and notes_target in archive_names:
-                                notes_root = ET.fromstring(zf.read(notes_target))
+                                notes_root = ET.fromstring(_safe_zip_read(zf, notes_target))
                                 notes_lines = _extract_pptx_element_lines(
                                     notes_root,
                                     a_ns,
@@ -514,7 +559,7 @@ def _extract_docx_xml_table_lines(tbl_el: ET.Element) -> list[str]:
                 gs = tc_pr.find(grid_span_tag)
                 if gs is not None:
                     try:
-                        span = max(1, int(gs.attrib.get(val_attr, "1")))
+                        span = max(1, min(int(gs.attrib.get(val_attr, "1")), _DOCX_MAX_GRID_SPAN))
                     except ValueError:
                         span = 1
                 vm = tc_pr.find(v_merge_tag)
@@ -581,6 +626,9 @@ def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
                 out.append("\n\n" + text)
             prev_kind = kind
         return "".join(out)
+
+    with zipfile.ZipFile(path, "r") as zf_chk:
+        _validate_zip_limits(zf_chk)
 
     try:
         import docx
@@ -695,9 +743,10 @@ def _read_docx_text(path: Path, max_tables: int = 200) -> dict[str, Any]:
     except ImportError:
         # Zero-dependency OOXML fallback when python-docx is not installed
         with zipfile.ZipFile(path, "r") as zf:
+            _validate_zip_limits(zf)
             if "word/document.xml" not in zf.namelist():
                 raise ValueError("Missing word/document.xml in .docx archive")
-            root = ET.fromstring(zf.read("word/document.xml"))
+            root = ET.fromstring(_safe_zip_read(zf, "word/document.xml"))
             body = root.find(f"{_W_NS}body")
             if body is None:
                 raise ValueError("Missing w:body in word/document.xml")

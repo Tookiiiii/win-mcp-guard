@@ -101,6 +101,7 @@ class TrackedJob:
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     lock: threading.Lock = field(default_factory=threading.Lock)
     log_path: Path | None = None
+    log_fh: Any = None
     total_lines: int = 0
     exit_code: int | None = None
     finished_at: float | None = None
@@ -938,18 +939,24 @@ foreach ($__step in $__manifest.steps) {
             try:
                 self._jobs_dir.mkdir(parents=True, exist_ok=True)
                 log_fh = log_path.open("ab", buffering=65_536)
+                with job.lock:
+                    job.log_fh = log_fh
             except OSError:
                 log_fh = None
             last_flush = time.monotonic()
+            lines_seen = 0
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
+                    lines_seen += 1
                     if log_fh is not None:
                         try:
-                            log_fh.write(raw_line)
-                            now = time.monotonic()
-                            if now - last_flush >= 0.5:
-                                log_fh.flush()
-                                last_flush = now
+                            with job.lock:
+                                log_fh.write(raw_line)
+                                now = time.monotonic()
+                                # Flush early startup lines immediately so fast _job_tail calls never read 0 bytes
+                                if lines_seen <= 20 or (now - last_flush >= 0.5):
+                                    log_fh.flush()
+                                    last_flush = now
                         except OSError:
                             pass
                     txt, _ = _decode_text_bytes(raw_line)
@@ -959,9 +966,11 @@ foreach ($__step in $__manifest.steps) {
                         job.total_lines += 1
             finally:
                 if log_fh is not None:
-                    with contextlib.suppress(OSError):
-                        log_fh.flush()
-                        log_fh.close()
+                    with job.lock:
+                        job.log_fh = None
+                        with contextlib.suppress(OSError):
+                            log_fh.flush()
+                            log_fh.close()
                 with contextlib.suppress(Exception):
                     proc.stdout.close()
                 code = proc.wait()
@@ -1036,15 +1045,22 @@ foreach ($__step in $__manifest.steps) {
             return ToolOutput({"ok": False, "error": f"Unknown job_id: {job_id}"}, is_error=True)
 
         with job.lock:
+            if job.log_fh is not None:
+                with contextlib.suppress(OSError):
+                    job.log_fh.flush()
             total_lines = job.total_lines
             mem_lines = list(job.lines)
             log_path = job.log_path
 
-        use_disk = (
-            log_path is not None
-            and log_path.exists()
-            and (grep_re is not None or since_line is not None or n > len(mem_lines))
+        mem_start_line = total_lines - len(mem_lines) + 1
+        # Only hit disk if caller asks for lines older than our in-memory ring buffer or uses grep/since_line
+        need_older_than_mem = (
+            (since_line is not None and since_line < mem_start_line)
+            or (grep_re is not None and total_lines > len(mem_lines))
+            or (n > len(mem_lines) and total_lines > len(mem_lines))
         )
+        use_disk = log_path is not None and log_path.exists() and need_older_than_mem
+
         if use_disk and log_path is not None:
             tail, disk_total = _read_job_log_tail(
                 log_path,
@@ -1052,10 +1068,19 @@ foreach ($__step in $__manifest.steps) {
                 grep_re=grep_re,
                 since_line=since_line,
             )
-            if disk_total >= 0:
-                total_lines = max(total_lines, disk_total)
+            effective_total = disk_total if disk_total >= 0 else total_lines
+            next_since = effective_total + 1
+            total_lines = max(total_lines, effective_total)
         else:
-            tail = mem_lines[-n:]
+            if since_line is not None:
+                offset = max(0, since_line - mem_start_line)
+                sliced = mem_lines[offset:]
+            else:
+                sliced = mem_lines
+            if grep_re is not None:
+                sliced = [ln for ln in sliced if grep_re.search(ln)]
+            tail = sliced[-n:]
+            next_since = total_lines + 1
 
         running = job.process.poll() is None
         return ToolOutput({
@@ -1066,7 +1091,7 @@ foreach ($__step in $__manifest.steps) {
             "status": "running" if running else "exited",
             "exit_code": job.exit_code if not running else None,
             "total_lines": total_lines,
-            "next_since_line": total_lines + 1,
+            "next_since_line": next_since,
             "output": "\n".join(tail),
         })
 

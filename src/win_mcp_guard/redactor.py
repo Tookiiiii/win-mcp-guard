@@ -21,7 +21,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
     (
         "PRIVATE_KEY",
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{20,}?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S]){20,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
         ),
         ("-----BEGIN",),
         False,
@@ -40,7 +40,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
     ),
     (
         "GOOGLE_API_KEY",
-        re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+        re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z\-_]{35}(?![A-Za-z0-9_-])"),
         ("AIza",),
         False,
     ),
@@ -52,7 +52,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
     ),
     (
         "OPENAI_OR_ANTHROPIC_KEY",
-        re.compile(r"\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b"),
+        re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
         ("sk-",),
         False,
     ),
@@ -63,9 +63,15 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
         False,
     ),
     (
+        "WMG_REFRESH_TOKEN",
+        re.compile(r"(?<![A-Za-z0-9_-])wmg_rt_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
+        ("wmg_rt_",),
+        False,
+    ),
+    (
         "BEARER_OR_CF_TOKEN",
         re.compile(
-            r"(?i)((?:CLOUDFLARE_TUNNEL_TOKEN\s*[:=]\s*['\"]?|Authorization\s*[:=]\s*['\"]?Bearer\s+))([A-Za-z0-9._~+/=-]{20,})"
+            r"(?i)((?:CLOUDFLARE_TUNNEL_TOKEN[\"']?[ \t]*[:=][ \t]*['\"]?|Authorization[\"']?[ \t]*[:=][ \t]*['\"]?Bearer[ \t]+))([A-Za-z0-9._~+/=-]{20,})"
         ),
         ("cloudflare_tunnel_token", "bearer "),
         True,
@@ -73,7 +79,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], tuple[str, ...], bool
     (
         "KV_SECRET",
         re.compile(
-            r"(?i)((?:oauth_jwt_secret|oauth_admin_pin|client_secret|aws_secret_access_key|secret_access_key|db_password|password|passwd|api_key|access_token|refresh_token|private_key)\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',}]{6,})"
+            r"(?i)((?:oauth_jwt_secret|oauth_admin_pin|client_secret|aws_secret_access_key|secret_access_key|db_password|password|passwd|api_key|access_token|refresh_token|private_key)[\"']?[ \t]*[:=][ \t]*[\"']?)([^\s\"',}\r\n]{6,})"
         ),
         (
             "oauth_jwt_secret",
@@ -105,7 +111,8 @@ _SENSITIVE_KV_KEYS = frozenset({
     "refresh_token",
     "private_key",
 })
-_CF_TOKEN_VALUE_RE = re.compile(r"^[A-Za-z0-9._=-]{20,}$")
+_CF_TOKEN_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{20,}$")
+_BEARER_HEADER_VALUE_RE = re.compile(r"(?i)^(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{20,})$")
 _KV_VALUE_RE = re.compile(r"^[^\s\"',}]{6,}$")
 
 
@@ -290,6 +297,12 @@ class SecretRedactor:
                             new_v = "[REDACTED:BEARER_OR_CF_TOKEN]"
                             total_count += 1
                             _add_rule("BEARER_OR_CF_TOKEN")
+                        elif k_low == "authorization":
+                            m_bearer = _BEARER_HEADER_VALUE_RE.fullmatch(val_stripped)
+                            if m_bearer:
+                                new_v = f"{m_bearer.group(1)}[REDACTED:BEARER_OR_CF_TOKEN]"
+                                total_count += 1
+                                _add_rule("BEARER_OR_CF_TOKEN")
                         elif k_low in _SENSITIVE_KV_KEYS and _KV_VALUE_RE.fullmatch(val_stripped):
                             new_v = "[REDACTED:KV_SECRET]"
                             total_count += 1

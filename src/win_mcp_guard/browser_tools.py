@@ -9,12 +9,15 @@ from typing import Any
 
 from .tool_types import CURRENT_SESSION_ID, ToolOutput, _encode_image_for_llm
 
-_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 
 
 def _scope_browser_key(owner_id: str | None, sid: str) -> str:
+    clean_sid = str(sid or "default").strip() or "default"
+    if ":" in clean_sid:
+        raise ValueError("browser session_id cannot contain ':'")
     oid = (owner_id or "").strip()
-    return f"{oid}::{sid}" if oid else sid
+    return f"{oid}::{clean_sid}" if oid else clean_sid
 
 
 def _can_passthrough_jpeg(raw_shot: bytes, *, max_side: int) -> bool:
@@ -76,8 +79,12 @@ class BrowserToolsMixin:
         return {"width": width, "height": height}
 
     async def _ensure_persistent_profile_context(self, profile_name: str, *, headless: bool = True) -> Any:
-        if not _PROFILE_NAME_RE.fullmatch(profile_name):
-            raise ValueError("profile must match ^[A-Za-z0-9._-]{1,48}$")
+        if (
+            not _PROFILE_NAME_RE.fullmatch(profile_name)
+            or ".." in profile_name
+            or profile_name in {".", ".."}
+        ):
+            raise ValueError("profile must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$ and cannot contain '..'")
         key = f"{profile_name}:{headless}"
         async with self._pw_lock:
             # Close any conflicting context using the same profile directory with a different headless flag
@@ -98,7 +105,12 @@ class BrowserToolsMixin:
                 except Exception:
                     self._pw_persistent_contexts.pop(key, None)
             mgr = await self._ensure_pw_manager()
-            prof_root = self._config.resolve_local_path(self._tcfg.browser_profiles_dir) / profile_name
+            base_root = self._config.resolve_local_path(self._tcfg.browser_profiles_dir).resolve()
+            prof_root = (base_root / profile_name).resolve()
+            try:
+                prof_root.relative_to(base_root)
+            except ValueError as exc:
+                raise ValueError("profile directory escapes browser_profiles_dir") from exc
             prof_root.mkdir(parents=True, exist_ok=True)
             ctx = await mgr.chromium.launch_persistent_context(
                 user_data_dir=str(prof_root),
@@ -132,7 +144,7 @@ class BrowserToolsMixin:
         if page is None or profile is not None:
             if profile is not None:
                 ctx = await self._ensure_persistent_profile_context(profile, headless=headless)
-                claimed_pages = {p for k, p in self._pw_pages.items() if k != page_key}
+                claimed_ids = {id(p) for k, p in self._pw_pages.items() if k != page_key}
                 if page is not None and page.context is ctx and not page.is_closed():
                     new_page = page
                 else:
@@ -140,7 +152,7 @@ class BrowserToolsMixin:
                         (
                             p
                             for p in ctx.pages
-                            if p not in claimed_pages
+                            if id(p) not in claimed_ids
                             and not p.is_closed()
                             and p.url in ("", "about:blank")
                         ),
@@ -338,7 +350,12 @@ class BrowserToolsMixin:
             if owner_id:
                 await self.clear_mcp_browser_session(owner_id)
             else:
-                await self.close_browsers()
+                # Only close unscoped tabs (keys without '::'); never kill another active MCP session's browser!
+                unscoped_keys = [k for k in list(self._pw_pages) if "::" not in k]
+                for k in unscoped_keys:
+                    await self._close_page_key(k)
+                if not self._pw_pages:
+                    await self.close_browsers()
             return ToolOutput({"ok": True, "closed": "all"})
         await self._close_page_key(_scope_browser_key(owner_id, sid))
         return ToolOutput({"ok": True, "closed": sid})

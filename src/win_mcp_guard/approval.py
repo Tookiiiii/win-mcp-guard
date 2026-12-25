@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -40,16 +42,84 @@ class ApprovalResult:
         return self.outcome in {"allow_once", "allow_session", "allow_dir_session"}
 
 
+_PRIORITY_PREVIEW_KEYS = (
+    "command",
+    "commands",
+    "patch",
+    "code",
+    "path",
+    "paths",
+    "destination_path",
+    "source_path",
+    "cwd",
+    "python_bin",
+    "url",
+    "script",
+    "steps",
+    "actions",
+    "input_text",
+)
+
+
 def format_arguments_preview(arguments: dict[str, Any] | None, max_chars: int = 2400) -> str:
     if not arguments:
         return "{}"
+    ordered: dict[str, Any] = {}
+    for k in _PRIORITY_PREVIEW_KEYS:
+        if k in arguments:
+            ordered[k] = arguments[k]
+    for k, v in arguments.items():
+        if k not in ordered:
+            ordered[k] = v
     try:
-        rendered = json.dumps(arguments, ensure_ascii=False, indent=2)
+        rendered = json.dumps(ordered, ensure_ascii=False, indent=2)
     except (TypeError, ValueError):
-        rendered = str(arguments)
+        rendered = str(ordered)
     if len(rendered) > max_chars:
         rendered = rendered[:max_chars] + f"\n... (truncated, {len(rendered)} chars total)"
     return rendered
+
+
+def _extract_command_grant_scope(tool_name: str, arguments: dict[str, Any] | None, decision: PolicyDecision) -> str:
+    """Derive a fine-grained scope so approving e.g. `git push` never grants `reg add` or `Remove-Item -Recurse`."""
+    args = arguments or {}
+    cmd_text = ""
+    if tool_name in {"run_shell", "job_start", "shell_start"}:
+        raw_cmds = args.get("commands")
+        if isinstance(raw_cmds, list) and raw_cmds:
+            cmd_text = str(raw_cmds[0] or "")
+        else:
+            cmd_text = str(args.get("command") or "")
+    elif tool_name == "shell_send":
+        cmd_text = str(args.get("input_text") or "")
+    elif tool_name == "run_python":
+        cmd_text = str(args.get("code") or "")
+
+    verb_tag = ""
+    stripped = cmd_text.strip()
+    if stripped and tool_name != "run_python":
+        try:
+            toks = shlex.split(stripped.splitlines()[0], posix=False)
+        except ValueError:
+            toks = stripped.splitlines()[0].split()
+        if toks:
+            head = toks[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            if head.endswith(".exe"):
+                head = head[:-4]
+            if head == "git" and len(toks) >= 2:
+                verb_tag = f"git:{toks[1].strip('\"\'').casefold()}"
+            elif head in {"reg", "net"} and len(toks) >= 2:
+                verb_tag = f"{head}:{toks[1].strip('\"\'').casefold()}"
+            else:
+                verb_tag = head
+    elif stripped and tool_name == "run_python":
+        m = re.search(
+            r"(?i)(shutil\.rmtree|winreg|ctypes\.windll|os\.system|os\.startfile|subprocess\.\w+)",
+            stripped,
+        )
+        verb_tag = m.group(1).casefold() if m else "python"
+
+    return f"{decision.reason[:120]}|{verb_tag}"
 
 
 def show_tk_approval_dialog(
@@ -167,7 +237,7 @@ def show_tk_approval_dialog(
 
     allow_btn = tk.Button(
         footer,
-        text="✅ 放行本次 (Enter)",
+        text="✅ 放行本次",
         command=lambda: finish("allow_once", "Approved once by user"),
         font=("Segoe UI", 10, "bold"),
         bg="#16a34a",
@@ -249,7 +319,10 @@ def show_tk_approval_dialog(
 
     win.protocol("WM_DELETE_WINDOW", lambda: finish("deny", "Dialog dismissed"))
     win.bind("<Escape>", lambda _e: finish("deny", "Denied via Escape"))
-    win.bind("<Return>", lambda _e: finish("allow_once", "Approved via Enter"))
+    # Do NOT bind window-level <Return> to allow_once (prevents focus-steal accidental approval
+    # and ensures pressing Enter while Deny button is focused never approves!).
+    deny_btn.bind("<Return>", lambda _e: finish("deny", "Denied via button Enter"))
+    allow_btn.bind("<Return>", lambda _e: finish("allow_once", "Approved once via button Enter"))
 
     def tick() -> None:
         if closed[0]:
@@ -277,7 +350,9 @@ def show_tk_approval_dialog(
         win.after(200, poll_cancel)
     try:
         win.lift()
-        win.focus_force()
+        # Keep the dialog visible without forcibly stealing keyboard focus from active typing;
+        # default widget focus stays on the safe Deny button once the user activates the dialog.
+        deny_btn.focus_set()
     except Exception:
         pass
 
@@ -384,7 +459,7 @@ class ApprovalManager:
         self._handler = handler
         self._on_pending_change = on_pending_change
         self._pending_listeners: list[Callable[[int], None]] = []
-        self._session_grants: set[tuple[str, str]] = set()
+        self._session_grants: set[tuple[str, ...]] = set()
         self._lock = threading.RLock()
         self._pending_count = 0
         self._seq = 0
@@ -515,6 +590,25 @@ class ApprovalManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _build_session_grant_key(
+        tool_name: str,
+        decision: PolicyDecision,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[str, ...]:
+        if decision.rule_id in {
+            "high_risk_command_approval",
+            "turbo_system_command_approval",
+            "turbo_python_system_approval",
+            "python_side_effect_approval",
+        }:
+            return (
+                tool_name,
+                decision.rule_id,
+                _extract_command_grant_scope(tool_name, arguments, decision),
+            )
+        return (tool_name, decision.rule_id)
+
     async def request_approval(
         self,
         *,
@@ -523,7 +617,7 @@ class ApprovalManager:
         decision: PolicyDecision,
         grant_dir_candidate: str | None = None,
     ) -> ApprovalResult:
-        grant_key = (tool_name, decision.rule_id)
+        grant_key = self._build_session_grant_key(tool_name, decision, arguments)
         if decision.risk != "critical":
             with self._lock:
                 if grant_key in self._session_grants:

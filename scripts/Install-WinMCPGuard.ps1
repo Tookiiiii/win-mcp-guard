@@ -88,7 +88,13 @@ function Test-Python311([string]$ExePath, [string[]]$PrefixArgs = @()) {
         $args = @()
         if ($PrefixArgs.Count -gt 0) { $args += $PrefixArgs }
         $args += @("-c", "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
-        $out = & $ExePath @args 2>$null
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = & $ExePath @args 2>$null
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
         if ($LASTEXITCODE -eq 0 -and $out) {
             $resolved = ($out | Select-Object -Last 1).Trim()
             if ($resolved -and (Test-Path $resolved) -and ($resolved -notlike "*WindowsApps*")) {
@@ -188,11 +194,14 @@ function Resolve-RepoRoot {
         Write-Ok "检测到已存在项目目录: $defaultDir"
         if ((Test-Path (Join-Path $defaultDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
             Write-Host "    尝试同步最新源码 (git pull --ff-only)..." -ForegroundColor DarkCyan
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             try {
                 Push-Location $defaultDir
                 & git pull --ff-only 2>$null | Out-Null
             } catch {} finally {
                 Pop-Location
+                $ErrorActionPreference = $oldEap
             }
         }
         return (Resolve-Path $defaultDir).Path
@@ -278,7 +287,10 @@ if (-not $PyExe) {
     Write-Err "请先手动安装 Python 3.11+（勾选 Add Python to PATH）：https://www.python.org/downloads/"
     exit 1
 }
+$oldEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $pyVer = (& $PyExe --version 2>&1)
+$ErrorActionPreference = $oldEap
 Write-Ok "已就绪: $pyVer ($PyExe)"
 
 # 4. Ensure cloudflared (+ optional boost tools)
@@ -342,20 +354,27 @@ $InstallSpec = switch ($Profile) {
 
 Push-Location $RepoRoot
 try {
-    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-    if ($uvCmd) {
-        Write-Host "    检测到 uv，启用极速安装 ($InstallSpec)..." -ForegroundColor DarkCyan
-        & $uvCmd.Source pip install --python $VenvPy -e $InstallSpec
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "uv 安装遇到问题，自动回退到标准 pip..."
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+        if ($uvCmd) {
+            Write-Host "    检测到 uv，启用极速安装 ($InstallSpec)..." -ForegroundColor DarkCyan
+            & $uvCmd.Source pip install --python $VenvPy -e $InstallSpec
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warn "uv 安装遇到问题，自动回退到标准 pip..."
+                & $VenvPy -m pip install -e $InstallSpec
+            }
+        } else {
+            Write-Host "    正在通过 pip 安装依赖 ($InstallSpec)..." -ForegroundColor DarkCyan
+            & $VenvPy -m pip install -U pip --disable-pip-version-check 2>$null | Out-Null
             & $VenvPy -m pip install -e $InstallSpec
         }
-    } else {
-        Write-Host "    正在通过 pip 安装依赖 ($InstallSpec)..." -ForegroundColor DarkCyan
-        & $VenvPy -m pip install -U pip --disable-pip-version-check 2>$null | Out-Null
-        & $VenvPy -m pip install -e $InstallSpec
+        $installRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $oldEap
     }
-    if ($LASTEXITCODE -ne 0) {
+    if ($installRc -ne 0) {
         Write-Err "依赖安装失败！若因网络超时，请开启代理后重试本脚本。"
         exit 1
     }
@@ -363,8 +382,15 @@ try {
 
     if ($Profile -eq "all") {
         Write-Host "    正在下载 Playwright Chromium 浏览器内核..." -ForegroundColor DarkCyan
-        & $VenvPy -m playwright install chromium
-        if ($LASTEXITCODE -ne 0) {
+        $oldEap2 = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $VenvPy -m playwright install chromium
+            $pwRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $oldEap2
+        }
+        if ($pwRc -ne 0) {
             Write-Warn "Playwright Chromium 下载失败（不影响核心与办公功能，稍后可手动运行 .\.venv\Scripts\playwright install chromium）"
         } else {
             Write-Ok "Playwright Chromium 已就绪"

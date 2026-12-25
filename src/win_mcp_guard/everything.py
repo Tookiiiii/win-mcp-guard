@@ -52,6 +52,7 @@ def _filetime_to_iso(ft: int) -> str | None:
 
 
 _DEFAULT_NOISE_DIRS = (".venv", "venv", "__pycache__", "node_modules", ".git")
+_EVERYTHING_CONTENT_MODIFIER_RE = re.compile(r"(?i)(?:^|[\s!(|\"'])[a-z0-9_-]*content\s*:")
 
 
 def _active_noise_dirs(query: str, path_prefix: str | None) -> tuple[str, ...]:
@@ -549,6 +550,14 @@ class EverythingClient:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
 
+        # Block Everything file-content search modifiers (`content:`, `utf8content:`, etc.)
+        # which could otherwise serve as a side-channel oracle against forbidden files.
+        if _EVERYTHING_CONTENT_MODIFIER_RE.search(query or ""):
+            return {
+                "ok": False,
+                "error": "Everything content: modifiers are blocked by security policy; use file_grep for file contents.",
+            }
+
         # Resolve relative path_prefix (e.g. "." or "src") against session/default workspace
         resolved_prefix: str | None = None
         if path_prefix and path_prefix.strip():
@@ -631,14 +640,19 @@ class EverythingClient:
                 break
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        # Never expose forbidden-zone hit counts or raw totals reflecting forbidden matches (prevents 1-bit oracle)
+        safe_total = (
+            max(len(safe_results), total_available - filtered_forbidden)
+            if (total_available is not None and filtered_forbidden == 0)
+            else (len(safe_results) if filtered_forbidden > 0 else total_available)
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "engine": engine,
             "query": query_str,
             "elapsed_ms": elapsed_ms,
             "count": len(safe_results),
-            "total_available": total_available,
-            "filtered_forbidden_count": filtered_forbidden,
+            "total_available": safe_total,
             "filtered_noise_count": filtered_noise,
             "results": safe_results,
         }

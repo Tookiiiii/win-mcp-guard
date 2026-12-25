@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import posixpath
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -49,7 +51,11 @@ class GuardRuntime:
     ):
         self.config = config
         state_dir = config.resolve_local_path(config.oauth.state_dir)
-        self.policy = PolicyEngine(config.policy, state_dir=state_dir)
+        self.policy = PolicyEngine(
+            config.policy,
+            state_dir=state_dir,
+            guard_port=config.server.listen_port,
+        )
         self.redactor = SecretRedactor(config.redactor, base_dir=config.base_dir)
         log_path = config.resolve_local_path(config.audit.log_path) if config.audit.log_path else None
         self.event_bus = event_bus or EventBus(
@@ -80,6 +86,7 @@ class GuardRuntime:
         # Ephemeral high-entropy token for localhost-only desktop console authentication
         self.local_ui_token = secrets.token_urlsafe(32)
         self.redactor.add_exact_secret(self.local_ui_token)
+        self._console_exchange_codes: dict[str, float] = {}
 
         self._lock = threading.RLock()
         self._kill_switch = False
@@ -93,6 +100,31 @@ class GuardRuntime:
             event_bus=self.event_bus,
             on_status_change=self._notify_status,
         )
+
+    def issue_console_exchange_code(self, ttl_s: float = 15.0) -> str:
+        """Issue a short-lived one-time code for launching Edge/Chrome --app without exposing local_ui_token on CLI."""
+        now = time.monotonic()
+        code = secrets.token_urlsafe(24)
+        with self._lock:
+            for k, exp in list(self._console_exchange_codes.items()):
+                if exp <= now:
+                    self._console_exchange_codes.pop(k, None)
+            if len(self._console_exchange_codes) > 32:
+                self._console_exchange_codes.clear()
+            self._console_exchange_codes[code] = now + max(3.0, float(ttl_s))
+        return code
+
+    def consume_console_exchange_code(self, code: str) -> bool:
+        clean = str(code or "").strip()
+        if not clean:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            for k, exp in list(self._console_exchange_codes.items()):
+                if exp <= now:
+                    self._console_exchange_codes.pop(k, None)
+            exp = self._console_exchange_codes.pop(clean, None)
+            return exp is not None and exp > now
 
     def tool_enabled(self, name: str) -> bool:
         if self.tool_controls.proxy and name not in NATIVE_NAMES:
@@ -224,7 +256,17 @@ def _filter_forward_request_headers(request: Request) -> dict[str, str]:
     headers: dict[str, str] = {}
     for k, v in request.headers.items():
         lk = k.lower()
-        if lk in _HOP_BY_HOP_HEADERS:
+        if lk in _HOP_BY_HOP_HEADERS or lk == "x-guard-local-token":
+            continue
+        if lk == "cookie":
+            # Never leak WinMCP Guard's local console admin cookie to upstream MCP servers
+            kept = [
+                part.strip()
+                for part in v.split(";")
+                if part.strip() and not part.strip().lower().startswith("wmg_console_session=")
+            ]
+            if kept:
+                headers[k] = "; ".join(kept)
             continue
         headers[k] = v
     # Tell httpx we accept uncompressed or standard encoding; httpx handles decoding
@@ -426,6 +468,15 @@ def create_app(
                 status_code=resp.status_code,
                 headers=_filter_response_headers(resp.headers),
                 media_type=resp.headers.get("content-type"),
+            )
+        if not (200 <= resp.status_code < 300):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "error": "upstream_auth_probe_failed",
+                    "upstream_status": resp.status_code,
+                },
             )
         return None
 
@@ -688,10 +739,18 @@ def create_app(
 
         raw_body = await request.body()
         try:
-            parsed = json.loads(raw_body.decode("utf-8"))
+            parsed = json.loads(raw_body.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return await forward_mcp_and_scrub(
-                request, raw_body, is_tools_list=False, tool_label="mcp_raw"
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32700,
+                        "message": "Parse error: invalid UTF-8 JSON body",
+                    },
+                },
             )
 
         # Single JSON-RPC object (99.9% of MCP StreamableHTTP requests)
@@ -797,6 +856,22 @@ def create_app(
             return JSONResponse(
                 status_code=503,
                 content={"ok": False, "error": "kill_switch_active", "detail": runtime.kill_reason},
+            )
+
+        norm_path = posixpath.normpath("/" + full_path.replace("\\", "/"))
+        # Never forward local-console routes (e.g. OPTIONS /api/local/*) to upstream
+        if norm_path == "/ui" or norm_path.startswith("/ui/") or norm_path.startswith("/api/local/"):
+            return JSONResponse(
+                status_code=405,
+                content={"ok": False, "error": "local_route_not_proxied"},
+            )
+        # Reject non-canonical /mcp aliases (e.g. POST /./mcp, /a/../mcp, /mcp/) so policy cannot be bypassed
+        if (norm_path == "/mcp" or norm_path.startswith("/mcp/")) and not (
+            full_path == "mcp" and request.method.upper() == "GET"
+        ):
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": "invalid_mcp_path", "detail": "Use canonical /mcp endpoint."},
             )
 
         target_path = f"/{full_path}"

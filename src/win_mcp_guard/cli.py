@@ -145,9 +145,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     runtime = GuardRuntime(cfg)
     supervisor = ProcessSupervisor(runtime)
+
+    def _handle_kill_switch_toggle(engage: bool, reason: str) -> None:
+        if engage:
+            supervisor.emergency_kill(reason)
+        else:
+            supervisor.resume_after_kill()
+
     app = create_guard_app(
         runtime,
         get_public_mcp_url=(lambda: (supervisor.active_public_url + "/mcp") if supervisor.active_public_url else ""),
+        on_kill_switch_toggle=_handle_kill_switch_toggle,
         on_reconnect_tunnel=(
             (lambda: supervisor.reconnect_tunnel(reason="控制台手动重连隧道"))
             if supervisor.manages_tunnel

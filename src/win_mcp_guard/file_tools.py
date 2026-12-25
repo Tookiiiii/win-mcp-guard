@@ -29,6 +29,7 @@ from .shell_pool import _kill_pid_tree
 from .tool_types import (
     CURRENT_SESSION_WORKSPACE,
     ToolOutput,
+    _clean_subprocess_env,
     _encode_image_for_llm,
     _hidden_subprocess_kwargs,
 )
@@ -601,10 +602,10 @@ def _apply_unified_diff_single(original_lines: list[str], hunks: list[list[str]]
         if not m:
             raise ValueError(f"Invalid hunk header: {hunk[0]}")
         old_start = int(m.group(1))
-        idx = max(0, old_start - 1 + offset)
-
         entries = _parse_hunk_entries(hunk)
         expected_old = [content for tag, content, _ in entries if tag in {" ", "-"}]
+        # Pure-insertion hunk (e.g. `@@ -2,0 +3,1 @@`) inserts AFTER line `old_start` (0 -> beginning).
+        idx = max(0, (old_start if not expected_old else old_start - 1) + offset)
 
         match_pos = None
         if expected_old:
@@ -997,8 +998,10 @@ class FileToolsMixin:
             tolerant_modes: list[str] = []
 
             for item in edits:
-                old_text = str(item.get("old_text") if "old_text" in item else item.get("old") or "")
-                new_text = str(item.get("new_text") if "new_text" in item else item.get("new") or "")
+                raw_old = item["old_text"] if "old_text" in item else item.get("old")
+                raw_new = item["new_text"] if "new_text" in item else item.get("new")
+                old_text = "" if raw_old is None else str(raw_old)
+                new_text = "" if raw_new is None else str(raw_new)
                 replace_all = bool(item.get("replace_all", False))
                 if not old_text:
                     return ToolOutput({"ok": False, "error": "old_text cannot be empty"}, is_error=True)
@@ -1220,9 +1223,27 @@ class FileToolsMixin:
         with _acquire_path_locks([lexical]):
             if not os.path.lexists(lexical):
                 return ToolOutput({"ok": False, "error": f"Path not found: {lexical}"}, is_error=True)
+            is_junc = False
+            junc_fn = getattr(lexical, "is_junction", None)
+            if callable(junc_fn):
+                with contextlib.suppress(OSError):
+                    is_junc = bool(junc_fn())
+            elif sys.platform == "win32":
+                with contextlib.suppress(OSError):
+                    st_l = os.lstat(lexical)
+                    attrs = getattr(st_l, "st_file_attributes", 0)
+                    is_junc = bool(
+                        (attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+                        and stat.S_ISDIR(st_l.st_mode)
+                    )
+
             if lexical.is_symlink():
                 lexical.unlink()
                 kind = "symlink"
+            elif is_junc:
+                # Safely remove the NTFS junction reparse point itself without traversing or deleting target contents
+                os.rmdir(lexical)
+                kind = "junction"
             elif lexical.is_dir():
                 if recursive:
                     shutil.rmtree(lexical)
@@ -1586,31 +1607,48 @@ class FileToolsMixin:
         icfg = self._tcfg.image
         want_original = bool(args.get("original", False))
         file_size = path.stat().st_size
-        mime, _ = mimetypes.guess_type(str(path))
-        if not mime or not mime.startswith("image/"):
-            mime = "image/png"
-
-        if want_original:
-            raw = path.read_bytes()
-            if len(raw) > 15_000_000:
-                raw, mime = _encode_image_for_llm(raw, max_side=1920, fmt="png", quality=icfg.quality)
+        max_image_bytes = 25 * 1024 * 1024  # 25 MB hard cap prevents OOM on non-image or huge files
+        if file_size > max_image_bytes:
             return ToolOutput(
-                data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw), "original": True},
-                images=[(raw, mime)],
+                {"ok": False, "error": f"Image file too large ({file_size} bytes > {max_image_bytes} limit)"},
+                is_error=True,
             )
 
+        # Always verify the file is a genuine decodable image via PIL so non-image text/secret
+        # files can NEVER bypass SecretRedactor as raw base64 image blocks!
         try:
             from PIL import Image
 
             with Image.open(path) as img:
+                img.load()
                 fmt_upper = (img.format or "").upper()
+                mime_map = {
+                    "PNG": "image/png",
+                    "JPEG": "image/jpeg",
+                    "JPG": "image/jpeg",
+                    "WEBP": "image/webp",
+                    "GIF": "image/gif",
+                    "BMP": "image/bmp",
+                    "TIFF": "image/tiff",
+                    "ICO": "image/x-icon",
+                }
+                if want_original:
+                    if file_size <= 15_000_000 and fmt_upper in {"PNG", "JPEG", "JPG", "WEBP", "GIF"}:
+                        raw = path.read_bytes()
+                        mime = mime_map[fmt_upper]
+                    else:
+                        raw, mime = _encode_image_for_llm(img, max_side=1920, fmt="png", quality=icfg.quality)
+                    return ToolOutput(
+                        data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw), "original": True},
+                        images=[(raw, mime)],
+                    )
+
                 if (
                     file_size <= icfg.passthrough_max_bytes
                     and max(img.size) <= icfg.max_side
-                    and fmt_upper in {"PNG", "JPEG", "WEBP"}
+                    and fmt_upper in {"PNG", "JPEG", "JPG", "WEBP"}
                 ):
                     raw = path.read_bytes()
-                    mime_map = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
                     mime = mime_map[fmt_upper]
                 else:
                     raw, mime = _encode_image_for_llm(
@@ -1620,7 +1658,16 @@ class FileToolsMixin:
                         quality=icfg.quality,
                     )
         except Exception:
-            raw = path.read_bytes()
+            return ToolOutput(
+                {
+                    "ok": False,
+                    "error": (
+                        f"File is not a valid image ({path.name}); "
+                        "image_view only accepts decodable image files (use file_read for text/code)."
+                    ),
+                },
+                is_error=True,
+            )
 
         return ToolOutput(
             data={"ok": True, "path": str(path), "mime_type": mime, "bytes": len(raw)},
@@ -1640,6 +1687,7 @@ class FileToolsMixin:
             proc = subprocess.run(
                 [git_bin, *git_args],
                 cwd=str(cwd),
+                env=_clean_subprocess_env(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1669,6 +1717,19 @@ class FileToolsMixin:
                 "snapshot_sha": None,
                 "untracked_files": untracked[:30],
                 "note": "Repository has no commits yet; commit once to enable git stash checkpoints.",
+            })
+
+        if getattr(self._policy, "mode", None) == "strict_readonly":
+            return ToolOutput({
+                "ok": True,
+                "cwd": str(cwd),
+                "branch": branch,
+                "head": head_sha,
+                "has_tracked_changes": bool([ln for ln in status_short.splitlines() if not ln.startswith("?? ")]),
+                "snapshot_sha": head_sha,
+                "untracked_count": len(untracked),
+                "readonly_mode": True,
+                "note": "strict_readonly mode skipped writing a git stash object to .git/objects; recorded HEAD SHA only.",
             })
 
         msg = f"win-mcp-guard checkpoint{': ' + label if label else ''}"
