@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.5 (2026-12-29)
+
+### 公网隧道智能诊断、双路代理容错与告别「127.0.0.1 误导」
+
+- **彻底告别未就绪时静默显示 `http://127.0.0.1:8765/mcp`（`console_api.py` / `console_ui.py` / `mcp_server.py`）**：
+  - `guard` 状态快照新增结构化 `tunnel` 字段（`managed` / `mode` / `state` / `ready` / `error_code` / `headline` / `hint` / `detail` / `route`）以及 `public_mcp_url` / `has_public_url`；
+  - 控制台顶部新增醒目 **隧道诊断横幅（`#tunnelBanner`）**，「接入与指令」地址栏在公网隧道尚未就绪时不再用 `http://127.0.0.1:8765/mcp` 冒充公网接入地址，改为明确提示「正在申请公网地址」或展示具体故障原因、排查建议与日志摘要，并在点击「复制地址」时自动拦截并跳转引导处理。
+- **`cloudflared` 失败原因中文精准诊断 + 消除看门狗每 60 秒重复告警（`supervisor.py`）**：
+  - 新增 `diagnose_cloudflared_log()`，启动失败或进程异常退出时直接提取 `logs/cloudflared.err.log` 有效错误行，精准区分 **Cloudflare 临时隧道限流（`Error 1015 / 429 Too Many Requests`）**、网络/代理握手异常、配置凭据错误与缺失二进制，并同步推送到桌面控制台与活动流；
+  - 启动失败且子进程已退出时立即清理死进程句柄并推进日志偏移，修复看门狗在启动失败后仍每 60 秒误报“网络抖动或断链，已保持当前地址”的问题。
+- **Quick Tunnel 直连 ↔ Windows 系统代理双路自动重试（`supervisor.py`）**：
+  - 复用 `updater.detect_system_proxy_url()`；Quick Tunnel 首选出口在短时间内因 `429/1015` 限流或网络异常退出时，自动切换备用出口（无代理环境自动尝试 Windows 系统代理并注入 `NO_PROXY=127.0.0.1,localhost,::1`；已有环境变量代理则自动剥离代理尝试直连），显著提升校园网/共享节点场景下的开箱连通率。
+- **补全 `cloudflared.exe` 安装后路径发现（`supervisor.py` / `scripts/Install-WinMCPGuard.ps1`）**：
+  - `_find_cloudflared()` 与安装脚本同步补齐 `%LOCALAPPDATA%\Microsoft\WinGet\Links`、`%LOCALAPPDATA%\Microsoft\WinGet\Packages\Cloudflare.cloudflared*`、`scoop\shims` 及 `chocolatey\bin`，刚用 `winget` 装完无需重启电脑即可立即识别；安装结尾若仍缺失 `cloudflared` 给出醒目黄色安装提示。
+
 ## v0.9.4 (2026-12-25)
 
 ### Windows 运行时大坑清零、零损耗安全加固与稳定性闭环

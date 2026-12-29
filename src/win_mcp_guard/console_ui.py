@@ -815,6 +815,106 @@ _CONSOLE_HTML = r"""<!doctype html>
       word-break: break-word;
     }
 
+    /* ---------- Tunnel Status Alert Banner ---------- */
+
+    .tunnel-banner {
+      display: none;
+      padding: 0 24px 8px;
+    }
+
+    .tunnel-banner.open {
+      display: block;
+    }
+
+    .tunnel-banner-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding: 12px 18px;
+      border-radius: 18px;
+      background: var(--status-danger-soft);
+      border: 1px solid var(--status-danger);
+    }
+
+    .tunnel-banner.is-warn .tunnel-banner-inner {
+      background: var(--status-warn-soft);
+      border-color: var(--status-warn);
+    }
+
+    .tunnel-banner-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .tunnel-banner-title {
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .tunnel-banner-sub {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      margin-top: 3px;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+
+    .tunnel-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .kv-value.is-starting {
+      color: var(--status-warn);
+    }
+
+    .kv-value.is-error {
+      color: var(--status-danger);
+      font-weight: 600;
+    }
+
+    .tunnel-inline-alert {
+      margin-top: 10px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--status-danger-soft);
+      border: 1px solid var(--status-danger);
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      color: var(--text-primary);
+    }
+
+    .tunnel-inline-alert.is-warn {
+      background: var(--status-warn-soft);
+      border-color: var(--status-warn);
+    }
+
+    .tunnel-inline-alert-title {
+      font-weight: 600;
+      margin-bottom: 3px;
+    }
+
+    .tunnel-inline-alert-hint {
+      color: var(--text-secondary);
+      word-break: break-word;
+    }
+
+    .tunnel-inline-alert-raw {
+      margin-top: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      word-break: break-all;
+    }
+
     /* ---------- Auto-Update Banner ---------- */
 
     .update-banner {
@@ -2338,6 +2438,19 @@ _CONSOLE_HTML = r"""<!doctype html>
         </div>
       </div>
 
+      <div class="tunnel-banner" id="tunnelBanner" role="alert">
+        <div class="tunnel-banner-inner">
+          <div class="tunnel-banner-copy">
+            <div class="tunnel-banner-title" id="tunnelBannerTitle">公网隧道未就绪</div>
+            <div class="tunnel-banner-sub" id="tunnelBannerSub"></div>
+          </div>
+          <div class="tunnel-banner-actions">
+            <button class="ghost-action" id="tunnelBannerActivityBtn" type="button">查看日志</button>
+            <button class="btn-secondary" id="tunnelBannerReconnectBtn" type="button">重连隧道</button>
+          </div>
+        </div>
+      </div>
+
       <div class="update-banner" id="updateBanner" role="status">
         <div class="update-banner-inner">
           <div class="update-banner-copy">
@@ -2626,6 +2739,11 @@ _CONSOLE_HTML = r"""<!doctype html>
                   <button class="btn-secondary" id="connectCopyMcpBtn" type="button">复制地址</button>
                 </div>
               </div>
+              <div class="tunnel-inline-alert" id="connectTunnelAlert" style="display:none;">
+                <div class="tunnel-inline-alert-title" id="connectTunnelAlertTitle"></div>
+                <div class="tunnel-inline-alert-hint" id="connectTunnelAlertHint"></div>
+                <div class="tunnel-inline-alert-raw" id="connectTunnelAlertRaw"></div>
+              </div>
               <div class="kv-row">
                 <div>
                   <div class="kv-label">OAuth 管理员 PIN（按需复制，不在界面明文常驻）</div>
@@ -2880,6 +2998,9 @@ _CONSOLE_HTML = r"""<!doctype html>
             try {
               const text = await readText();
               if (attempt !== latest) return;
+              if (text && typeof text === "object" && text.error) {
+                return copyFeedback(button, false, text.error);
+              }
               if (!text) return copyFeedback(button, false, "没有可复制的内容");
               await copyText(text);
               if (attempt === latest) copyFeedback(button, true, "已复制" + label);
@@ -2974,9 +3095,20 @@ _CONSOLE_HTML = r"""<!doctype html>
         $("sidebarModeLabel").textContent = g.is_killed ? "已紧急熔断" : (state.control.ai_paused ? "已暂停 AI" : modeName);
         $("accessModeExplain").textContent = MODE_DESCRIPTIONS[g.policy_mode] || "";
 
+        const tun = g.tunnel || null;
+        const tunnelManaged = !!(tun && tun.managed);
+        const tunnelState = tun ? tun.state : "disabled";
+        const tunnelReady = !tunnelManaged || !!tun.ready;
+
         const dot = $("topbarDot");
         const avatar = $("guardAvatar");
-        dot.className = "status-dot " + (g.is_killed ? "killed" : ((g.pending_approvals.length || state.control.ai_paused) ? "pending" : "active"));
+        dot.className = "status-dot " + (
+          g.is_killed
+            ? "killed"
+            : ((g.pending_approvals.length || state.control.ai_paused || (tunnelManaged && (tunnelState === "error" || tunnelState === "degraded")))
+                ? "pending"
+                : "active")
+        );
         avatar.classList.toggle("killed", !!g.is_killed);
 
         if (g.is_killed) {
@@ -2985,6 +3117,10 @@ _CONSOLE_HTML = r"""<!doctype html>
           $("topbarStatus").textContent = "已暂停 AI 执行工具，等待你恢复";
         } else if (g.pending_approvals.length > 0) {
           $("topbarStatus").textContent = "等待人工确认（" + g.pending_approvals.length + " 项高危操作）";
+        } else if (tunnelManaged && tunnelState === "error") {
+          $("topbarStatus").textContent = "公网隧道未就绪 · 请查看上方诊断提示";
+        } else if (tunnelManaged && tunnelState === "starting") {
+          $("topbarStatus").textContent = "正在连接 Cloudflare 公网隧道...";
         } else {
           $("topbarStatus").textContent = modeName + " · " + g.tool_count + " 项内置工具就绪";
         }
@@ -3014,7 +3150,51 @@ _CONSOLE_HTML = r"""<!doctype html>
         selectSegment($("idleModeSegment"), "mode", g.policy_mode);
         selectSegment($("accessModeSegment"), "mode", g.policy_mode);
 
-        $("connectMcpUrl").textContent = g.mcp_url || g.listen;
+        const mcpUrlEl = $("connectMcpUrl");
+        const tunnelBanner = $("tunnelBanner");
+        const connectAlert = $("connectTunnelAlert");
+        const showTunnelBanner = !g.is_killed && tunnelManaged && (tunnelState === "error" || tunnelState === "degraded");
+        if (tunnelBanner) {
+          tunnelBanner.classList.toggle("is-warn", tunnelState === "degraded");
+          setBannerVisible(tunnelBanner, showTunnelBanner);
+          if (showTunnelBanner) {
+            $("tunnelBannerTitle").textContent =
+              (tunnelState === "degraded" ? "公网隧道波动：" : "公网隧道未就绪：") + (tun.headline || "连接异常");
+            $("tunnelBannerSub").textContent = tun.hint || tun.detail || "请检查网络/代理或点击「重连隧道」。";
+            const bannerReBtn = $("tunnelBannerReconnectBtn");
+            if (bannerReBtn) bannerReBtn.style.display = g.can_reconnect_tunnel ? "inline-flex" : "none";
+          }
+        }
+
+        if (mcpUrlEl) {
+          mcpUrlEl.classList.remove("is-starting", "is-error");
+          if (tunnelManaged && !tunnelReady) {
+            if (tunnelState === "starting") {
+              mcpUrlEl.textContent = "正在申请 Cloudflare 公网 HTTPS 地址，请稍候几秒...";
+              mcpUrlEl.classList.add("is-starting");
+            } else {
+              mcpUrlEl.textContent = "公网隧道未就绪（切勿把 127.0.0.1 填入 Gemini，请先看下方提示）";
+              mcpUrlEl.classList.add("is-error");
+            }
+          } else {
+            mcpUrlEl.textContent = g.public_mcp_url || g.mcp_url || g.listen;
+          }
+        }
+
+        if (connectAlert) {
+          const showInlineAlert = tunnelManaged && (tunnelState === "error" || tunnelState === "degraded");
+          connectAlert.style.display = showInlineAlert ? "block" : "none";
+          connectAlert.classList.toggle("is-warn", tunnelState === "degraded");
+          if (showInlineAlert) {
+            $("connectTunnelAlertTitle").textContent = tun.headline || "公网隧道未就绪";
+            $("connectTunnelAlertHint").textContent = tun.hint || "请切换网络/代理后点击「重连隧道」。";
+            const rawEl = $("connectTunnelAlertRaw");
+            const rawText = [tun.detail, tun.err_log ? ("日志文件: " + tun.err_log) : ""].filter(Boolean).join(" | ");
+            rawEl.textContent = rawText;
+            rawEl.style.display = rawText ? "block" : "none";
+          }
+        }
+
         const reconnectTunnelBtn = $("connectReconnectTunnelBtn");
         if (reconnectTunnelBtn) {
           reconnectTunnelBtn.style.display = g.can_reconnect_tunnel ? "inline-flex" : "none";
@@ -3889,25 +4069,52 @@ _CONSOLE_HTML = r"""<!doctype html>
         }
       });
 
-      bindCopy(["quickCopyMcpBtn", "connectCopyMcpBtn"], " MCP 地址", () => state.guard?.mcp_url);
-      const reconnectTunnelBtnEl = $("connectReconnectTunnelBtn");
-      if (reconnectTunnelBtnEl) {
-        reconnectTunnelBtnEl.addEventListener("click", async () => {
-          reconnectTunnelBtnEl.disabled = true;
-          const prevLabel = reconnectTunnelBtnEl.textContent;
-          reconnectTunnelBtnEl.textContent = "重连中...";
-          try {
-            const res = await api("/api/local/tunnel/reconnect", { method: "POST", body: "{}" });
-            if (res.guard) state.guard = res.guard;
-            renderGuardChrome();
-            toast(res.ok ? ("隧道已重连：" + (res.mcp_url || state.guard?.mcp_url || "")) : (res.detail || "隧道重连未就绪，请稍候查看日志"));
-          } catch (err) {
-            toast(err.message);
-          } finally {
-            reconnectTunnelBtnEl.disabled = false;
-            reconnectTunnelBtnEl.textContent = prevLabel;
+      bindCopy(["quickCopyMcpBtn", "connectCopyMcpBtn"], " MCP 地址", () => {
+        const g = state.guard;
+        const tun = g && g.tunnel;
+        if (tun && tun.managed && !tun.ready) {
+          const reason = tun.state === "starting"
+            ? "公网隧道正在启动，请稍等几秒拿到 https 地址后再复制"
+            : ("公网隧道未就绪（" + (tun.headline || "连接失败") + "），不能用 127.0.0.1 接入 Gemini；请先按提示处理后点「重连隧道」");
+          setView("connect");
+          return { error: reason };
+        }
+        return g?.public_mcp_url || g?.mcp_url || "";
+      });
+
+      let reconnectingTunnel = false;
+      async function triggerReconnectTunnel() {
+        if (reconnectingTunnel) return;
+        reconnectingTunnel = true;
+        const btns = [$("connectReconnectTunnelBtn"), $("tunnelBannerReconnectBtn")].filter(Boolean);
+        for (const b of btns) {
+          b.disabled = true;
+          b.dataset.prevLabel = b.textContent;
+          b.textContent = "重连中...";
+        }
+        try {
+          const res = await api("/api/local/tunnel/reconnect", { method: "POST", body: "{}" });
+          if (res.guard) state.guard = res.guard;
+          renderGuardChrome();
+          toast(res.ok ? ("隧道已重连：" + (res.mcp_url || state.guard?.public_mcp_url || state.guard?.mcp_url || "")) : (res.detail || "隧道重连失败，请查看诊断提示"));
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          reconnectingTunnel = false;
+          for (const b of btns) {
+            b.disabled = false;
+            b.textContent = b.dataset.prevLabel || "重连隧道";
           }
-        });
+        }
+      }
+      if ($("connectReconnectTunnelBtn")) {
+        $("connectReconnectTunnelBtn").addEventListener("click", triggerReconnectTunnel);
+      }
+      if ($("tunnelBannerReconnectBtn")) {
+        $("tunnelBannerReconnectBtn").addEventListener("click", triggerReconnectTunnel);
+      }
+      if ($("tunnelBannerActivityBtn")) {
+        $("tunnelBannerActivityBtn").addEventListener("click", () => setView("activity"));
       }
 
       async function handleCheckUpdate() {
@@ -4150,7 +4357,7 @@ _CONSOLE_HTML = r"""<!doctype html>
       // Modal for structured new task
       const modal = $("newTaskModal");
       modal.toggleAttribute("data-discrete", canTransitionDisplay());
-      for (const banner of [$("pauseBanner"), $("approvalTray")]) {
+      for (const banner of [$("pauseBanner"), $("tunnelBanner"), $("approvalTray")]) {
         banner.toggleAttribute("data-discrete", modal.hasAttribute("data-discrete"));
       }
       let previousFocus;

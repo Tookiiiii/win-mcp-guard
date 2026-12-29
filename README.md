@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.9.4](https://img.shields.io/badge/Version-v0.9.4-06B6D4)](CHANGELOG.md)
+[![Version v0.9.5](https://img.shields.io/badge/Version-v0.9.5-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -357,7 +357,18 @@ python -m venv .venv
 </details>
 
 <details>
-<summary><b>3. 我电脑开着 Clash / 代理，切换 TUN 模式后隧道断了连不上怎么办？</b></summary>
+<summary><b>3. 控制台提示「公网隧道未就绪」/ 显示 <code>127.0.0.1</code> / 遇到 <code>Error 1015 (429)</code> 怎么办？</b></summary>
+
+这说明免域名临时隧道（Cloudflare Quick Tunnel）当前没有拿到公网 `https://xxxx.trycloudflare.com` 地址（**切勿把 `http://127.0.0.1:8765/mcp` 填进 Gemini，云端连不上你的本机回环地址**）。请按控制台顶部诊断横幅提示对应处理：
+1. **提示未检测到 `cloudflared.exe`**：在 PowerShell 运行 `winget install --id Cloudflare.cloudflared -e` 后，点控制台里的 **「重连隧道」** 即可（v0.9.5 起会自动探测 WinGet / Scoop / Chocolatey 路径，无需重启电脑）。
+2. **提示 `Error 1015 / 429 Too Many Requests`（最常见）**：Cloudflare 免费临时隧道接口会对共享出口 IP（如校园网、运营商大内网、热门机场节点）触发临时限流。v0.9.5 已支持**直连 ↔ Windows 系统代理自动双路重试**；若双路仍触发 1015：
+   - **不要连续狂点「重连隧道」**（连点会延长限流冷却）；
+   - **换一个干净出口 IP 立竿见影**：切换一个冷门代理节点、开关 TUN 或临时切手机热点，再点一次「重连隧道」；
+   - **一劳永逸**：按上方教程绑定自己的域名走 **Named Tunnel**，彻底绕开 `trycloudflare.com` 限流且永不换地址。
+</details>
+
+<details>
+<summary><b>4. 我电脑开着 Clash / 代理，切换 TUN 模式后隧道断了连不上怎么办？</b></summary>
 
 WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 - **自有固定域名（`named` 模式）**：检测到 `198.18.x.x` 假 IP 僵死或边沿断链会自动按指数退避无缝重连，URL 不变；
@@ -365,19 +376,19 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 </details>
 
 <details>
-<summary><b>4. 控制台关闭后还会偷偷占后台吗？</b></summary>
+<summary><b>5. 控制台关闭后还会偷偷占后台吗？</b></summary>
 
 **不会。** 默认开启「关窗自动停止服务」——直接关掉控制台窗口，2.5 秒后就会自动停掉本地服务、隧道和托盘（按 `F5` 刷新不会误杀）。如果你希望关窗后继续在后台挂着，点一下控制台左下角的切换开关改为「驻留托盘」即可。
 </details>
 
 <details>
-<summary><b>5. 怎么把某个项目文件夹临时放行给 AI 写入？</b></summary>
+<summary><b>6. 怎么把某个项目文件夹临时放行给 AI 写入？</b></summary>
 
 在 **白名单护栏** 模式下，你无需修改配置文件或重启服务：既可以在控制台 **「权限与目录」** 页直接选文件夹热授权，也可以等 AI 首次尝试写入弹出审批框时，一键点「本次会话允许写入该目录」。如果信任当前任务，直接在左下角切成 **⚡ 极速 Turbo** 模式更省心。
 </details>
 
 <details>
-<summary><b>6. 以后出了新版本怎么升级？需要重新配 config.local.yaml 吗？</b></summary>
+<summary><b>7. 以后出了新版本怎么升级？需要重新配 config.local.yaml 吗？</b></summary>
 
 **不需要重新配置！** v0.7.0 起内置了 **自动检测 + 一键热更新**：
 - 启动后会自动在后台检测 GitHub 最新版本（自动走 Windows 系统代理，不开 TUN 也能检测）；
@@ -386,7 +397,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 </details>
 
 <details>
-<summary><b>7. 支持作为前置防火墙代理其他 MCP 服务吗？</b></summary>
+<summary><b>8. 支持作为前置防火墙代理其他 MCP 服务吗？</b></summary>
 
 支持。在 `config.local.yaml` 中将 `server.mode` 改为 `"proxy"` 并填写 `server.upstream_url`，即可把 WinMCP Guard 的策略防火墙、桌面审批弹窗、Everything 搜索与出站脱敏盾挂载到任意其他 StreamableHTTP MCP 服务之前。
 </details>
@@ -398,6 +409,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v0.9.5**：公网隧道诊断与容错全面升级——控制台未拿到公网地址时不再静默显示/复制 `127.0.0.1`，改为显眼顶部横幅 + 地址栏诊断卡片精准透出 `Error 1015 / 429` 限流、缺失 `cloudflared` 与网络原因；补全 WinGet / Scoop / Chocolatey 路径自动发现；Quick Tunnel 撞限流或断连时自动在直连与 Windows 系统代理间双路重试，并修复启动失败后看门狗每 60 秒重复告警。
 - **v0.8.0**：Office / PDF 办公解析全线增强（Word 表格原序与合并单元格去重 + 零依赖回退、Excel 日期样式与公式回显、PPT 表格行列还原与演讲者备注、PDF 加密与扫描件检测）、新增 `安装WinMCPGuard.cmd` + `irm | iex` 真·一键安装与 `[office]` 极速办公档位、`tools_builtin.py` 无痛拆分为 7 个无循环依赖子模块、统一 `supervisor.py` 关停强杀兜底。
 - **v0.7.1**：修复稀疏 Excel 空白单元格列错位、修复重排 PPT 幻灯片读取顺序错误、加固受限 Windows 下 `ShellPool`/`PyKernel` 超时 `Popen.kill()` 兜底清理、消除防抖测试异步竞态。
 - **v0.7.0**：新增后台自动版本检测（自动穿透系统代理 + API 限流 302 降级）与原地一键热更新重启（支持 `git` 快进与 ZIP 源码双模式、跳过无变更依赖安装、100% 保留本地私有配置、启动失败自动回滚）。

@@ -15,6 +15,7 @@ import httpx
 
 from .proxy import GuardRuntime
 from .shell_pool import _kill_pid_tree
+from .updater import detect_system_proxy_url
 
 _QUICK_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _TUNNEL_HEALTHY_RE = re.compile(r"Registered tunnel connection", re.IGNORECASE)
@@ -26,6 +27,23 @@ _TUNNEL_DEAD_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"dial tcp [^:\s]+:7844:\s*i/o timeout", re.IGNORECASE), 1),
 )
 _TUNNEL_DEAD_THRESHOLD = 3
+_RATE_LIMIT_RE = re.compile(
+    r"(?:error\s+code:\s*1015|429\s+Too\s+Many\s+Requests|status_code=\"?429\b)",
+    re.IGNORECASE,
+)
+_NETWORK_ERR_RE = re.compile(
+    r"(?:no such host|i/o timeout|connection refused|connection reset|unexpected eof|\beof\b|"
+    r"tls handshake|proxyconnect|wsarecv|wsasend|no free edge addresses|unable to establish connection|"
+    r"context deadline exceeded|client\.timeout)",
+    re.IGNORECASE,
+)
+_CONFIG_ERR_RE = re.compile(
+    r"(?:config file|credentials|failed to parse|invalid tunnel|unauthorized|authentication|"
+    r"cannot determine default origin|no ingress rules)",
+    re.IGNORECASE,
+)
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_LOOPBACK_NO_PROXY = "127.0.0.1,localhost,::1"
 
 
 def _kill_process_tree(pid: int, proc: subprocess.Popen[Any] | None = None) -> None:
@@ -38,13 +56,174 @@ def _find_cloudflared(configured: str | None) -> str | None:
     found = shutil.which("cloudflared") or shutil.which("cloudflared.exe")
     if found:
         return found
-    for candidate in (
-        r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
-        r"C:\Program Files\cloudflared\cloudflared.exe",
-    ):
-        if Path(candidate).exists():
-            return candidate
+    candidates: list[Path] = [
+        Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe"),
+        Path(r"C:\Program Files\cloudflared\cloudflared.exe"),
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA") or ""
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Microsoft" / "WinGet" / "Links" / "cloudflared.exe")
+    user_profile = os.environ.get("USERPROFILE") or ""
+    if user_profile:
+        candidates.append(Path(user_profile) / "scoop" / "shims" / "cloudflared.exe")
+        candidates.append(Path(user_profile) / "scoop" / "apps" / "cloudflared" / "current" / "cloudflared.exe")
+    program_data = os.environ.get("ProgramData") or ""
+    if program_data:
+        candidates.append(Path(program_data) / "chocolatey" / "bin" / "cloudflared.exe")
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+
+    # Bounded fallback inside WinGet Packages (when PATH / Links shim hasn't refreshed after winget install)
+    if local_app_data:
+        wg_pkgs = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+        try:
+            if wg_pkgs.is_dir():
+                for pkg_dir in sorted(wg_pkgs.glob("Cloudflare.cloudflared*"), reverse=True):
+                    for exe in pkg_dir.rglob("cloudflared.exe"):
+                        if exe.is_file():
+                            return str(exe)
+        except OSError:
+            pass
     return None
+
+
+def _extract_meaningful_error_line(err_text: str) -> str:
+    """Return the most informative non-boilerplate error line from cloudflared.err.log."""
+    lines = [ln.strip() for ln in str(err_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    # Prefer lines carrying explicit ERR/FTL/error/failed/status_code markers from the tail
+    for ln in reversed(lines):
+        if "Thank you for trying Cloudflare Tunnel" in ln:
+            continue
+        if any(tok in ln for tok in ("ERR ", "FTL ", "error code:", "429", "failed to", "error=")):
+            return ln[:220]
+    for ln in reversed(lines):
+        if "Thank you for trying Cloudflare Tunnel" in ln or "Requesting new quick Tunnel" in ln:
+            continue
+        return ln[:220]
+    return lines[-1][:220]
+
+
+def diagnose_cloudflared_log(
+    err_text: str,
+    *,
+    mode: str = "quick",
+    returncode: int | None = None,
+    tried_dual_route: bool = False,
+) -> dict[str, str]:
+    """Classify cloudflared failure logs into actionable Chinese headline + guidance + raw detail."""
+    raw = str(err_text or "")
+    detail = _extract_meaningful_error_line(raw)
+    if _RATE_LIMIT_RE.search(raw):
+        route_note = "（已自动尝试直连与系统代理双路出口，均触发限流）" if tried_dual_route else ""
+        return {
+            "code": "rate_limited",
+            "headline": "Cloudflare 临时隧道触发限流（Error 1015 / 429）",
+            "hint": (
+                f"当前出口 IP（常见于校园网/运营商共享 IP 或热门代理节点）被 trycloudflare.com 临时限流{route_note}。"
+                "请勿连续狂点重连（会延长冷却）；建议切换冷门代理节点、开关 TUN 或换手机热点后再点「重连隧道」；"
+                "长期使用推荐配置自有域名（Named Tunnel）彻底告别限流。"
+            ),
+            "detail": detail or "status_code=429 Too Many Requests (error code: 1015)",
+        }
+    if _CONFIG_ERR_RE.search(raw):
+        return {
+            "code": "config_error",
+            "headline": "Cloudflare 隧道配置或凭据异常",
+            "hint": "请检查 cloudflared 配置文件（或 ~/.cloudflared/config.yml 冲突）及本地凭据路径，修正后点击「重连隧道」。",
+            "detail": detail or f"cloudflared exited with code={returncode}",
+        }
+    if _NETWORK_ERR_RE.search(raw):
+        route_note = "（直连与系统代理均未接通）" if tried_dual_route else ""
+        return {
+            "code": "dns_or_network",
+            "headline": "无法连接 Cloudflare 隧道服务（网络或代理异常）",
+            "hint": (
+                f"连接 Cloudflare 边缘节点或临时隧道接口失败{route_note}。"
+                "请检查网络连接、切换代理节点或开关 TUN 模式后再点击「重连隧道」。"
+            ),
+            "detail": detail or f"cloudflared network error (code={returncode})",
+        }
+    if returncode is not None:
+        return {
+            "code": "exited",
+            "headline": f"cloudflared 启动后立即退出（code={returncode}）",
+            "hint": "请检查网络/代理设置并查看 logs/cloudflared.err.log，调整后点击「重连隧道」。",
+            "detail": detail or f"cloudflared exited unexpectedly (code={returncode})",
+        }
+    return {
+        "code": "timeout",
+        "headline": "等待 Cloudflare 隧道分配公网地址超时",
+        "hint": (
+            "cloudflared 进程仍在运行但长时间未拿到公网地址，通常为网络握手缓慢或被拦截。"
+            "建议切换代理节点或开关 TUN 后点击「重连隧道」。"
+            if mode == "quick"
+            else "Named Tunnel 长时间未注册到 Cloudflare 边缘节点，请检查网络/代理或隧道凭据后点击「重连隧道」。"
+        ),
+        "detail": detail or "readiness pattern not seen within startup window",
+    }
+
+
+def _env_has_proxy(env: dict[str, str]) -> bool:
+    return any((env.get(k) or "").strip() for k in _PROXY_ENV_KEYS)
+
+
+def _merge_no_proxy(existing: str | None) -> str:
+    parts = [p.strip() for p in str(existing or "").split(",") if p.strip()]
+    for item in ("127.0.0.1", "localhost", "::1"):
+        if item not in parts:
+            parts.append(item)
+    return ",".join(parts)
+
+
+def _build_tunnel_launch_attempts(
+    mode: str,
+    *,
+    base_env: dict[str, str] | None = None,
+    system_proxy: str | None = None,
+) -> list[tuple[str, dict[str, str]]]:
+    """Return ordered (route_label, env) attempts for launching cloudflared.
+
+    For Quick Tunnels, if the primary route fails rapidly (e.g., 429/1015 on shared IP or
+    direct ISP TLS reset), automatically provide the alternate route (Windows system proxy
+    vs direct without proxy) while keeping loopback excluded via NO_PROXY.
+    """
+    env0 = dict(os.environ if base_env is None else base_env)
+    has_env_proxy = _env_has_proxy(env0)
+    if has_env_proxy:
+        env0["NO_PROXY"] = _merge_no_proxy(env0.get("NO_PROXY") or env0.get("no_proxy"))
+        env0["no_proxy"] = env0["NO_PROXY"]
+        attempts: list[tuple[str, dict[str, str]]] = [("env_proxy", env0)]
+    else:
+        attempts = [("direct", env0)]
+
+    if mode != "quick":
+        return attempts
+
+    if has_env_proxy:
+        direct_env = dict(env0)
+        for k in _PROXY_ENV_KEYS:
+            direct_env.pop(k, None)
+        attempts.append(("direct_no_proxy", direct_env))
+    else:
+        proxy_url = system_proxy if system_proxy is not None else detect_system_proxy_url()
+        if proxy_url:
+            proxy_env = dict(env0)
+            proxy_env["HTTP_PROXY"] = proxy_url
+            proxy_env["HTTPS_PROXY"] = proxy_url
+            proxy_env["http_proxy"] = proxy_url
+            proxy_env["https_proxy"] = proxy_url
+            proxy_env["NO_PROXY"] = _merge_no_proxy(proxy_env.get("NO_PROXY") or proxy_env.get("no_proxy"))
+            proxy_env["no_proxy"] = proxy_env["NO_PROXY"]
+            attempts.append(("system_proxy", proxy_env))
+
+    return attempts
 
 
 class ProcessSupervisor:
@@ -74,6 +253,18 @@ class ProcessSupervisor:
         self._reconnect_backoff_s: float = 5.0
         self._next_reconnect_mono: float = 0.0
         self._tunnel_reconnect_count: int = 0
+        self._tunnel_state: str = (
+            "starting" if self.manages_tunnel else "disabled"
+        )
+        self._tunnel_error_code: str = ""
+        self._tunnel_headline: str = (
+            "正在连接 Cloudflare 公网隧道..." if self.manages_tunnel else ""
+        )
+        self._tunnel_hint: str = ""
+        self._tunnel_detail: str = ""
+        self._tunnel_route: str = ""
+        # Attach back-reference so console_api can read live tunnel diagnostics without changing call signatures
+        self._runtime.supervisor = self  # type: ignore[attr-defined]
 
     @property
     def manages_tunnel(self) -> bool:
@@ -93,6 +284,52 @@ class ProcessSupervisor:
     def active_public_url(self) -> str | None:
         with self._lock:
             return self._active_tunnel_url
+
+    def _set_tunnel_status(
+        self,
+        *,
+        state: str,
+        error_code: str = "",
+        headline: str = "",
+        hint: str = "",
+        detail: str = "",
+        route: str | None = None,
+        clear_public_url: bool = False,
+        notify: bool = True,
+    ) -> None:
+        with self._lock:
+            self._tunnel_state = state
+            self._tunnel_error_code = error_code
+            self._tunnel_headline = headline
+            self._tunnel_hint = hint
+            self._tunnel_detail = detail
+            if route is not None:
+                self._tunnel_route = route
+            if clear_public_url:
+                self._active_tunnel_url = None
+        if notify:
+            self._runtime._notify_status()
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            pub = self._active_tunnel_url
+            mode = self._effective_tunnel_mode() if self.manages_tunnel else self._tun_cfg.mode
+            ready = bool(pub) and self._tunnel_state == "online"
+            return {
+                "managed": self.manages_tunnel,
+                "mode": mode,
+                "state": self._tunnel_state,
+                "ready": ready,
+                "public_url": pub,
+                "mcp_url": (pub.rstrip("/") + "/mcp") if pub else None,
+                "error_code": self._tunnel_error_code,
+                "headline": self._tunnel_headline,
+                "hint": self._tunnel_hint,
+                "detail": self._tunnel_detail,
+                "route": self._tunnel_route,
+                "err_log": str(self._tunnel_err_log_path()),
+                "reconnect_count": self._tunnel_reconnect_count,
+            }
 
     def _close_cf_logs(self) -> None:
         for h in self._cf_log_handles:
@@ -210,13 +447,48 @@ class ProcessSupervisor:
                 # Never silently restart a Quick Tunnel: restarting rotates the random
                 # *.trycloudflare.com URL and immediately breaks the bound Gemini client!
                 self._dead_score = 0
+                proc_exited = False
+                exit_rc: int | None = None
+                with self._lock:
+                    if self._cf_proc is not None and self._cf_proc.poll() is not None:
+                        proc_exited = True
+                        exit_rc = self._cf_proc.returncode
+                err_text = ""
+                err_path = self._tunnel_err_log_path()
+                if proc_exited and err_path.exists():
+                    try:
+                        err_text = err_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        err_text = ""
+                if proc_exited:
+                    diag = diagnose_cloudflared_log(err_text, mode="quick", returncode=exit_rc)
+                    # Clear dead process handle so watchdog does not keep re-alerting every 60s
+                    self.stop_cloudflared()
+                    self._set_tunnel_status(
+                        state="error",
+                        error_code=diag["code"],
+                        headline=diag["headline"],
+                        hint=diag["hint"],
+                        detail=diag["detail"],
+                        clear_public_url=True,
+                    )
+                    detail_msg = diag["detail"] or reason[:180]
+                else:
+                    self._set_tunnel_status(
+                        state="degraded",
+                        error_code="dead_link",
+                        headline="临时隧道（Quick Tunnel）出现网络抖动或断链",
+                        hint="为防止自动换域名导致 Gemini 失联，已保持当前地址；若持续无法连接请手动点「重连隧道」并更新 Gemini 中的 MCP 地址。",
+                        detail=reason[:180],
+                    )
+                    detail_msg = reason[:180]
                 self._runtime.event_bus.emit(
                     kind="system",
                     tool="tunnel",
                     outcome="error",
                     risk="medium",
                     summary="临时隧道（Quick Tunnel）出现网络抖动或断链：为防止自动换域名导致 Gemini 失联，已保持当前地址；若持续无法连接请手动点「重连隧道」并更新 Gemini 中的 MCP 地址",
-                    detail=reason[:180],
+                    detail=detail_msg,
                 )
                 continue
 
@@ -253,6 +525,7 @@ class ProcessSupervisor:
             if ok:
                 self._tunnel_reconnect_count += 1
             pub = self.active_public_url
+            snap = self.status_snapshot()
             if ok and mode == "quick" and pub and prev_url and pub != prev_url:
                 self._runtime.event_bus.emit(
                     kind="system",
@@ -262,13 +535,19 @@ class ProcessSupervisor:
                     summary="Quick Tunnel 已生成新地址，请在 Gemini 连接器中更新 MCP URL",
                     detail=f"{pub}/mcp",
                 )
+            fail_detail = (
+                f"{snap['headline']}：{snap['hint']}"
+                if snap.get("headline")
+                else "Tunnel restart did not reach ready state yet"
+            )
             return {
                 "ok": ok,
                 "mode": mode,
                 "public_url": pub,
                 "mcp_url": (pub.rstrip("/") + "/mcp") if pub else None,
                 "reconnect_count": self._tunnel_reconnect_count,
-                "detail": "Tunnel reconnected" if ok else "Tunnel restart did not reach ready state yet",
+                "tunnel": snap,
+                "detail": "Tunnel reconnected" if ok else fail_detail,
             }
 
     # ---------- Standalone / Proxy Cloudflare Tunnel ----------
@@ -282,14 +561,32 @@ class ProcessSupervisor:
         cf_cfg_path = self._tun_cfg.cloudflared_config or self._sup_cfg.cloudflared_config
         proto = self._tun_cfg.protocol or self._sup_cfg.cloudflared_protocol or "http2"
 
+        self._set_tunnel_status(
+            state="starting",
+            error_code="",
+            headline="正在连接 Cloudflare 公网隧道...",
+            hint="",
+            detail="",
+            clear_public_url=(mode == "quick"),
+        )
+
         cf_exe = _find_cloudflared(cf_exe_hint)
         if not cf_exe:
+            self._set_tunnel_status(
+                state="error",
+                error_code="missing_binary",
+                headline="未检测到 cloudflared.exe，无法建立公网隧道",
+                hint="请在 PowerShell 运行：winget install --id Cloudflare.cloudflared -e，安装完成后点击「重连隧道」或重启 WinMCP Guard。",
+                detail="cloudflared.exe not found in PATH or standard WinGet/Program Files locations",
+                clear_public_url=(mode == "quick"),
+            )
             self._runtime.event_bus.emit(
                 kind="system",
                 tool="tunnel",
                 outcome="error",
                 risk="high",
-                summary="cloudflared.exe not found (install Cloudflare Tunnel or set tunnel.mode='none')",
+                summary="未检测到 cloudflared.exe，无法建立公网隧道（请先运行 winget install --id Cloudflare.cloudflared -e）",
+                detail="Install Cloudflare Tunnel or set tunnel.mode='none'",
             )
             return False
 
@@ -298,101 +595,192 @@ class ProcessSupervisor:
         out_path = logs_dir / "cloudflared.out.log"
         err_path = logs_dir / "cloudflared.err.log"
 
-        with self._lock:
+        if mode == "named":
+            if not cf_cfg_path or not Path(cf_cfg_path).exists():
+                self._set_tunnel_status(
+                    state="error",
+                    error_code="missing_config",
+                    headline="未找到 Named Tunnel 配置文件",
+                    hint=f"请确认配置文件存在：{cf_cfg_path or '(未配置)'}，或在 config.local.yaml 中改为 tunnel.mode='quick'。",
+                    detail=f"Named tunnel config not found: {cf_cfg_path}",
+                )
+                self._runtime.event_bus.emit(
+                    kind="system",
+                    tool="tunnel",
+                    outcome="error",
+                    risk="high",
+                    summary=f"Named tunnel config not found: {cf_cfg_path}",
+                )
+                return False
+            cmd = [cf_exe, "tunnel", "--config", str(cf_cfg_path)]
+            if proto:
+                cmd += ["--protocol", proto]
+            cmd += ["--no-autoupdate", "run"]
+        else:
+            local_target = f"http://{self._cfg.server.listen_host}:{self._cfg.server.listen_port}"
+            cmd = [cf_exe, "tunnel", "--url", local_target]
+            if proto:
+                cmd += ["--protocol", proto]
+            cmd += ["--no-autoupdate"]
+
+        attempts = _build_tunnel_launch_attempts(mode)
+        tried_routes: list[str] = []
+        ready_url: str | None = None
+        last_err_text = ""
+        last_rc: int | None = None
+        last_pid = 0
+        last_route = attempts[0][0]
+        still_running = False
+
+        for idx, (route_label, launch_env) in enumerate(attempts):
             if self._runtime.is_killed:
                 return False
-            self.stop_cloudflared()
-            self._err_log_offset = 0
-            self._dead_score = 0
-            self._last_tunnel_error = ""
-            if mode == "named":
-                if not cf_cfg_path or not Path(cf_cfg_path).exists():
+            tried_routes.append(route_label)
+            last_route = route_label
+
+            with self._lock:
+                if self._runtime.is_killed:
+                    return False
+                self.stop_cloudflared()
+                self._err_log_offset = 0
+                self._dead_score = 0
+                self._last_tunnel_error = ""
+
+                out_f = out_path.open("wb")
+                err_f = err_path.open("wb")
+                self._cf_log_handles.extend([out_f, err_f])
+
+                self._cf_proc = subprocess.Popen(
+                    cmd,
+                    env=launch_env,
+                    stdout=out_f,
+                    stderr=err_f,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                last_pid = self._cf_proc.pid
+
+            # Wait for readiness / quick tunnel URL
+            t_start = time.monotonic()
+            deadline = t_start + 25.0
+            ready_url = None
+            while time.monotonic() < deadline:
+                if self._cf_proc is None or self._cf_proc.poll() is not None:
+                    break
+                try:
+                    txt = err_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    txt = ""
+                if mode == "quick":
+                    m = _QUICK_TUNNEL_RE.search(txt)
+                    if m:
+                        ready_url = m.group(0)
+                        break
+                else:
+                    if "Registered tunnel connection" in txt:
+                        ready_url = (
+                            self._cfg.server.public_base_url
+                            or self._sup_cfg.public_base_url
+                            or ""
+                        ).rstrip("/")
+                        break
+                time.sleep(0.35)
+
+            # Final log read after loop exit (captures last lines flushed right before process exit)
+            try:
+                last_err_text = err_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                last_err_text = ""
+
+            if not ready_url and mode == "quick":
+                m = _QUICK_TUNNEL_RE.search(last_err_text)
+                if m:
+                    ready_url = m.group(0)
+
+            still_running = self._cf_proc is not None and self._cf_proc.poll() is None
+            last_rc = None if still_running else (self._cf_proc.returncode if self._cf_proc is not None else None)
+
+            if ready_url:
+                break
+
+            # Quick Tunnel dual-route fallback: if attempt 1 exited rapidly due to 429/1015 or network failure,
+            # automatically try the alternate route (system proxy <-> direct) before reporting failure.
+            elapsed = time.monotonic() - t_start
+            has_next = idx + 1 < len(attempts)
+            if has_next and not still_running and elapsed < 15.0:
+                prelim = diagnose_cloudflared_log(last_err_text, mode=mode, returncode=last_rc)
+                if prelim["code"] in {"rate_limited", "dns_or_network"}:
+                    next_route = attempts[idx + 1][0]
                     self._runtime.event_bus.emit(
                         kind="system",
                         tool="tunnel",
-                        outcome="error",
-                        risk="high",
-                        summary=f"Named tunnel config not found: {cf_cfg_path}",
+                        outcome="info",
+                        risk="low",
+                        summary=f"Quick Tunnel 首选出口失败（{prelim['headline']}），正在自动切换备用出口重试...",
+                        detail=f"route {route_label} -> {next_route} | {prelim['detail'][:140]}",
                     )
-                    return False
-                cmd = [cf_exe, "tunnel", "--config", str(cf_cfg_path)]
-                if proto:
-                    cmd += ["--protocol", proto]
-                cmd += ["--no-autoupdate", "run"]
-            else:
-                local_target = f"http://{self._cfg.server.listen_host}:{self._cfg.server.listen_port}"
-                cmd = [cf_exe, "tunnel", "--url", local_target]
-                if proto:
-                    cmd += ["--protocol", proto]
-                cmd += ["--no-autoupdate"]
-
-            out_f = out_path.open("wb")
-            err_f = err_path.open("wb")
-            self._cf_log_handles.extend([out_f, err_f])
-
-            self._cf_proc = subprocess.Popen(
-                cmd,
-                stdout=out_f,
-                stderr=err_f,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            pid = self._cf_proc.pid
-
-        # Wait for readiness / quick tunnel URL
-        deadline = time.monotonic() + 25.0
-        ready_url: str | None = None
-        while time.monotonic() < deadline:
-            if self._cf_proc is None or self._cf_proc.poll() is not None:
-                break
-            try:
-                txt = err_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                txt = ""
-            if mode == "quick":
-                m = _QUICK_TUNNEL_RE.search(txt)
-                if m:
-                    ready_url = m.group(0)
-                    break
-            else:
-                if "Registered tunnel connection" in txt:
-                    ready_url = (
-                        self._cfg.server.public_base_url
-                        or self._sup_cfg.public_base_url
-                        or ""
-                    ).rstrip("/")
-                    break
-            time.sleep(0.35)
+                    continue
+            break
 
         try:
             self._err_log_offset = err_path.stat().st_size if err_path.exists() else 0
         except OSError:
             self._err_log_offset = 0
 
-        if _start_watchdog:
-            self._start_watchdog_if_enabled()
-
         if ready_url:
+            if _start_watchdog:
+                self._start_watchdog_if_enabled()
+            self._set_tunnel_status(
+                state="online",
+                error_code="",
+                headline="公网隧道已在线",
+                hint="",
+                detail=f"{ready_url}/mcp",
+                route=last_route,
+                notify=False,
+            )
             self._sync_public_url(ready_url)
             (logs_dir / "tunnel_url.txt").write_text(ready_url + "\n", encoding="utf-8")
+            route_tag = "（经系统代理）" if last_route == "system_proxy" else ("（已自动切换直连）" if last_route == "direct_no_proxy" else "")
             self._runtime.event_bus.emit(
                 kind="system",
                 tool="tunnel",
                 outcome="info",
                 risk="low",
-                summary=f"Cloudflare {mode} tunnel online (PID {pid})",
+                summary=f"Cloudflare {mode} tunnel online (PID {last_pid}){route_tag}",
                 detail=f"{ready_url}/mcp",
             )
             return True
 
+        diag = diagnose_cloudflared_log(
+            last_err_text,
+            mode=mode,
+            returncode=last_rc,
+            tried_dual_route=(len(tried_routes) > 1),
+        )
+        if not still_running:
+            # Clean up dead handle so watchdog does not keep spamming every 60s for a failed start
+            self.stop_cloudflared()
+        elif _start_watchdog:
+            self._start_watchdog_if_enabled()
+
+        self._set_tunnel_status(
+            state="error",
+            error_code=diag["code"],
+            headline=diag["headline"],
+            hint=diag["hint"],
+            detail=diag["detail"],
+            route=last_route,
+            clear_public_url=(mode == "quick"),
+        )
         self._runtime.event_bus.emit(
             kind="system",
             tool="tunnel",
             outcome="error",
             risk="medium",
-            summary=f"Cloudflare {mode} tunnel started (PID {pid}) but readiness pattern not seen yet",
-            detail=f"Check {err_path}",
+            summary=f"公网隧道启动失败：{diag['headline']}",
+            detail=f"{diag['hint']} | 日志摘要: {diag['detail']} ({err_path})",
         )
-        return self._cf_proc is not None and self._cf_proc.poll() is None
+        return still_running
 
     # ---------- Optional legacy proxy upstream ----------
 

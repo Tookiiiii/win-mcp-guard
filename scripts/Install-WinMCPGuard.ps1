@@ -144,10 +144,19 @@ function Find-Cloudflared {
     $candidates = @(
         "C:\Program Files (x86)\cloudflared\cloudflared.exe",
         "C:\Program Files\cloudflared\cloudflared.exe",
-        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\cloudflared.exe")
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\cloudflared.exe"),
+        (Join-Path $env:USERPROFILE "scoop\shims\cloudflared.exe"),
+        (Join-Path $env:ProgramData "chocolatey\bin\cloudflared.exe")
     )
     foreach ($c in $candidates) {
-        if (Test-Path $c) { return $c }
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    $wgPkgs = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+    if (Test-Path $wgPkgs) {
+        $hit = Get-ChildItem -Path $wgPkgs -Directory -Filter "Cloudflare.cloudflared*" -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ChildItem -Path $_.FullName -Recurse -Filter "cloudflared.exe" -File -ErrorAction SilentlyContinue } |
+            Select-Object -First 1
+        if ($hit) { return $hit.FullName }
     }
     return $null
 }
@@ -436,6 +445,10 @@ Write-Host "   WinMCP Guard 安装完成！" -ForegroundColor Green
 Write-Host "   项目目录 : $RepoRoot" -ForegroundColor White
 Write-Host "   安装档位 : $Profile" -ForegroundColor White
 Write-Host "   启动方式 : 双击桌面 [WinMCP Guard] 或 启动WinMCPGuard.cmd" -ForegroundColor White
+if (-not $CfExe) {
+    Write-Host "   [重要提醒] 未检测到 cloudflared！请先运行: winget install --id Cloudflare.cloudflared -e" -ForegroundColor Yellow
+    Write-Host "              否则公网隧道无法建立，控制台会提示公网隧道未就绪。" -ForegroundColor Yellow
+}
 Write-Host "=========================================================" -ForegroundColor Green
 Write-Host ""
 

@@ -85,6 +85,7 @@ def mount_console_routes(
     *,
     render_ui_html: Callable[[], str],
     get_public_mcp_url: Callable[[], str] | None = None,
+    get_tunnel_status: Callable[[], dict[str, Any]] | None = None,
     on_kill_switch_toggle: Callable[[bool, str], None] | None = None,
     on_pick_directory: Callable[[], str | None] | None = None,
     on_reconnect_tunnel: Callable[[], dict[str, Any]] | None = None,
@@ -188,6 +189,50 @@ def mount_console_routes(
                 return pub.rstrip("/") + "/mcp"
         return f"http://{runtime.config.server.listen_host}:{runtime.config.server.listen_port}/mcp"
 
+    def _is_public_https_url(url: str) -> bool:
+        low = str(url or "").strip().lower()
+        return low.startswith("https://") and not any(
+            host in low for host in ("://127.0.0.1", "://localhost", "://[::1]")
+        )
+
+    def _resolve_tunnel_status(mcp_url: str) -> dict[str, Any]:
+        if get_tunnel_status is not None:
+            try:
+                snap = get_tunnel_status()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                pass
+        sup = getattr(runtime, "supervisor", None)
+        if sup is not None and hasattr(sup, "status_snapshot"):
+            try:
+                snap = sup.status_snapshot()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                pass
+        mode = runtime.config.tunnel.mode if runtime.config.server.mode == "standalone" else (
+            "named" if runtime.config.supervisor.manage_cloudflared else "none"
+        )
+        managed = mode in {"quick", "named"} and on_reconnect_tunnel is not None
+        is_pub = _is_public_https_url(mcp_url)
+        pub_base = mcp_url[:-4] if is_pub and mcp_url.endswith("/mcp") else (mcp_url if is_pub else None)
+        return {
+            "managed": managed,
+            "mode": mode,
+            "state": ("online" if is_pub else ("starting" if managed else "disabled")),
+            "ready": is_pub if managed else True,
+            "public_url": pub_base,
+            "mcp_url": (pub_base.rstrip("/") + "/mcp") if pub_base else None,
+            "error_code": "",
+            "headline": "公网隧道已在线" if is_pub else ("正在连接 Cloudflare 公网隧道..." if managed else ""),
+            "hint": "",
+            "detail": "",
+            "route": "",
+            "err_log": str(runtime.config.resolve_local_path("logs") / "cloudflared.err.log"),
+            "reconnect_count": 0,
+        }
+
     def _compute_counts() -> dict[str, int]:
         return runtime.event_bus.counts()
 
@@ -195,6 +240,11 @@ def mount_console_routes(
         oauth = getattr(runtime, "oauth", None)
         toolset = getattr(runtime, "toolset", None)
         tool_count = len(toolset.tool_schemas()) if toolset is not None else len(runtime.native_tools.enabled_tool_schemas())
+        mcp_url = _resolve_mcp_url()
+        tunnel_snap = _resolve_tunnel_status(mcp_url)
+        public_mcp_url = str(tunnel_snap.get("mcp_url") or "")
+        if not public_mcp_url and _is_public_https_url(mcp_url):
+            public_mcp_url = mcp_url
         return {
             "version": __version__,
             "server_mode": runtime.config.server.mode,
@@ -202,7 +252,10 @@ def mount_console_routes(
             "is_killed": runtime.is_killed,
             "kill_reason": runtime.kill_reason,
             "listen": f"http://{runtime.config.server.listen_host}:{runtime.config.server.listen_port}",
-            "mcp_url": _resolve_mcp_url(),
+            "mcp_url": mcp_url,
+            "public_mcp_url": public_mcp_url,
+            "has_public_url": bool(public_mcp_url) or not bool(tunnel_snap.get("managed")),
+            "tunnel": tunnel_snap,
             "oauth_enabled": bool(oauth is not None and runtime.config.oauth.enabled),
             "tool_count": tool_count,
             "default_workspace": str(runtime.policy.default_workspace),
