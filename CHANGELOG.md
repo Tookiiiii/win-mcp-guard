@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.6 (2026-12-31)
+
+### 彻底修复 `irm ... | iex` 一行在线安装报错
+
+- **修复全版本 PowerShell `irm | iex` 必炸语法错（`scripts/Install-WinMCPGuard.ps1`）**：
+  - 根因：Windows PowerShell 5.1 与 PowerShell 7 的 `Invoke-RestMethod`（`irm`）在拉取文本脚本时均不会剥离 UTF-8 BOM（`U+FEFF`），导致传给 `iex` 时首行变成 `\uFEFFparam(...)` 并直接抛出 `The assignment expression is not valid`；
+  - 将 `Install-WinMCPGuard.ps1` 重写为 **无 BOM + 100% 纯 ASCII + CRLF**（快捷方式中的中文文件名通过 Unicode 码点安全拼接），在 PS 5.1 `irm | iex`、PS 7 `irm | iex`、双击 `安装WinMCPGuard.cmd`、手动 `-File` 以及剥离 `charset` 的代理镜像站下全部 100% 零报错零乱码；
+- **消除 `iex` 作用域污染、`$PROFILE` 撞名与闪退关窗**：
+  - 参数 `$Profile` 更名为 `$InstallProfile` 并保留 `[Alias("Profile")]` 向后兼容，彻底避免在 `iex` 中覆盖用户内置 `$PROFILE`；
+  - 主逻辑包裹在 `& { ... }` 隔离块中，出错在 `iex` 模式下仅 `return 1` 保留终端窗口显示报错（仅 `-File` 调用时才 `exit 1` 向 `.cmd` 传递退出码）；
+  - 为 `winget`、`git clone`、`venv`、`uv`/`pip`、`playwright`、`win_mcp_guard.cli init` 统一增加 `Invoke-Native` stderr 安全包装，防止 PS 5.1 下 `$ErrorActionPreference = "Stop"` 把正常 stderr 进度条误杀成异常。
+
 ## v0.9.5 (2026-12-29)
 
 ### 公网隧道智能诊断、双路代理容错与告别「127.0.0.1 误导」

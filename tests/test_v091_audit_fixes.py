@@ -58,11 +58,12 @@ def _make_cfg(tmp_path: Path, *, mode: str = "guarded_workspace") -> tuple[Guard
 def test_installer_script_uses_valid_init_args_and_cli_accepts_config(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     ps1 = (repo_root / "scripts" / "Install-WinMCPGuard.ps1").read_bytes()
-    # Must remain UTF-8 with BOM for Windows PowerShell 5.1 Chinese parsing
-    assert ps1.startswith(b"\xef\xbb\xbf")
-    text = ps1.decode("utf-8-sig")
-    assert "win_mcp_guard.cli init --dir $RepoRoot" in text
-    assert "win_mcp_guard.cli init --config" not in text
+    # Must be no-BOM pure ASCII so both `irm ... | iex` (PS 5.1 / PS 7) and `-File` work everywhere
+    assert not ps1.startswith(b"\xef\xbb\xbf")
+    text = ps1.decode("ascii")
+    assert '"win_mcp_guard.cli", "init", "--dir", $RepoRoot' in text
+    assert '"--config"' not in text
+    assert "[string]$Profile" not in text  # must not collide with built-in $PROFILE under iex
 
     # Also verify CLI `init --config <path>` works for backwards compatibility
     proj = tmp_path / "proj"

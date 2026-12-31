@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.9.5](https://img.shields.io/badge/Version-v0.9.5-06B6D4)](CHANGELOG.md)
+[![Version v0.9.6](https://img.shields.io/badge/Version-v0.9.6-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -409,6 +409,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v0.9.6**：修复一行 PowerShell 在线安装（`irm ... | iex`）在 Windows PowerShell 5.1 与 PowerShell 7 下因 UTF-8 BOM 导致的语法必炸问题；重写 `Install-WinMCPGuard.ps1` 为无 BOM 纯 ASCII 防弹版、隔离 `iex` 作用域消除 `$PROFILE` 撞名与出错闪退关窗，并为 `git clone`/`winget`/`venv`/`pip`/`init` 补全 stderr 安全包装。
 - **v0.9.5**：公网隧道诊断与容错全面升级——控制台未拿到公网地址时不再静默显示/复制 `127.0.0.1`，改为显眼顶部横幅 + 地址栏诊断卡片精准透出 `Error 1015 / 429` 限流、缺失 `cloudflared` 与网络原因；补全 WinGet / Scoop / Chocolatey 路径自动发现；Quick Tunnel 撞限流或断连时自动在直连与 Windows 系统代理间双路重试，并修复启动失败后看门狗每 60 秒重复告警。
 - **v0.8.0**：Office / PDF 办公解析全线增强（Word 表格原序与合并单元格去重 + 零依赖回退、Excel 日期样式与公式回显、PPT 表格行列还原与演讲者备注、PDF 加密与扫描件检测）、新增 `安装WinMCPGuard.cmd` + `irm | iex` 真·一键安装与 `[office]` 极速办公档位、`tools_builtin.py` 无痛拆分为 7 个无循环依赖子模块、统一 `supervisor.py` 关停强杀兜底。
 - **v0.7.1**：修复稀疏 Excel 空白单元格列错位、修复重排 PPT 幻灯片读取顺序错误、加固受限 Windows 下 `ShellPool`/`PyKernel` 超时 `Popen.kill()` 兜底清理、消除防抖测试异步竞态。

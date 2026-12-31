@@ -317,3 +317,34 @@ async def test_console_api_and_ui_expose_tunnel_error_without_misleading_127_url
         sup.stop_all()
         runtime.toolset.close()
         runtime.tasks.close()
+
+
+def test_installer_ps1_parses_cleanly_under_irm_iex_simulation() -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ps1_path = repo_root / "scripts" / "Install-WinMCPGuard.ps1"
+    raw = ps1_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("ascii")
+    assert text.startswith("param(")
+
+    if sys.platform != "win32":
+        return
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert ps_exe is not None
+    # Simulate exact `irm ... | iex` parsing via Parser::ParseInput (does NOT strip BOM)
+    check_cmd = (
+        f"$raw = [System.IO.File]::ReadAllText('{str(ps1_path)}', [System.Text.Encoding]::UTF8);"
+        "$tok=$null; $err=$null;"
+        "[void][System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tok, [ref]$err);"
+        "Write-Output ('PARSE_ERRORS=' + $err.Count);"
+        "if ($err.Count -gt 0) { $err | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    proc = subprocess.run([ps_exe, "-NoProfile", "-Command", check_cmd], capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, f"PS5.1 ParseInput failed: {proc.stdout}\n{proc.stderr}"
+    assert "PARSE_ERRORS=0" in proc.stdout
+

@@ -444,8 +444,10 @@ def test_one_click_installer_files_encoding_and_updater_manifest() -> None:
     assert b"\n" not in cmd_raw.replace(b"\r\n", b"")
 
     ps1_raw = ps1_path.read_bytes()
-    # Strictly UTF-8 with BOM and CRLF for Windows PowerShell 5.1 Chinese safety
-    assert ps1_raw.startswith(b"\xef\xbb\xbf")
-    ps1_raw.decode("utf-8-sig")
+    # Install-WinMCPGuard.ps1 is fetched via `irm ... | iex` in Windows PowerShell 5.1 & pwsh 7:
+    # `irm` preserves UTF-8 BOM (U+FEFF) which breaks `param(...)` in `iex`, while non-ASCII without BOM
+    # breaks PS 5.1 `-File` on GBK systems. Therefore it MUST be no-BOM pure ASCII + CRLF!
+    assert not ps1_raw.startswith(b"\xef\xbb\xbf")
+    ps1_raw.decode("ascii")
     assert b"\r\n" in ps1_raw
     assert b"\n" not in ps1_raw.replace(b"\r\n", b"")
