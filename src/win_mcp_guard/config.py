@@ -332,3 +332,90 @@ def load_config(path: str | Path | None = None) -> GuardConfig:
     cfg.config_path = target.resolve()
     cfg.base_dir = cfg.config_path.parent
     return cfg
+
+
+def normalize_public_base_url(raw: str | None) -> str | None:
+    """Validate and normalize a custom public base URL (http/https, no trailing slash)."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    from urllib.parse import urlparse
+
+    parsed = urlparse(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("public_base_url 必须是以 https:// 或 http:// 开头的完整网址。")
+    # Strip trailing /mcp if user pasted the full MCP endpoint, then strip trailing slashes
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/mcp"):
+        path = path[:-4].rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+
+
+def save_tunnel_config(
+    cfg: GuardConfig,
+    *,
+    mode: str,
+    public_base_url: str | None = None,
+    cloudflared_config: str | None = None,
+) -> dict[str, Any]:
+    """Persist tunnel mode / custom public URL into local YAML without overwriting config.example.yaml."""
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode not in {"quick", "named", "none"}:
+        raise ValueError("隧道模式仅支持 quick、named 或 none。")
+
+    clean_url = normalize_public_base_url(public_base_url)
+    clean_cf_cfg = (str(cloudflared_config).strip() or None) if cloudflared_config is not None else None
+
+    if clean_mode == "named" and not clean_url:
+        raise ValueError("使用 named（自有固定域名）模式时，必须填写自定义公网基础网址。")
+    if clean_mode == "none" and not clean_url:
+        raise ValueError("使用 none（自备反向代理）模式时，必须填写自定义公网基础网址。")
+
+    source_path = cfg.config_path
+    if source_path is None:
+        target_path = (cfg.base_dir / "config.local.yaml").resolve()
+        raw_data: dict[str, Any] = {}
+    else:
+        raw_data = yaml.safe_load(source_path.read_text(encoding="utf-8")) or {}
+        target_path = (
+            source_path.with_name("config.local.yaml")
+            if source_path.name == "config.example.yaml"
+            else source_path
+        )
+
+    if not isinstance(raw_data, dict):
+        raw_data = {}
+
+    server_sec = raw_data.get("server")
+    if not isinstance(server_sec, dict):
+        server_sec = {}
+        raw_data["server"] = server_sec
+    server_sec["public_base_url"] = None if clean_mode == "quick" else clean_url
+
+    tunnel_sec = raw_data.get("tunnel")
+    if not isinstance(tunnel_sec, dict):
+        tunnel_sec = {}
+        raw_data["tunnel"] = tunnel_sec
+    tunnel_sec["mode"] = clean_mode
+    if clean_cf_cfg is not None or clean_mode == "named":
+        tunnel_sec["cloudflared_config"] = clean_cf_cfg
+
+    # Validate merged dict before writing to disk
+    GuardConfig.model_validate(raw_data)
+
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    tmp_path.write_text(
+        yaml.safe_dump(raw_data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, target_path)
+
+    return {
+        "mode": clean_mode,
+        "public_base_url": server_sec["public_base_url"],
+        "cloudflared_config": tunnel_sec.get("cloudflared_config"),
+        "config_file": target_path.name,
+        "restart_required": True,
+    }

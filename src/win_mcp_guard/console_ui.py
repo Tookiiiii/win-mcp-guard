@@ -2770,6 +2770,33 @@ _CONSOLE_HTML = r"""<!doctype html>
             </div>
 
             <div class="section-block">
+              <h2 class="section-h2">自定义隧道与永久域名</h2>
+              <p class="section-desc">在此切换隧道模式并保存自定义公网基础网址（写入本地配置文件，重启 WinMCP Guard 后生效）。若填写完整 /mcp 地址，保存时会自动规范化为基础域名。</p>
+              <div class="kv-row" style="align-items:flex-start;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;width:100%;">
+                  <label for="tunnelModeSelect" class="kv-label" style="min-width:96px;">隧道模式</label>
+                  <select id="tunnelModeSelect" class="btn-secondary" style="padding:6px 10px;">
+                    <option value="quick">quick（免域名临时隧道 *.trycloudflare.com）</option>
+                    <option value="named">named（自有固定域名 / cloudflared 配置）</option>
+                    <option value="none">none（自备反向代理 / 永久中继地址）</option>
+                  </select>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;width:100%;">
+                  <label for="tunnelPublicUrlInput" class="kv-label" style="min-width:96px;">自定义公网网址</label>
+                  <input id="tunnelPublicUrlInput" type="url" placeholder="https://your-domain.example.com" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text-primary);" />
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;width:100%;" id="tunnelCfConfigRow">
+                  <label for="tunnelCfConfigInput" class="kv-label" style="min-width:96px;">隧道配置文件</label>
+                  <input id="tunnelCfConfigInput" type="text" placeholder="可选：cloudflared-config.yml 路径（仅 named 模式）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text-primary);" />
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%;">
+                  <span class="section-desc" id="tunnelConfigStatus" style="margin:0;"></span>
+                  <button class="btn-primary" id="saveTunnelConfigBtn" type="button">保存隧道配置</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <div>
                   <h2 class="section-h2">网页端 Gemini 全局协作指令</h2>
@@ -4115,6 +4142,70 @@ _CONSOLE_HTML = r"""<!doctype html>
       }
       if ($("tunnelBannerActivityBtn")) {
         $("tunnelBannerActivityBtn").addEventListener("click", () => setView("activity"));
+      }
+
+      function syncTunnelModeInputs() {
+        const modeEl = $("tunnelModeSelect");
+        const urlEl = $("tunnelPublicUrlInput");
+        const cfRow = $("tunnelCfConfigRow");
+        if (!modeEl) return;
+        const mode = modeEl.value;
+        if (urlEl) {
+          urlEl.disabled = mode === "quick";
+          if (mode === "quick") urlEl.placeholder = "quick 模式下自动获取临时域名，无需填写";
+          else urlEl.placeholder = "https://your-domain.example.com";
+        }
+        if (cfRow) cfRow.style.display = mode === "named" ? "flex" : "none";
+      }
+
+      async function loadTunnelConfig() {
+        const modeEl = $("tunnelModeSelect");
+        if (!modeEl) return;
+        try {
+          const res = await api("/api/local/tunnel/config");
+          const cfg = res && res.tunnel_config;
+          if (!cfg) return;
+          modeEl.value = cfg.mode || "quick";
+          if ($("tunnelPublicUrlInput")) $("tunnelPublicUrlInput").value = cfg.public_base_url || "";
+          if ($("tunnelCfConfigInput")) $("tunnelCfConfigInput").value = cfg.cloudflared_config || "";
+          if ($("tunnelConfigStatus")) $("tunnelConfigStatus").textContent = "当前配置来源：" + (cfg.config_file || "config.local.yaml");
+          syncTunnelModeInputs();
+        } catch (err) {
+          if ($("tunnelConfigStatus")) $("tunnelConfigStatus").textContent = "读取配置失败：" + (err.message || err);
+        }
+      }
+
+      if ($("tunnelModeSelect")) {
+        $("tunnelModeSelect").addEventListener("change", syncTunnelModeInputs);
+        loadTunnelConfig();
+      }
+      if ($("saveTunnelConfigBtn")) {
+        $("saveTunnelConfigBtn").addEventListener("click", async () => {
+          const btn = $("saveTunnelConfigBtn");
+          const statusEl = $("tunnelConfigStatus");
+          btn.disabled = true;
+          btn.textContent = "保存中...";
+          try {
+            const payload = {
+              mode: $("tunnelModeSelect") ? $("tunnelModeSelect").value : "quick",
+              public_base_url: $("tunnelPublicUrlInput") ? $("tunnelPublicUrlInput").value.trim() : "",
+              cloudflared_config: $("tunnelCfConfigInput") ? $("tunnelCfConfigInput").value.trim() : "",
+            };
+            const res = await api("/api/local/tunnel/config", { method: "POST", body: JSON.stringify(payload) });
+            const saved = res && res.tunnel_config;
+            if (saved) {
+              if ($("tunnelPublicUrlInput")) $("tunnelPublicUrlInput").value = saved.public_base_url || "";
+              if (statusEl) statusEl.textContent = "已保存到 " + (saved.config_file || "config.local.yaml") + "，重启 WinMCP Guard 后生效。";
+            }
+            toast("已保存自定义隧道配置，重启服务后生效");
+          } catch (err) {
+            if (statusEl) statusEl.textContent = "保存失败：" + (err.message || err);
+            toast(err.message || "保存失败");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "保存隧道配置";
+          }
+        });
       }
 
       async function handleCheckUpdate() {
