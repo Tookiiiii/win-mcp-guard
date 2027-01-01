@@ -13,8 +13,10 @@ from win_mcp_guard.mcp_server import create_guard_app
 from win_mcp_guard.proxy import GuardRuntime
 from win_mcp_guard.supervisor import (
     ProcessSupervisor,
+    _build_quick_api_routes,
     _build_tunnel_launch_attempts,
     _find_cloudflared,
+    _provision_quick_tunnel_via_api,
     diagnose_cloudflared_log,
 )
 
@@ -161,6 +163,174 @@ class _FakeProc:
             self.returncode = -9
 
 
+def test_quick_tunnel_api_provision_prefers_system_proxy_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _build_quick_api_routes(system_proxy="http://127.0.0.1:7897") == [
+        ("system_proxy", "http://127.0.0.1:7897"),
+        ("direct", None),
+    ]
+    assert _build_quick_api_routes(system_proxy="") == [("direct", None)]
+
+    seen_proxies: list[str | None] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str, data: dict[str, Any] | None = None) -> None:
+            self.status_code = status_code
+            self.text = text
+            self._data = data
+
+        def json(self) -> dict[str, Any]:
+            assert self._data is not None
+            return self._data
+
+    # Case 1: system_proxy returns 429 -> falls back to direct and succeeds
+    class _FakeClientFallback:
+        def __init__(self, **kwargs: Any) -> None:
+            self.proxy = kwargs.get("proxy")
+            seen_proxies.append(self.proxy)
+
+        def __enter__(self) -> "_FakeClientFallback":
+            return self
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+        def post(self, url: str, headers: dict[str, str], content: bytes) -> _FakeResp:
+            if self.proxy:
+                return _FakeResp(429, "error code: 1015")
+            return _FakeResp(
+                200,
+                "{}",
+                {
+                    "success": True,
+                    "result": {
+                        "id": "tid-1234",
+                        "account_tag": "acct-5678",
+                        "secret": "super-secret-quick-tunnel-token-xyz",
+                        "hostname": "demo-via-direct.trycloudflare.com",
+                    },
+                },
+            )
+
+    monkeypatch.setattr("win_mcp_guard.supervisor.httpx.Client", _FakeClientFallback)
+    res = _provision_quick_tunnel_via_api(system_proxy="http://127.0.0.1:7897")
+    assert res["ok"] is True
+    assert res["route"] == "direct"
+    assert res["hostname"] == "demo-via-direct.trycloudflare.com"
+    assert seen_proxies == ["http://127.0.0.1:7897", None]
+
+
+def test_quick_tunnel_python_provisioned_registers_protects_secret_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, tunnel_mode="quick")
+    runtime = GuardRuntime(cfg)
+    sup = ProcessSupervisor(runtime)
+    seen_cmds: list[list[str]] = []
+    seen_envs: list[dict[str, str]] = []
+
+    monkeypatch.setattr("win_mcp_guard.supervisor._find_cloudflared", lambda _hint: "fake-cloudflared")
+    monkeypatch.setattr("win_mcp_guard.supervisor._kill_process_tree", lambda _pid, proc=None: None)
+    monkeypatch.setattr(
+        "win_mcp_guard.supervisor._provision_quick_tunnel_via_api",
+        lambda: {
+            "ok": True,
+            "route": "system_proxy",
+            "tried_routes": ["system_proxy"],
+            "id": "11111111-2222-3333-4444-555555555555",
+            "account_tag": "acct-demo",
+            "secret": "qt_secret_value_should_never_leak_999",
+            "hostname": "clean-proxy-quick.trycloudflare.com",
+        },
+    )
+
+    def _fake_popen(cmd, env=None, stdout=None, stderr=None, **kwargs):
+        seen_cmds.append(list(cmd))
+        seen_envs.append(dict(env or {}))
+        stderr.write(
+            b"2027-01-01T05:41:42Z INF Registered tunnel connection connIndex=0 ip=198.41.192.77 protocol=http2\n"
+        )
+        stderr.flush()
+        return _FakeProc(pid=3001, returncode=None)
+
+    monkeypatch.setattr("win_mcp_guard.supervisor.subprocess.Popen", _fake_popen)
+    try:
+        ok = sup.start_tunnel(_start_watchdog=False)
+        assert ok is True
+        assert len(seen_cmds) == 1
+        # Must run via --config <quick_tunnel_config.yml> ... run (NOT --url, bypassing cloudflared's proxy-ignoring client!)
+        assert "--config" in seen_cmds[0]
+        assert "run" in seen_cmds[0]
+        assert "--url" not in seen_cmds[0]
+        assert "HTTPS_PROXY" not in seen_envs[0]
+
+        cred_path, cfg_path = sup._quick_tunnel_paths()
+        assert cred_path.is_file()
+        assert cfg_path.is_file()
+        assert "http://127.0.0.1:18765" in cfg_path.read_text(encoding="utf-8")
+
+        # Security: quick tunnel secret must be scrubbed by redactor AND blocked by policy forbidden zone!
+        scrubbed, report = runtime.redactor.scrub_text("leaked=qt_secret_value_should_never_leak_999")
+        assert report.redacted_count >= 1 and "qt_secret_value_should_never_leak_999" not in scrubbed
+        assert runtime.policy.is_forbidden_path(cred_path) is True
+
+        snap = sup.status_snapshot()
+        assert snap["state"] == "online"
+        assert snap["ready"] is True
+        assert snap["route"] == "system_proxy"
+        assert snap["public_url"] == "https://clean-proxy-quick.trycloudflare.com"
+        assert snap["mcp_url"] == "https://clean-proxy-quick.trycloudflare.com/mcp"
+
+        # Stopping cloudflared must remove ephemeral credential & config files
+        sup.stop_cloudflared()
+        assert not cred_path.exists()
+        assert not cfg_path.exists()
+    finally:
+        sup.stop_all()
+        runtime.tasks.close()
+
+
+def test_quick_tunnel_api_429_short_circuits_without_spawning_cloudflared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, tunnel_mode="quick")
+    runtime = GuardRuntime(cfg)
+    sup = ProcessSupervisor(runtime)
+    popen_called = False
+
+    monkeypatch.setattr("win_mcp_guard.supervisor._find_cloudflared", lambda _hint: "fake-cloudflared")
+    monkeypatch.setattr(
+        "win_mcp_guard.supervisor._provision_quick_tunnel_via_api",
+        lambda: {
+            "ok": False,
+            "tried_routes": ["system_proxy", "direct"],
+            "last_route": "direct",
+            "rate_limited": True,
+            "error_text": '[system_proxy] ERR QuickTunnel API rate-limited: error code: 1015 status_code="429 Too Many Requests"',
+        },
+    )
+
+    def _should_not_spawn(*a, **kw):
+        nonlocal popen_called
+        popen_called = True
+        return _FakeProc(pid=9999, returncode=1)
+
+    monkeypatch.setattr("win_mcp_guard.supervisor.subprocess.Popen", _should_not_spawn)
+    try:
+        res = sup.reconnect_tunnel(reason="test 429")
+        assert res["ok"] is False
+        assert popen_called is False
+        assert sup._cf_proc is None
+        snap = sup.status_snapshot()
+        assert snap["state"] == "error"
+        assert snap["error_code"] == "rate_limited"
+        assert "双路出口" in snap["hint"]
+    finally:
+        sup.stop_all()
+        runtime.tasks.close()
+
+
 def test_quick_tunnel_dual_route_auto_fallback_recovers_from_429(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -170,6 +340,17 @@ def test_quick_tunnel_dual_route_auto_fallback_recovers_from_429(
     seen_envs: list[dict[str, str]] = []
 
     monkeypatch.setattr("win_mcp_guard.supervisor._find_cloudflared", lambda _hint: "fake-cloudflared")
+    # Simulate non-429 Python API failure so native cloudflared fallback path is exercised
+    monkeypatch.setattr(
+        "win_mcp_guard.supervisor._provision_quick_tunnel_via_api",
+        lambda: {
+            "ok": False,
+            "tried_routes": ["system_proxy"],
+            "last_route": "system_proxy",
+            "rate_limited": False,
+            "error_text": "[system_proxy] ImportError: socksio not installed",
+        },
+    )
     monkeypatch.setattr(
         "win_mcp_guard.supervisor.detect_system_proxy_url",
         lambda: "http://127.0.0.1:7897",
@@ -221,6 +402,16 @@ def test_quick_tunnel_failure_surfaces_429_and_clears_dead_proc_to_stop_watchdog
     sup = ProcessSupervisor(runtime)
 
     monkeypatch.setattr("win_mcp_guard.supervisor._find_cloudflared", lambda _hint: "fake-cloudflared")
+    monkeypatch.setattr(
+        "win_mcp_guard.supervisor._provision_quick_tunnel_via_api",
+        lambda: {
+            "ok": False,
+            "tried_routes": ["direct"],
+            "last_route": "direct",
+            "rate_limited": False,
+            "error_text": "[direct] ConnectError: simulated fallback",
+        },
+    )
     monkeypatch.setattr("win_mcp_guard.supervisor.detect_system_proxy_url", lambda: None)
     monkeypatch.setattr("win_mcp_guard.supervisor._kill_process_tree", lambda _pid, proc=None: None)
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):

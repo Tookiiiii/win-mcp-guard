@@ -63,6 +63,7 @@ Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" | ForEach-Objec
         $cl -like "*local-shell-mcp*" -or
         $cl -like "*win-mcp-guard*" -or
         $cl -like "*cloudflared-config*" -or
+        $cl -like "*quick_tunnel_config.yml*" -or
         $cl -like "*trycloudflare*"
     )
     if (-not $matchesGuard) {

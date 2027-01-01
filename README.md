@@ -1,6 +1,6 @@
 # WinMCP Guard
 
-[![Version v0.9.6](https://img.shields.io/badge/Version-v0.9.6-06B6D4)](CHANGELOG.md)
+[![Version v1.0.0](https://img.shields.io/badge/Version-v1.0.0-06B6D4)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Protocol MCP](https://img.shields.io/badge/MCP-StreamableHTTP%20%2B%20OAuth%202.1-10B981)](https://modelcontextprotocol.io/)
@@ -361,7 +361,7 @@ python -m venv .venv
 
 这说明免域名临时隧道（Cloudflare Quick Tunnel）当前没有拿到公网 `https://xxxx.trycloudflare.com` 地址（**切勿把 `http://127.0.0.1:8765/mcp` 填进 Gemini，云端连不上你的本机回环地址**）。请按控制台顶部诊断横幅提示对应处理：
 1. **提示未检测到 `cloudflared.exe`**：在 PowerShell 运行 `winget install --id Cloudflare.cloudflared -e` 后，点控制台里的 **「重连隧道」** 即可（v0.9.5 起会自动探测 WinGet / Scoop / Chocolatey 路径，无需重启电脑）。
-2. **提示 `Error 1015 / 429 Too Many Requests`（最常见）**：Cloudflare 免费临时隧道接口会对共享出口 IP（如校园网、运营商大内网、热门机场节点）触发临时限流。v0.9.5 已支持**直连 ↔ Windows 系统代理自动双路重试**；若双路仍触发 1015：
+2. **提示 `Error 1015 / 429 Too Many Requests`**：Cloudflare 免费临时隧道接口会对国内直连出口或共享 IP 触发限流。**v1.0.0 起改由 Python 自动走 Windows 系统代理代申临时凭据再让 `cloudflared` 免 TUN 直连边缘节点**（绕过 `cloudflared` 原生客户端无视 `HTTPS_PROXY` 的缺陷）；如果开启系统代理后依然提示 1015：
    - **不要连续狂点「重连隧道」**（连点会延长限流冷却）；
    - **换一个干净出口 IP 立竿见影**：切换一个冷门代理节点、开关 TUN 或临时切手机热点，再点一次「重连隧道」；
    - **一劳永逸**：按上方教程绑定自己的域名走 **Named Tunnel**，彻底绕开 `trycloudflare.com` 限流且永不换地址。
@@ -409,6 +409,7 @@ WinMCP Guard 内置了 **Cloudflare 隧道 Fake-IP / TUN 断链看门狗**：
 <details>
 <summary><b>点击查看主要版本亮点（完整记录见 CHANGELOG.md）</b></summary>
 
+- **v1.0.0**：首个正式稳定版！彻底攻克国内新用户开箱全链路——改由 Python 自动经 Windows 系统代理代申 Quick Tunnel 凭据（绕过 `cloudflared` 原生无视 `HTTPS_PROXY` 导致的必中 `1015/429` 限流，**不开 TUN 秒连边缘**，临时凭据入禁区入脱敏盾并随停机销毁）；一键安装脚本第 4 步升级「默认源 → 阿里云 → 中科大 → 清华 → 官方 PyPI」自动换源与清代理回退，退出还原终端代理环境变量，并修复 PowerShell `Invoke-Native` stdout 污染退出码问题。
 - **v0.9.6**：修复一行 PowerShell 在线安装（`irm ... | iex`）在 Windows PowerShell 5.1 与 PowerShell 7 下因 UTF-8 BOM 导致的语法必炸问题；重写 `Install-WinMCPGuard.ps1` 为无 BOM 纯 ASCII 防弹版、隔离 `iex` 作用域消除 `$PROFILE` 撞名与出错闪退关窗，并为 `git clone`/`winget`/`venv`/`pip`/`init` 补全 stderr 安全包装。
 - **v0.9.5**：公网隧道诊断与容错全面升级——控制台未拿到公网地址时不再静默显示/复制 `127.0.0.1`，改为显眼顶部横幅 + 地址栏诊断卡片精准透出 `Error 1015 / 429` 限流、缺失 `cloudflared` 与网络原因；补全 WinGet / Scoop / Chocolatey 路径自动发现；Quick Tunnel 撞限流或断连时自动在直连与 Windows 系统代理间双路重试，并修复启动失败后看门狗每 60 秒重复告警。
 - **v0.8.0**：Office / PDF 办公解析全线增强（Word 表格原序与合并单元格去重 + 零依赖回退、Excel 日期样式与公式回显、PPT 表格行列还原与演讲者备注、PDF 加密与扫描件检测）、新增 `安装WinMCPGuard.cmd` + `irm | iex` 真·一键安装与 `[office]` 极速办公档位、`tools_builtin.py` 无痛拆分为 7 个无循环依赖子模块、统一 `supervisor.py` 关停强杀兜底。

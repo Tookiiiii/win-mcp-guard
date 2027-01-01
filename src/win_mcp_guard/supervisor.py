@@ -18,6 +18,9 @@ from .shell_pool import _kill_pid_tree
 from .updater import detect_system_proxy_url
 
 _QUICK_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_QUICK_HOSTNAME_RE = re.compile(r"^[a-z0-9-]+\.trycloudflare\.com$", re.IGNORECASE)
+_TRYCLOUDFLARE_API_URL = "https://api.trycloudflare.com/tunnel"
+_TRYCLOUDFLARE_UA = "cloudflared/2026.3.0"
 _TUNNEL_HEALTHY_RE = re.compile(r"Registered tunnel connection", re.IGNORECASE)
 _TUNNEL_DEAD_RULES: tuple[tuple[re.Pattern[str], int], ...] = (
     # Clash/TUN stale Fake-IP (198.18.0.0/15) or exhausted edge pool -> heal quickly
@@ -226,6 +229,105 @@ def _build_tunnel_launch_attempts(
     return attempts
 
 
+def _build_quick_api_routes(*, system_proxy: str | None = None) -> list[tuple[str, str | None]]:
+    """Return ordered (route_label, proxy_url) routes for Python Quick Tunnel API provisioning.
+
+    cloudflared's built-in Quick Tunnel HTTP client ignores HTTPS_PROXY/HTTP_PROXY env vars
+    (Go custom http.Transport without ProxyFromEnvironment), so provisioning via Python httpx
+    with Windows system proxy FIRST bypasses mainland ISP 1015/429 blocks without needing TUN!
+    """
+    proxy_url = detect_system_proxy_url() if system_proxy is None else (system_proxy or None)
+    if proxy_url:
+        return [("system_proxy", proxy_url), ("direct", None)]
+    return [("direct", None)]
+
+
+def _provision_quick_tunnel_via_api(
+    *,
+    system_proxy: str | None = None,
+    timeout_s: float = 12.0,
+) -> dict[str, Any]:
+    """Provision a Cloudflare Quick Tunnel via Python HTTP (respecting Windows system proxy)."""
+    routes = _build_quick_api_routes(system_proxy=system_proxy)
+    tried: list[str] = []
+    errors: list[str] = []
+    saw_rate_limit = False
+    last_route = routes[0][0]
+    headers = {
+        "User-Agent": _TRYCLOUDFLARE_UA,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    for route_label, proxy_url in routes:
+        tried.append(route_label)
+        last_route = route_label
+        client_kwargs: dict[str, Any] = {
+            "trust_env": False,
+            "timeout": timeout_s,
+            "follow_redirects": False,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.post(_TRYCLOUDFLARE_API_URL, headers=headers, content=b"")
+        except Exception as exc:
+            errors.append(f"[{route_label}] {type(exc).__name__}: {exc}")
+            continue
+
+        body_preview = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")[:220]
+        if resp.status_code == 200:
+            try:
+                payload = resp.json()
+                res = payload.get("result") if isinstance(payload, dict) else None
+                if not isinstance(res, dict):
+                    raise ValueError("missing result object")
+                tid = str(res.get("id") or "").strip()
+                account_tag = str(res.get("account_tag") or "").strip()
+                secret = str(res.get("secret") or "").strip()
+                hostname = str(res.get("hostname") or "").strip().lower()
+                if not (tid and account_tag and secret and _QUICK_HOSTNAME_RE.match(hostname)):
+                    raise ValueError("incomplete quick tunnel credentials")
+                return {
+                    "ok": True,
+                    "route": route_label,
+                    "tried_routes": tried,
+                    "id": tid,
+                    "account_tag": account_tag,
+                    "secret": secret,
+                    "hostname": hostname,
+                }
+            except Exception as exc:
+                errors.append(f"[{route_label}] invalid JSON response: {exc} ({body_preview})")
+                continue
+
+        if resp.status_code == 429 or _RATE_LIMIT_RE.search(body_preview):
+            saw_rate_limit = True
+            errors.append(
+                f'[{route_label}] ERR QuickTunnel API rate-limited: {body_preview} status_code="{resp.status_code} Too Many Requests"'
+            )
+        else:
+            errors.append(
+                f'[{route_label}] ERR QuickTunnel API HTTP {resp.status_code}: {body_preview}'
+            )
+
+    return {
+        "ok": False,
+        "tried_routes": tried,
+        "last_route": last_route,
+        "rate_limited": saw_rate_limit,
+        "error_text": "\n".join(errors),
+    }
+
+
+def _strip_proxy_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    for k in _PROXY_ENV_KEYS:
+        env.pop(k, None)
+    return env
+
+
 class ProcessSupervisor:
     """Manages Cloudflare Tunnel (named or zero-domain quick tunnel) and optional proxy upstream."""
 
@@ -359,6 +461,54 @@ class ProcessSupervisor:
 
     def _tunnel_err_log_path(self) -> Path:
         return self._cfg.resolve_local_path("logs") / "cloudflared.err.log"
+
+    def _quick_tunnel_paths(self) -> tuple[Path, Path]:
+        state_dir = self._cfg.resolve_local_path(self._cfg.oauth.state_dir)
+        return (
+            state_dir / "secrets.quick_tunnel.json",
+            state_dir / "quick_tunnel_config.yml",
+        )
+
+    def _cleanup_quick_tunnel_files(self) -> None:
+        for p in self._quick_tunnel_paths():
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+    def _write_quick_tunnel_files(
+        self,
+        *,
+        tunnel_id: str,
+        account_tag: str,
+        secret: str,
+        local_target: str,
+    ) -> Path:
+        cred_path, cfg_path = self._quick_tunnel_paths()
+        cred_path.parent.mkdir(parents=True, exist_ok=True)
+        cred_payload = json.dumps(
+            {
+                "AccountTag": account_tag,
+                "TunnelSecret": secret,
+                "TunnelID": tunnel_id,
+            },
+            ensure_ascii=False,
+        )
+        cred_path.write_text(cred_payload, encoding="utf-8")
+        if sys.platform != "win32":
+            try:
+                os.chmod(cred_path, 0o600)
+            except OSError:
+                pass
+        cfg_yaml = (
+            f"tunnel: {json.dumps(tunnel_id)}\n"
+            f"credentials-file: {json.dumps(str(cred_path.resolve()))}\n"
+            "ingress:\n"
+            f"  - service: {json.dumps(local_target)}\n"
+        )
+        cfg_path.write_text(cfg_yaml, encoding="utf-8")
+        return cfg_path
 
     def _start_watchdog_if_enabled(self) -> None:
         if not self.manages_tunnel or not bool(getattr(self._tun_cfg, "auto_reconnect", True)):
@@ -595,6 +745,12 @@ class ProcessSupervisor:
         out_path = logs_dir / "cloudflared.out.log"
         err_path = logs_dir / "cloudflared.err.log"
 
+        local_target = f"http://{self._cfg.server.listen_host}:{self._cfg.server.listen_port}"
+        provisioned_hostname: str | None = None
+        provisioned_route: str | None = None
+        provisioned_creds: dict[str, str] | None = None
+        api_error_note = ""
+
         if mode == "named":
             if not cf_cfg_path or not Path(cf_cfg_path).exists():
                 self._set_tunnel_status(
@@ -616,14 +772,63 @@ class ProcessSupervisor:
             if proto:
                 cmd += ["--protocol", proto]
             cmd += ["--no-autoupdate", "run"]
+            attempts = _build_tunnel_launch_attempts("named")
         else:
-            local_target = f"http://{self._cfg.server.listen_host}:{self._cfg.server.listen_port}"
-            cmd = [cf_exe, "tunnel", "--url", local_target]
-            if proto:
-                cmd += ["--protocol", proto]
-            cmd += ["--no-autoupdate"]
+            # Step 1: Provision Quick Tunnel via Python httpx (respecting Windows system proxy!)
+            # because cloudflared's built-in Quick Tunnel HTTP client ignores HTTPS_PROXY/HTTP_PROXY.
+            prov = _provision_quick_tunnel_via_api()
+            if prov.get("ok"):
+                provisioned_hostname = str(prov["hostname"])
+                provisioned_route = str(prov.get("route") or "direct")
+                provisioned_creds = {
+                    "id": str(prov["id"]),
+                    "account_tag": str(prov["account_tag"]),
+                    "secret": str(prov["secret"]),
+                }
+                self._runtime.redactor.add_exact_secret(provisioned_creds["secret"])
+                attempts = [(provisioned_route, _strip_proxy_env())]
+            else:
+                api_error_note = str(prov.get("error_text") or "")
+                tried_api = list(prov.get("tried_routes") or [])
+                if prov.get("rate_limited"):
+                    # Do NOT spawn native cloudflared --url on confirmed 429/1015 (extends penalty window!)
+                    try:
+                        err_path.write_text(api_error_note + "\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    self.stop_cloudflared()
+                    diag = diagnose_cloudflared_log(
+                        api_error_note,
+                        mode="quick",
+                        returncode=1,
+                        tried_dual_route=(len(tried_api) > 1),
+                    )
+                    self._set_tunnel_status(
+                        state="error",
+                        error_code=diag["code"],
+                        headline=diag["headline"],
+                        hint=diag["hint"],
+                        detail=diag["detail"],
+                        route=str(prov.get("last_route") or ""),
+                        clear_public_url=True,
+                    )
+                    self._runtime.event_bus.emit(
+                        kind="system",
+                        tool="tunnel",
+                        outcome="error",
+                        risk="medium",
+                        summary=f"公网隧道启动失败：{diag['headline']}",
+                        detail=f"{diag['hint']} | 日志摘要: {diag['detail']} ({err_path})",
+                    )
+                    return False
 
-        attempts = _build_tunnel_launch_attempts(mode)
+                # Non-429 API error (e.g., unsupported SOCKS proxy in httpx): fall back to native cloudflared --url
+                cmd = [cf_exe, "tunnel", "--url", local_target]
+                if proto:
+                    cmd += ["--protocol", proto]
+                cmd += ["--no-autoupdate"]
+                attempts = _build_tunnel_launch_attempts("quick")
+
         tried_routes: list[str] = []
         ready_url: str | None = None
         last_err_text = ""
@@ -645,6 +850,18 @@ class ProcessSupervisor:
                 self._err_log_offset = 0
                 self._dead_score = 0
                 self._last_tunnel_error = ""
+
+                if provisioned_creds is not None:
+                    quick_cfg_path = self._write_quick_tunnel_files(
+                        tunnel_id=provisioned_creds["id"],
+                        account_tag=provisioned_creds["account_tag"],
+                        secret=provisioned_creds["secret"],
+                        local_target=local_target,
+                    )
+                    cmd = [cf_exe, "tunnel", "--config", str(quick_cfg_path)]
+                    if proto:
+                        cmd += ["--protocol", proto]
+                    cmd += ["--no-autoupdate", "run"]
 
                 out_f = out_path.open("wb")
                 err_f = err_path.open("wb")
@@ -670,7 +887,7 @@ class ProcessSupervisor:
                     txt = err_path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     txt = ""
-                if mode == "quick":
+                if mode == "quick" and provisioned_hostname is None:
                     m = _QUICK_TUNNEL_RE.search(txt)
                     if m:
                         ready_url = m.group(0)
@@ -678,10 +895,14 @@ class ProcessSupervisor:
                 else:
                     if "Registered tunnel connection" in txt:
                         ready_url = (
-                            self._cfg.server.public_base_url
-                            or self._sup_cfg.public_base_url
-                            or ""
-                        ).rstrip("/")
+                            f"https://{provisioned_hostname}"
+                            if provisioned_hostname
+                            else (
+                                self._cfg.server.public_base_url
+                                or self._sup_cfg.public_base_url
+                                or ""
+                            ).rstrip("/")
+                        )
                         break
                 time.sleep(0.35)
 
@@ -691,10 +912,21 @@ class ProcessSupervisor:
             except OSError:
                 last_err_text = ""
 
-            if not ready_url and mode == "quick":
-                m = _QUICK_TUNNEL_RE.search(last_err_text)
-                if m:
-                    ready_url = m.group(0)
+            if not ready_url:
+                if mode == "quick" and provisioned_hostname is None:
+                    m = _QUICK_TUNNEL_RE.search(last_err_text)
+                    if m:
+                        ready_url = m.group(0)
+                elif "Registered tunnel connection" in last_err_text:
+                    ready_url = (
+                        f"https://{provisioned_hostname}"
+                        if provisioned_hostname
+                        else (
+                            self._cfg.server.public_base_url
+                            or self._sup_cfg.public_base_url
+                            or ""
+                        ).rstrip("/")
+                    )
 
             still_running = self._cf_proc is not None and self._cf_proc.poll() is None
             last_rc = None if still_running else (self._cf_proc.returncode if self._cf_proc is not None else None)
@@ -702,8 +934,7 @@ class ProcessSupervisor:
             if ready_url:
                 break
 
-            # Quick Tunnel dual-route fallback: if attempt 1 exited rapidly due to 429/1015 or network failure,
-            # automatically try the alternate route (system proxy <-> direct) before reporting failure.
+            # Native Quick Tunnel dual-route fallback when API provisioning was bypassed
             elapsed = time.monotonic() - t_start
             has_next = idx + 1 < len(attempts)
             if has_next and not still_running and elapsed < 15.0:
@@ -740,7 +971,10 @@ class ProcessSupervisor:
             )
             self._sync_public_url(ready_url)
             (logs_dir / "tunnel_url.txt").write_text(ready_url + "\n", encoding="utf-8")
-            route_tag = "（经系统代理）" if last_route == "system_proxy" else ("（已自动切换直连）" if last_route == "direct_no_proxy" else "")
+            if provisioned_hostname is not None:
+                route_tag = "（经系统代理申领凭据，免 TUN 直连边缘）" if provisioned_route == "system_proxy" else "（直连申领凭据）"
+            else:
+                route_tag = "（经系统代理）" if last_route == "system_proxy" else ("（已自动切换直连）" if last_route == "direct_no_proxy" else "")
             self._runtime.event_bus.emit(
                 kind="system",
                 tool="tunnel",
@@ -751,14 +985,15 @@ class ProcessSupervisor:
             )
             return True
 
+        combined_err = last_err_text or api_error_note
         diag = diagnose_cloudflared_log(
-            last_err_text,
+            combined_err,
             mode=mode,
             returncode=last_rc,
             tried_dual_route=(len(tried_routes) > 1),
         )
         if not still_running:
-            # Clean up dead handle so watchdog does not keep spamming every 60s for a failed start
+            # Clean up dead handle & ephemeral quick tunnel creds so watchdog does not spam every 60s
             self.stop_cloudflared()
         elif _start_watchdog:
             self._start_watchdog_if_enabled()
@@ -887,6 +1122,7 @@ class ProcessSupervisor:
                 _kill_process_tree(self._cf_proc.pid, proc=self._cf_proc)
                 self._cf_proc = None
             self._close_cf_logs()
+            self._cleanup_quick_tunnel_files()
 
     def start_all(self) -> bool:
         ok_up = self.start_upstream()

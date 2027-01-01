@@ -55,10 +55,40 @@ $rc = & {
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            & $ExePath @ArgList
+            & $ExePath @ArgList | Out-Host
             return [int]$LASTEXITCODE
         } finally {
             $ErrorActionPreference = $oldEap
+        }
+    }
+
+    $savedEnvKeys = @(
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "PIP_INDEX_URL", "PIP_TRUSTED_HOST", "UV_INDEX_URL"
+    )
+    $savedEnv = @{}
+    foreach ($ek in $savedEnvKeys) {
+        $savedEnv[$ek] = [Environment]::GetEnvironmentVariable($ek, "Process")
+    }
+
+    function Restore-SavedEnv([hashtable]$Snapshot) {
+        foreach ($ek in $Snapshot.Keys) {
+            [Environment]::SetEnvironmentVariable($ek, $Snapshot[$ek], "Process")
+        }
+    }
+
+    function Invoke-NativeWithEnv([string]$ExePath, [string[]]$ArgList, [hashtable]$EnvOverrides = @{}) {
+        $prev = @{}
+        foreach ($k in $EnvOverrides.Keys) {
+            $prev[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
+            [Environment]::SetEnvironmentVariable($k, $EnvOverrides[$k], "Process")
+        }
+        try {
+            return (Invoke-Native $ExePath $ArgList)
+        } finally {
+            foreach ($k in $prev.Keys) {
+                [Environment]::SetEnvironmentVariable($k, $prev[$k], "Process")
+            }
         }
     }
 
@@ -75,12 +105,13 @@ $rc = & {
 
     function Import-WindowsSystemProxy {
         if ($env:HTTPS_PROXY -or $env:HTTP_PROXY) {
-            return
+            $existing = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } else { $env:HTTP_PROXY }
+            return [string]$existing
         }
         try {
             $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction Stop
             if ($reg.ProxyEnable -ne 1 -or [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
-                return
+                return ""
             }
             $raw = [string]$reg.ProxyServer
             $proxyUrl = ""
@@ -96,15 +127,80 @@ $rc = & {
             } else {
                 $proxyUrl = $raw.Trim()
             }
-            if ($proxyUrl) {
+            if ($proxyUrl -and ($proxyUrl -notmatch "^socks")) {
                 if ($proxyUrl -notmatch "^[a-zA-Z]+://") {
                     $proxyUrl = "http://$proxyUrl"
                 }
                 $env:HTTP_PROXY = $proxyUrl
                 $env:HTTPS_PROXY = $proxyUrl
                 Write-Ok "Detected Windows system proxy: $proxyUrl (no TUN required)"
+                return $proxyUrl
             }
         } catch {}
+        return ""
+    }
+
+    function Install-PythonDepsWithFallback([string]$VenvPy, [string]$InstallSpec, [string]$DetectedProxy) {
+        $clearProxyEnv = @{
+            "HTTP_PROXY"  = $null
+            "HTTPS_PROXY" = $null
+            "ALL_PROXY"   = $null
+            "NO_PROXY"    = "*"
+        }
+        $proxyOnEnv = @{}
+        if (-not [string]::IsNullOrWhiteSpace($DetectedProxy)) {
+            $proxyOnEnv = @{
+                "HTTP_PROXY"  = $DetectedProxy
+                "HTTPS_PROXY" = $DetectedProxy
+                "NO_PROXY"    = "127.0.0.1,localhost,::1"
+            }
+        }
+
+        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+        if ($uvCmd) {
+            Write-Host "    Using uv for fast install ($InstallSpec)..." -ForegroundColor DarkCyan
+            $rc = Invoke-NativeWithEnv $uvCmd.Source @("pip", "install", "--python", $VenvPy, "-e", $InstallSpec) @{}
+            if ($rc -eq 0) { return 0 }
+            Write-Warn "Default uv install failed; trying direct mirrors and PyPI fallback..."
+        } else {
+            Write-Host "    Installing Python packages via pip ($InstallSpec)..." -ForegroundColor DarkCyan
+            $rc = Invoke-NativeWithEnv $VenvPy @("-m", "pip", "install", "--disable-pip-version-check", "--timeout", "15", "--retries", "2", "-e", $InstallSpec) @{}
+            if ($rc -eq 0) { return 0 }
+            Write-Warn "Default pip index failed (stale mirror or proxy/TUN conflict); trying automatic fallbacks..."
+        }
+
+        $routes = @(
+            @{ Label = "Aliyun PyPI mirror (direct)";    Index = "https://mirrors.aliyun.com/pypi/simple/";    Host = "mirrors.aliyun.com";    Env = $clearProxyEnv },
+            @{ Label = "USTC PyPI mirror (direct)";      Index = "https://pypi.mirrors.ustc.edu.cn/simple/";   Host = "pypi.mirrors.ustc.edu.cn"; Env = $clearProxyEnv },
+            @{ Label = "Tsinghua PyPI mirror (direct)";  Index = "https://pypi.tuna.tsinghua.edu.cn/simple";   Host = "pypi.tuna.tsinghua.edu.cn"; Env = $clearProxyEnv }
+        )
+        if ($proxyOnEnv.Count -gt 0) {
+            $routes += @{ Label = "Official PyPI (via system proxy)"; Index = "https://pypi.org/simple"; Host = "pypi.org"; Env = $proxyOnEnv }
+        }
+        $routes += @{ Label = "Official PyPI (direct)"; Index = "https://pypi.org/simple"; Host = "pypi.org"; Env = $clearProxyEnv }
+
+        foreach ($route in $routes) {
+            Write-Host ("    Retrying via " + $route.Label + "...") -ForegroundColor DarkCyan
+            $routeEnv = @{}
+            foreach ($k in $route.Env.Keys) { $routeEnv[$k] = $route.Env[$k] }
+            $routeEnv["PIP_INDEX_URL"] = $route.Index
+            $routeEnv["PIP_TRUSTED_HOST"] = $route.Host
+            $routeEnv["UV_INDEX_URL"] = $route.Index
+
+            if ($uvCmd) {
+                $rcUv = Invoke-NativeWithEnv $uvCmd.Source @("pip", "install", "--python", $VenvPy, "--index-url", $route.Index, "-e", $InstallSpec) $routeEnv
+                if ($rcUv -eq 0) {
+                    Write-Ok ("Installed via uv + " + $route.Label)
+                    return 0
+                }
+            }
+            $rcPip = Invoke-NativeWithEnv $VenvPy @("-m", "pip", "install", "--disable-pip-version-check", "--timeout", "15", "--retries", "2", "-i", $route.Index, "--trusted-host", $route.Host, "-e", $InstallSpec) $routeEnv
+            if ($rcPip -eq 0) {
+                Write-Ok ("Installed via pip + " + $route.Label)
+                return 0
+            }
+        }
+        return 1
     }
 
     function Test-Python311([string]$ExePath, [string[]]$PrefixArgs = @()) {
@@ -287,6 +383,7 @@ $rc = & {
         }
     }
 
+    try {
     # ==================== Main Wizard ====================
     Write-Host ""
     Write-Host "=========================================================" -ForegroundColor Cyan
@@ -294,7 +391,7 @@ $rc = & {
     Write-Host "   Local MCP Bridge & Guardian for Official Gemini" -ForegroundColor DarkCyan
     Write-Host "=========================================================" -ForegroundColor Cyan
 
-    Import-WindowsSystemProxy
+    $DetectedProxy = Import-WindowsSystemProxy
 
     # 1. Choose install profile
     if ([string]::IsNullOrWhiteSpace($SelectedProfile)) {
@@ -411,27 +508,10 @@ $rc = & {
 
     Push-Location $RepoRoot
     try {
-        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-        if ($uvCmd) {
-            Write-Host "    Using uv for fast install ($InstallSpec)..." -ForegroundColor DarkCyan
-            $installRc = Invoke-Native $uvCmd.Source @("pip", "install", "--python", $VenvPy, "-e", $InstallSpec)
-            if ($installRc -ne 0) {
-                Write-Warn "uv install failed; falling back to pip..."
-                $installRc = Invoke-Native $VenvPy @("-m", "pip", "install", "-e", $InstallSpec)
-            }
-        } else {
-            Write-Host "    Installing Python packages via pip ($InstallSpec)..." -ForegroundColor DarkCyan
-            $oldEapPip = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try {
-                & $VenvPy -m pip install -U pip --disable-pip-version-check 2>$null | Out-Null
-            } finally {
-                $ErrorActionPreference = $oldEapPip
-            }
-            $installRc = Invoke-Native $VenvPy @("-m", "pip", "install", "-e", $InstallSpec)
-        }
+        $installRc = Install-PythonDepsWithFallback -VenvPy $VenvPy -InstallSpec $InstallSpec -DetectedProxy $DetectedProxy
         if ($installRc -ne 0) {
-            Write-Err "Dependency installation failed. If caused by network timeout, enable your proxy and retry."
+            Write-Err "Dependency installation failed across default, China mirrors, and official PyPI."
+            Write-Warn "Try opening a NEW PowerShell window and running: cd `"$RepoRoot`"; .\.venv\Scripts\python.exe -m pip install -e `"$InstallSpec`" -i https://mirrors.aliyun.com/pypi/simple/"
             return 1
         }
         Write-Ok "Python dependencies installed"
@@ -510,6 +590,9 @@ $rc = & {
     }
 
     return 0
+    } finally {
+        Restore-SavedEnv $savedEnv
+    }
 } -SelectedProfile $InstallProfile -TargetDir $InstallDir -SkipShortcut ([bool]$NoShortcut) -SkipLaunch ([bool]$NoLaunch) -DisableWinget ([bool]$SkipWinget) -QuietMode ([bool]$NonInteractive) -ScriptRootDir $callerScriptRoot
 
 if ($isFileCall -and $rc -ne 0) {

@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.0.0 (2027-01-01)
+
+### 首个正式稳定版：免 TUN 代理代申 Quick Tunnel 与开箱安装全链路零阻滞
+
+- **彻底根治国内 Quick Tunnel 必中 `Error 1015 / 429`（`supervisor.py` / `config.py` / `scripts/Stop-WinMCPGuard.ps1`）**：
+  - 实锤定位上游 `cloudflared.exe` 的 Quick Tunnel 客户端在 Go 源码中未启用 `http.ProxyFromEnvironment`，导致无视 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量、在国内系统代理模式下仍强制走直连出口 100% 触发 Cloudflare 1015 限流；
+  - `ProcessSupervisor.start_tunnel()` 在 `quick` 模式下改为先由 Python `httpx` 自动走 Windows 系统代理（失败再回退直连）向 `api.trycloudflare.com` 申领临时隧道凭据，再以 `--config <quick_tunnel_config.yml> run` 驱动 `cloudflared` **免 TUN 直连 Cloudflare 边缘节点**，开启普通系统代理即可 1.5–10 秒稳定出公网地址；
+  - 临时凭据 `state/secrets.quick_tunnel.json` 纳入 `config.py` 永久物理禁区（`default_forbidden_segments` + `default_forbidden_filenames`）并实时注册进出站脱敏盾，`stop_cloudflared()` 停机自动销毁；`Stop-WinMCPGuard.ps1` 同步支持清理 `quick_tunnel_config.yml` 孤儿进程；
+  - 双路均确认触发 `429 / 1015` 时直接短路并呈现中文排障指引，不再重复拉起 `cloudflared` 延长限流冷却。
+- **一键安装脚本第 4 步自动换源 & 修复退出码判定（`scripts/Install-WinMCPGuard.ps1`）**：
+  - 第 4 步新增 `Install-PythonDepsWithFallback`：默认源失败时自动屏蔽残留代理（`NO_PROXY=*`）依次回退 **阿里云 → 中科大 → 清华 → 官方 PyPI**（同时覆写 `PIP_INDEX_URL`/`PIP_TRUSTED_HOST`/`UV_INDEX_URL` 覆盖失效的本地 `pip.ini` 与 PEP 517 构建隔离）；
+  - 向导全程包裹 `try / finally` 自动还原用户终端的代理环境变量，消除切换代理/TUN 时的环境变量残留；
+  - 修复 `Invoke-Native` 未将子进程 stdout 重定向至 `Out-Host` 导致 `pip` / `win-mcp-guard init` 正常输出污染 PowerShell 返回值数组、进而把 `exit 0` 误判为失败的问题。
+- **v1.0.0 里程碑验证**：
+  - 自动化测试全绿（202 passed, 1 skipped）；
+  - 清空白板环境全链路实测（无 `uv`、独立 `PIP_CACHE_DIR`、宿主机失效清华源、无 TUN）：真实 PS 5.1 `irm | iex` 安装 `office` 版 → Quick Tunnel 免 TUN 在线 → 公网 HTTPS 跑通 OAuth 2.1 + PKCE + PIN → MCP SSE `tools/list` / `file_write` / `file_read` / `run_shell` → 实测禁区拦截 `secrets.quick_tunnel.json` 与公网 `/ui` 403。
+
 ## v0.9.6 (2026-12-31)
 
 ### 彻底修复 `irm ... | iex` 一行在线安装报错
