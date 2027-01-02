@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from . import __version__
 from .approval import ApprovalOutcome
 from .brand_icon import get_brand_ico_bytes, get_brand_png_bytes
-from .config import PolicyMode
+from .config import PolicyMode, save_tunnel_config
 from .event_bus import GuardEvent
 from .json_fast import FastJSONResponse, dumps_str as _dumps_json_str
 from .proxy import GuardRuntime
@@ -891,6 +891,52 @@ def mount_console_routes(
             except Exception:
                 pass
         return {"ok": True, "exit_on_console_close": runtime.exit_on_console_close}
+
+    @app.get("/api/local/tunnel/config")
+    async def api_get_tunnel_config(request: Request):
+        _require_local_api(request)
+        cfg = runtime.config
+        cfg_file = cfg.config_path.name if cfg.config_path else "config.local.yaml"
+        return JSONResponse(
+            {
+                "ok": True,
+                "tunnel_config": {
+                    "mode": cfg.tunnel.mode,
+                    "public_base_url": cfg.server.public_base_url or "",
+                    "cloudflared_config": cfg.tunnel.cloudflared_config or "",
+                    "config_file": cfg_file,
+                },
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/local/tunnel/config")
+    async def api_save_tunnel_config(request: Request):
+        _require_local_api(request)
+        body = await request.json() if (await request.body()) else {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body.")
+        try:
+            saved = await asyncio.to_thread(
+                save_tunnel_config,
+                runtime.config,
+                mode=str(body.get("mode") or ""),
+                public_base_url=body.get("public_base_url"),
+                cloudflared_config=body.get("cloudflared_config"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime.event_bus.emit(
+            kind="task",
+            tool="console",
+            outcome="approved",
+            risk="medium",
+            summary=f"已保存隧道配置（模式：{saved['mode']}，重启服务后生效）",
+        )
+        return JSONResponse(
+            {"ok": True, "tunnel_config": saved, "restart_required": True},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/local/tunnel/reconnect")
     async def api_reconnect_tunnel(request: Request):
