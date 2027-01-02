@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -122,16 +123,15 @@ class SecretRedactor:
     def __init__(self, config: RedactorConfig, base_dir: Path | None = None):
         self._config = config
         self._base_dir = base_dir or Path.cwd()
-        self._exact_secrets: list[str] = []
-        self._exact_re: re.Pattern[str] | None = None
+        self._lock = threading.Lock()
+        self._exact_state: tuple[tuple[str, ...], re.Pattern[str] | None] = ((), None)
         self._load_secret_files()
 
-    def _rebuild_exact_regex(self) -> None:
-        self._exact_re = (
-            re.compile("|".join(re.escape(s) for s in self._exact_secrets))
-            if self._exact_secrets
-            else None
-        )
+    @staticmethod
+    def _compile_exact_state(secrets_iter: Any) -> tuple[tuple[str, ...], re.Pattern[str] | None]:
+        ordered = tuple(sorted(set(secrets_iter), key=len, reverse=True))
+        pattern = re.compile("|".join(re.escape(s) for s in ordered)) if ordered else None
+        return ordered, pattern
 
     def _load_secret_files(self) -> None:
         secrets_found: set[str] = set()
@@ -165,8 +165,8 @@ class SecretRedactor:
                         secrets_found.add(line)
 
         # Longest first so partial substrings don't shadow full secrets
-        self._exact_secrets = sorted(secrets_found, key=len, reverse=True)
-        self._rebuild_exact_regex()
+        with self._lock:
+            self._exact_state = self._compile_exact_state(secrets_found)
 
     def _collect_json_strings(self, obj: Any, bucket: set[str]) -> None:
         if isinstance(obj, dict):
@@ -180,10 +180,12 @@ class SecretRedactor:
 
     def add_exact_secret(self, secret: str) -> None:
         cleaned = secret.strip()
-        if len(cleaned) >= 6 and cleaned not in self._exact_secrets:
-            self._exact_secrets.append(cleaned)
-            self._exact_secrets.sort(key=len, reverse=True)
-            self._rebuild_exact_regex()
+        if len(cleaned) < 6:
+            return
+        with self._lock:
+            current_secrets, _ = self._exact_state
+            if cleaned not in current_secrets:
+                self._exact_state = self._compile_exact_state((*current_secrets, cleaned))
 
     def truncate_text(self, text: str, limit: int | None = None) -> tuple[str, bool]:
         """Truncate oversized text (head + tail) to protect remote chat context windows."""
@@ -209,10 +211,10 @@ class SecretRedactor:
         matched: list[str] = []
 
         # 1. Exact local secrets loaded from secret_files
-        # Fast C substring pre-check avoids regex scanning clean 2MB logs, while single-pass
-        # longest-first regex handles hits in one pass with substring priority preserved.
-        if self._exact_re is not None and any(secret in result for secret in self._exact_secrets):
-            result, n_exact = self._exact_re.subn("[REDACTED:LOCAL_SECRET]", result)
+        # Atomic snapshot prevents lock-free list.sort() races from skipping redaction.
+        exact_secrets, exact_re = self._exact_state
+        if exact_re is not None and any(secret in result for secret in exact_secrets):
+            result, n_exact = exact_re.subn("[REDACTED:LOCAL_SECRET]", result)
             if n_exact:
                 count += n_exact
                 matched.append("LOCAL_SECRET")

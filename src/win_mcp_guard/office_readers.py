@@ -48,6 +48,32 @@ def _safe_zip_read(zf: zipfile.ZipFile, name: str, *, max_bytes: int = _OOXML_MA
     return data
 
 
+class _BoundedZipStream:
+    """Streaming wrapper enforcing per-member and cumulative uncompressed byte caps during iterparse."""
+
+    def __init__(self, stream: Any, member_name: str, member_limit: int, total_remaining: int):
+        self._stream = stream
+        self._member_name = member_name
+        self._member_limit = member_limit
+        self._total_remaining = total_remaining
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._stream.read(size)
+        if data:
+            n = len(data)
+            self.bytes_read += n
+            if self.bytes_read > self._member_limit:
+                raise ValueError(
+                    f"OOXML member '{self._member_name}' exceeded {self._member_limit} uncompressed bytes"
+                )
+            if self.bytes_read > self._total_remaining:
+                raise ValueError(
+                    f"Office archive uncompressed size exceeds safe limit ({_OOXML_MAX_TOTAL_BYTES} bytes)"
+                )
+        return data
+
+
 def _extract_xlsx_text_excluding_rph(elem: ET.Element, ns: str) -> str:
     """Extract cell text from <si> or <is>, skipping <rPh> phonetic furigana/pinyin runs."""
     rph_tag = f"{ns}rPh"
@@ -195,13 +221,20 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
     with zipfile.ZipFile(path, "r") as zf:
         _validate_zip_limits(zf)
         archive_names = set(zf.namelist())
+        total_bytes_used = 0
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in archive_names:
             si_tag = f"{ns}si"
             sst_tag = f"{ns}sst"
             sst_root: ET.Element | None = None
             with zf.open("xl/sharedStrings.xml") as ss_fh:
-                for ev, elem in ET.iterparse(ss_fh, events=("start", "end")):
+                bounded_ss = _BoundedZipStream(
+                    ss_fh,
+                    "xl/sharedStrings.xml",
+                    _OOXML_MAX_MEMBER_BYTES,
+                    _OOXML_MAX_TOTAL_BYTES - total_bytes_used,
+                )
+                for ev, elem in ET.iterparse(bounded_ss, events=("start", "end")):
                     if ev == "start":
                         if sst_root is None and elem.tag == sst_tag:
                             sst_root = elem
@@ -210,6 +243,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                         elem.clear()
                         if sst_root is not None:
                             sst_root.clear()
+                total_bytes_used += bounded_ss.bytes_read
 
         xf_date_kinds = _parse_xlsx_date_styles(zf, archive_names, ns)
 
@@ -267,7 +301,13 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
             row_idx = 0
             sheet_data_el: ET.Element | None = None
             with zf.open(s_path) as sheet_fh:
-                for ev, elem in ET.iterparse(sheet_fh, events=("start", "end")):
+                bounded_sheet = _BoundedZipStream(
+                    sheet_fh,
+                    s_path,
+                    _OOXML_MAX_MEMBER_BYTES,
+                    _OOXML_MAX_TOTAL_BYTES - total_bytes_used,
+                )
+                for ev, elem in ET.iterparse(bounded_sheet, events=("start", "end")):
                     if ev == "start":
                         if sheet_data_el is None and elem.tag == sheet_data_tag:
                             sheet_data_el = elem
@@ -330,6 +370,7 @@ def _read_xlsx_text(path: Path, max_sheets: int = 20, max_rows_per_sheet: int = 
                     elem.clear()
                     if sheet_data_el is not None:
                         sheet_data_el.clear()
+                total_bytes_used += bounded_sheet.bytes_read
             header = f"=== Sheet: {s_name} ({s_state}) ===" if is_hidden else f"=== Sheet: {s_name} ==="
             sections.append(header + "\n" + "\n".join(rows_out))
 

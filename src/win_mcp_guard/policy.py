@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -108,8 +109,10 @@ SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({
 SAFE_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "--help", "-h", "-?"})
 
 _SHELL_CHAIN_OR_REDIR_RE = re.compile(r"(?:>>?|<<?|[&|;]|\r|\n|`|\$\()")
-_SHELL_PS_SUBEXPR_RE = re.compile(r"(?:@?\(|\$\{)")
-_CD_COMMAND_MENTION_RE = re.compile(r"(?im)(?:^|[;&|])\s*(?:cd|chdir|set-location|sl|pushd)\b")
+_SHELL_PS_SUBEXPR_RE = re.compile(r"(?:@?\(|\$\{|[{}])")
+_CD_COMMAND_MENTION_RE = re.compile(
+    r"(?im)(?:^|[;&|])\s*(?:cd|chdir|set-location|sl|pushd|push-location|popd|pop-location)\b"
+)
 _WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:\\[^\s'\"<>|;,]+")
 _UNC_LOOPBACK_DRIVE_RE = re.compile(
     r"^(?:\\\\|//)(?:localhost|127\.0\.0\.1|\.)[\\/]([A-Za-z])\$(?:([\\/].*)|$)",
@@ -805,7 +808,7 @@ class PolicyEngine:
         if not tokens:
             return None
         verb = tokens[0].strip("\"'").casefold()
-        if verb not in {"cd", "chdir", "set-location", "sl", "pushd"}:
+        if verb not in {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}:
             return None
         idx = 1
         while idx < len(tokens):
@@ -1466,21 +1469,63 @@ class PolicyEngine:
                             reason=f"Browser navigation to cloud metadata host '{host_low}' is blocked.",
                             summary=f"{tool_name}({raw_url[:80]})",
                         )
-                    if self._guard_port is not None and host_low in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
-                        try:
-                            target_port = parsed_url.port
-                        except ValueError:
-                            target_port = None
-                        if target_port == self._guard_port:
-                            return PolicyDecision(
-                                action="deny",
-                                risk="critical",
-                                rule_id="forbidden_browser_guard_self",
-                                reason=(
-                                    f"Browser navigation to WinMCP Guard's own local port ({self._guard_port}) is blocked."
-                                ),
-                                summary=f"{tool_name}({raw_url[:80]})",
-                            )
+                    if self._guard_port is not None:
+                        clean_host = host_low.rstrip(".")
+                        is_self_host = clean_host in {"localhost", "0.0.0.0", "::", "::1"} or clean_host.endswith(".localhost")
+                        if not is_self_host:
+                            try:
+                                ip_obj = ipaddress.ip_address(clean_host)
+                                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                                    ip_obj = ip_obj.ipv4_mapped
+                                is_self_host = ip_obj.is_loopback or ip_obj.is_unspecified
+                            except ValueError:
+                                # Catch non-canonical integer / hex / octal / shorthand IPv4 loopback forms (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)
+                                parts = clean_host.split(".")
+                                if clean_host and 1 <= len(parts) <= 4 and all(
+                                    re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|0[0-7]+|\d+)", p) for p in parts
+                                ):
+                                    try:
+                                        nums = [
+                                            int(p, 16)
+                                            if p.lower().startswith("0x")
+                                            else int(p, 8)
+                                            if len(p) > 1 and p.startswith("0")
+                                            else int(p, 10)
+                                            for p in parts
+                                        ]
+                                        if len(nums) == 1:
+                                            ip_int = nums[0]
+                                            is_self_host = 0 <= ip_int <= 0xFFFFFFFF and (
+                                                ip_int == 0 or (ip_int >> 24) == 127
+                                            )
+                                        elif len(nums) == 2:
+                                            is_self_host = (nums[0] == 127 and 0 <= nums[1] <= 0xFFFFFF) or (
+                                                nums[0] == 0 and nums[1] == 0
+                                            )
+                                        elif len(nums) == 3:
+                                            is_self_host = (
+                                                nums[0] == 127 and 0 <= nums[1] <= 0xFF and 0 <= nums[2] <= 0xFFFF
+                                            ) or (nums[0] == 0 and nums[1] == 0 and nums[2] == 0)
+                                        elif len(nums) == 4 and all(0 <= n <= 0xFF for n in nums):
+                                            is_self_host = nums[0] == 127 or nums == [0, 0, 0, 0]
+                                    except ValueError:
+                                        pass
+                        if is_self_host:
+                            try:
+                                parsed_port = parsed_url.port
+                            except ValueError:
+                                parsed_port = None
+                            target_port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
+                            if target_port == self._guard_port:
+                                return PolicyDecision(
+                                    action="deny",
+                                    risk="critical",
+                                    rule_id="forbidden_browser_guard_self",
+                                    reason=(
+                                        f"Browser navigation to WinMCP Guard's own local port ({self._guard_port}) is blocked."
+                                    ),
+                                    summary=f"{tool_name}({raw_url[:80]})",
+                                )
             if self._mode == "strict_readonly":
                 return PolicyDecision(
                     action="deny",

@@ -40,12 +40,25 @@ _PIN_FAIL_LIMIT = 5
 _PIN_GLOBAL_FAIL_LIMIT = 15
 _PIN_FAIL_WINDOW_S = 300
 _REG_RATE_LIMIT = 20
+_REG_GLOBAL_LIMIT = 60
 _REG_RATE_WINDOW_S = 300
 _MAX_CLIENTS = 256
 _MAX_CODES = 512
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "testserver"})
+_SAFE_FORWARDED_HOST_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$"
+)
+_LOCALHOST_PROXY_HEADERS = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "cf-connecting-ip",
+    "cf-ray",
+    "true-client-ip",
+)
 
 
 @dataclass
@@ -159,6 +172,7 @@ class OAuthServer:
         self._pin_failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._pin_global_failures: deque[float] = deque()
         self._reg_attempts: OrderedDict[str, deque[float]] = OrderedDict()
+        self._reg_global_attempts: deque[float] = deque()
 
         self._dynamic_public_base_url: str | None = (
             config.server.public_base_url.rstrip("/") if config.server.public_base_url else None
@@ -188,19 +202,30 @@ class OAuthServer:
         with self._lock:
             self._dynamic_public_base_url = url.rstrip("/") if url else None
 
+    def _client_source_ip(self, request: Request) -> str:
+        # Only trust CF-Connecting-IP when traffic actually arrives through Cloudflare Tunnel
+        if self._config.tunnel.mode in {"quick", "named"}:
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf_ip:
+                return cf_ip
+        return request.client.host if request.client else "unknown"
+
     def public_base_url(self, request: Request | None = None) -> str:
         with self._lock:
             configured = self._dynamic_public_base_url
         if configured:
             return configured
         if request is not None:
-            proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
-            host = (
+            raw_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",", 1)[0].strip().lower()
+            proto = raw_proto if raw_proto in {"http", "https"} else (request.url.scheme if request.url.scheme in {"http", "https"} else "http")
+            raw_host = (
                 request.headers.get("x-forwarded-host")
                 or request.headers.get("host")
                 or request.url.netloc
-            )
-            return f"{proto}://{host}".rstrip("/")
+                or ""
+            ).split(",", 1)[0].strip()
+            if raw_host and _SAFE_FORWARDED_HOST_RE.fullmatch(raw_host):
+                return f"{proto}://{raw_host}".rstrip("/")
         return f"http://{self._config.server.listen_host}:{self._config.server.listen_port}"
 
     def _load_or_create_secrets(self) -> tuple[str, str]:
@@ -422,9 +447,23 @@ class OAuthServer:
             q = self._reg_attempts.setdefault(source_ip, deque())
             while q and q[0] <= cutoff:
                 q.popleft()
-            if len(q) >= _REG_RATE_LIMIT:
-                return max(1, math.ceil(q[0] + _REG_RATE_WINDOW_S - now))
+            gq = self._reg_global_attempts
+            while gq and gq[0] <= cutoff:
+                gq.popleft()
+            ip_retry = (
+                max(1, math.ceil(q[0] + _REG_RATE_WINDOW_S - now))
+                if len(q) >= _REG_RATE_LIMIT
+                else 0
+            )
+            global_retry = (
+                max(1, math.ceil(gq[0] + _REG_RATE_WINDOW_S - now))
+                if len(gq) >= _REG_GLOBAL_LIMIT
+                else 0
+            )
+            if ip_retry or global_retry:
+                return max(ip_retry, global_retry)
             q.append(now)
+            gq.append(now)
             while len(self._reg_attempts) > 1024:
                 self._reg_attempts.popitem(last=False)
         return 0
@@ -580,7 +619,7 @@ class OAuthServer:
       <div style="margin-top:6px;"><strong>回调地址：</strong>{safe_redirect}</div>
     </div>
     {err_block}
-    <form method="post" action="/oauth/authorize">
+    <form method="post" action="authorize">
       {hidden}
       <label for="pin">管理员 PIN（保存在本地 secrets.local.json）</label>
       <input id="pin" name="pin" type="password" autocomplete="current-password" placeholder="输入 Admin PIN" required autofocus />
@@ -645,7 +684,7 @@ class OAuthServer:
             client_host = request.client.host if request.client else ""
             has_fwd = any(
                 request.headers.get(h)
-                for h in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
+                for h in _LOCALHOST_PROXY_HEADERS
             )
             host_ok = _is_loopback_origin_or_host(request.headers.get("host") or "")
             origin_hdr = (request.headers.get("origin") or "").strip()
@@ -717,9 +756,7 @@ class OAuthServer:
 
         @app.post("/oauth/register")
         async def oauth_register(request: Request):
-            source_ip = request.headers.get("cf-connecting-ip") or (
-                request.client.host if request.client else "unknown"
-            )
+            source_ip = self._client_source_ip(request)
             retry_after = self._record_reg_attempt(source_ip)
             if retry_after:
                 return JSONResponse(
@@ -837,9 +874,7 @@ class OAuthServer:
             if err or client is None:
                 return self._render_consent_page(params, client_name=cname, error=err or "Invalid client")
 
-            source_ip = request.headers.get("cf-connecting-ip") or (
-                request.client.host if request.client else "unknown"
-            )
+            source_ip = self._client_source_ip(request)
             retry_after = self._pin_retry_after(source_ip)
             if retry_after:
                 return self._render_consent_page(

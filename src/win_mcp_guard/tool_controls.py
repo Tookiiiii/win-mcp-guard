@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -137,7 +138,14 @@ class ToolControls:
                                              delete=False, suffix=".tmp") as stream:
                 temp_path = Path(stream.name)
                 json.dump({"version": 1, "profile": profile, "overrides": overrides}, stream, sort_keys=True)
-            os.replace(temp_path, self._path)
+            for attempt in range(5):
+                try:
+                    os.replace(temp_path, self._path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
             self._profile_override = profile
             self._overrides = overrides
             self._revision += 1

@@ -933,7 +933,7 @@ def create_standalone_app(
         # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
         if oauth_claims.get("auth") == "localhost":
             ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-            if ctype and ctype != "application/json":
+            if ctype != "application/json":
                 return FastJSONResponse(
                     status_code=415,
                     content=_rpc_error(None, -32600, "Localhost MCP requests require Content-Type: application/json"),
@@ -1083,7 +1083,7 @@ def create_standalone_app(
                 headers=exc.headers or {},
             )
 
-        # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
+        # When localhost no-auth bypass is active, reject explicit non-JSON Content-Type headers
         if oauth_claims.get("auth") == "localhost":
             ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
             if ctype and ctype != "application/json":
@@ -1125,7 +1125,7 @@ def create_standalone_app(
                 headers=exc.headers or {},
             )
 
-        # When localhost no-auth bypass is active, block cross-site simple POSTs (e.g. text/plain from a webpage)
+        # When localhost no-auth bypass is active, reject explicit non-JSON Content-Type headers
         if oauth_claims.get("auth") == "localhost":
             ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
             if ctype and ctype != "application/json":

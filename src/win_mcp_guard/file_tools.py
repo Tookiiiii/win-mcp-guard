@@ -1395,7 +1395,7 @@ class FileToolsMixin:
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 **_hidden_subprocess_kwargs(),
             )
             deadline = time.monotonic() + 15.0
@@ -1468,14 +1468,24 @@ class FileToolsMixin:
                             flat_matches.append({"path": fpath, "line": lno, "text": text, "context": True})
             finally:
                 watchdog.cancel()
+                stderr_bytes = b""
                 if proc.stdout is not None:
                     with contextlib.suppress(Exception):
                         proc.stdout.close()
+                if proc.stderr is not None:
+                    with contextlib.suppress(Exception):
+                        stderr_bytes = proc.stderr.read(4096)
+                    with contextlib.suppress(Exception):
+                        proc.stderr.close()
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=3)
 
             if timed_out_flag.is_set():
                 truncated = True
+
+            if proc.returncode == 2 and not timed_out_flag.is_set() and not truncated:
+                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() or f"ripgrep failed (exit 2) for query: {query}"
+                return ToolOutput({"ok": False, "engine": "ripgrep", "error": err_msg})
 
             if files_only:
                 return ToolOutput({

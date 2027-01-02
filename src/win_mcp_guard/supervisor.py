@@ -752,12 +752,13 @@ class ProcessSupervisor:
         api_error_note = ""
 
         if mode == "named":
-            if not cf_cfg_path or not Path(cf_cfg_path).exists():
+            resolved_cf_cfg = self._cfg.resolve_local_path(cf_cfg_path) if cf_cfg_path else None
+            if resolved_cf_cfg is None or not resolved_cf_cfg.is_file():
                 self._set_tunnel_status(
                     state="error",
                     error_code="missing_config",
                     headline="未找到 Named Tunnel 配置文件",
-                    hint=f"请确认配置文件存在：{cf_cfg_path or '(未配置)'}，或在 config.local.yaml 中改为 tunnel.mode='quick'。",
+                    hint=f"请确认配置文件存在：{resolved_cf_cfg or '(未配置)'}，或在 config.local.yaml 中改为 tunnel.mode='quick'。",
                     detail=f"Named tunnel config not found: {cf_cfg_path}",
                 )
                 self._runtime.event_bus.emit(
@@ -768,7 +769,7 @@ class ProcessSupervisor:
                     summary=f"Named tunnel config not found: {cf_cfg_path}",
                 )
                 return False
-            cmd = [cf_exe, "tunnel", "--config", str(cf_cfg_path)]
+            cmd = [cf_exe, "tunnel", "--config", str(resolved_cf_cfg)]
             if proto:
                 cmd += ["--protocol", proto]
             cmd += ["--no-autoupdate", "run"]
@@ -831,6 +832,7 @@ class ProcessSupervisor:
 
         tried_routes: list[str] = []
         ready_url: str | None = None
+        registered = False
         last_err_text = ""
         last_rc: int | None = None
         last_pid = 0
@@ -894,6 +896,7 @@ class ProcessSupervisor:
                         break
                 else:
                     if "Registered tunnel connection" in txt:
+                        registered = True
                         ready_url = (
                             f"https://{provisioned_hostname}"
                             if provisioned_hostname
@@ -918,6 +921,7 @@ class ProcessSupervisor:
                     if m:
                         ready_url = m.group(0)
                 elif "Registered tunnel connection" in last_err_text:
+                    registered = True
                     ready_url = (
                         f"https://{provisioned_hostname}"
                         if provisioned_hostname
@@ -931,7 +935,7 @@ class ProcessSupervisor:
             still_running = self._cf_proc is not None and self._cf_proc.poll() is None
             last_rc = None if still_running else (self._cf_proc.returncode if self._cf_proc is not None else None)
 
-            if ready_url:
+            if ready_url or (mode == "named" and registered and still_running):
                 break
 
             # Native Quick Tunnel dual-route fallback when API provisioning was bypassed
@@ -957,20 +961,31 @@ class ProcessSupervisor:
         except OSError:
             self._err_log_offset = 0
 
-        if ready_url:
+        if ready_url or (mode == "named" and registered and still_running):
             if _start_watchdog:
                 self._start_watchdog_if_enabled()
-            self._set_tunnel_status(
-                state="online",
-                error_code="",
-                headline="公网隧道已在线",
-                hint="",
-                detail=f"{ready_url}/mcp",
-                route=last_route,
-                notify=False,
-            )
-            self._sync_public_url(ready_url)
-            (logs_dir / "tunnel_url.txt").write_text(ready_url + "\n", encoding="utf-8")
+            if ready_url:
+                self._set_tunnel_status(
+                    state="online",
+                    error_code="",
+                    headline="公网隧道已在线",
+                    hint="",
+                    detail=f"{ready_url}/mcp",
+                    route=last_route,
+                    notify=False,
+                )
+                self._sync_public_url(ready_url)
+                (logs_dir / "tunnel_url.txt").write_text(ready_url + "\n", encoding="utf-8")
+            else:
+                self._set_tunnel_status(
+                    state="online",
+                    error_code="",
+                    headline="Named Tunnel 已注册（未配置 public_base_url）",
+                    hint="请在 config.local.yaml 的 server.public_base_url 中填写固定域名以便显示完整 /mcp 地址。",
+                    detail="registered without explicit public_base_url",
+                    route=last_route,
+                    notify=False,
+                )
             if provisioned_hostname is not None:
                 route_tag = "（经系统代理申领凭据，免 TUN 直连边缘）" if provisioned_route == "system_proxy" else "（直连申领凭据）"
             else:
@@ -981,7 +996,7 @@ class ProcessSupervisor:
                 outcome="info",
                 risk="low",
                 summary=f"Cloudflare {mode} tunnel online (PID {last_pid}){route_tag}",
-                detail=f"{ready_url}/mcp",
+                detail=(f"{ready_url}/mcp" if ready_url else "registered without explicit public_base_url"),
             )
             return True
 
@@ -1015,7 +1030,7 @@ class ProcessSupervisor:
             summary=f"公网隧道启动失败：{diag['headline']}",
             detail=f"{diag['hint']} | 日志摘要: {diag['detail']} ({err_path})",
         )
-        return still_running
+        return False
 
     # ---------- Optional legacy proxy upstream ----------
 
